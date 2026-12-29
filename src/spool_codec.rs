@@ -243,7 +243,7 @@ pub(crate) enum Unreadable {
 
 /// When an entry was written, in milliseconds since the Unix epoch, read from
 /// its prefix without checking the CRC. 0 for one too short to hold it.
-#[cfg(feature = "tiered-sink")]
+#[cfg(any(feature = "spool", feature = "tiered-sink"))]
 pub(crate) fn written_ms(raw: &[u8]) -> u64 {
     raw.get(5..PREVIOUS_PREFIX_LEN)
         .and_then(|time| time.try_into().ok())
@@ -1306,8 +1306,23 @@ pub(crate) fn is_damaged_header(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::InvalidData
 }
 
+/// When the next entry in `receiver` was written, read and returned to the
+/// queue, 0 for none.
+#[cfg(any(feature = "tiered-sink", feature = "transport"))]
+pub(crate) fn front_written_ms(receiver: &mut crate::yaque::Receiver) -> u64 {
+    let front = match receiver.read(1, u64::MAX, None) {
+        Ok(taken) if taken.entries > 0 => receiver
+            .taken()
+            .first()
+            .map_or_default(|raw| written_ms(raw)),
+        _ => 0,
+    };
+    receiver.commit(0, None);
+    front
+}
+
 /// How long ago `written_ms` was, `None` for 0, which stands for no entry.
-#[cfg(feature = "tiered-sink")]
+#[cfg(any(feature = "tiered-sink", feature = "transport"))]
 pub(crate) fn age(written_ms: u64) -> Option<Duration> {
     (written_ms > 0).then(|| Duration::from_millis(now_ms().saturating_sub(written_ms)))
 }

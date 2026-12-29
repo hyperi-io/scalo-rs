@@ -304,3 +304,184 @@ async fn records_outlive_kills_behind_a_proxy_that_lies() {
     given_up.retain(|file| file.extension().is_some_and(|ext| ext == "entry"));
     assert!(given_up.is_empty(), "given up on: {given_up:?}");
 }
+
+/// Over HTTP, an ingest that turns blocks down every way it can, then takes them.
+/// Only a block it calls too large is halved. The rest wait whole, and no record
+/// is lost or set aside.
+#[cfg(feature = "transport-http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_http_ingest_gets_every_record_whatever_it_answers() {
+    use scalo::framing::FramingConfig;
+    use scalo::transport::http::{HttpTransport, HttpTransportConfig};
+
+    /// Records the ingest takes at once.
+    const MOST: usize = 3;
+    const RECORDS: usize = 40;
+
+    type Bodies = Arc<Mutex<Vec<(u16, Vec<usize>)>>>;
+    async fn ingest(State(bodies): State<Bodies>, headers: HeaderMap, body: Bytes) -> Response {
+        let text = std::str::from_utf8(&body).expect("text");
+        assert!(text.ends_with('\n'), "the last line ends");
+        let lines = text.lines().map(|line| line.parse().expect("a number"));
+        let records: Vec<usize> = lines.collect();
+        let sent = headers["x-records-sent"].to_str().expect("text");
+        assert_eq!(sent, records.len().to_string());
+        let mut bodies = bodies.lock();
+        // Each answer in turn, so the block after each is the same one again.
+        let status = match bodies.len() % 7 {
+            _ if records.len() > MOST => 413,
+            0 => 503,
+            1 => 400,
+            2 => 401,
+            3 => 403,
+            // A proxy's own answer.
+            4 => 204,
+            _ => 200,
+        };
+        bodies.push((status, records));
+        let code = StatusCode::from_u16(status).expect("a status");
+        if status == 200 {
+            return (code, [("x-records-stored", sent.to_string())]).into_response();
+        }
+        code.into_response()
+    }
+
+    let bodies = Bodies::default();
+    let app = Router::new()
+        .fallback(ingest)
+        .with_state(Arc::clone(&bodies));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the ingest");
+    let endpoint = format!(
+        "http://{}/ingest",
+        listener.local_addr().expect("its address")
+    );
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await });
+    let sender = HttpTransport::new(&HttpTransportConfig {
+        stored_count: Some(stored_count()),
+        framing: FramingConfig {
+            framing_type: "ndjson".into(),
+            ..FramingConfig::default()
+        },
+        ..HttpTransportConfig::sender(&endpoint)
+    })
+    .await
+    .expect("a sender");
+
+    let dir = tempfile::tempdir().expect("a folder");
+    let relay = StoreForward::open(&relay_config(&dir.path().join("relay")), Arc::new(sender))
+        .await
+        .expect("a queue");
+    let records: Vec<Record> = (0..RECORDS)
+        .map(|number| Record {
+            payload: Bytes::from(number.to_string()),
+            key: None,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Auto,
+            },
+        })
+        .collect();
+    relay.store(&records).await.expect("stored");
+    let stored = || {
+        let bodies = bodies.lock();
+        let taken = bodies.iter().filter(|(status, _)| *status == 200);
+        taken
+            .flat_map(|(_, records)| records.clone())
+            .collect::<Vec<usize>>()
+    };
+    let drained = async {
+        while stored().len() < RECORDS {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let drained = tokio::time::timeout(PATIENCE, drained).await;
+    relay.close().await.expect("the relay closes");
+    serving.abort();
+    assert!(drained.is_ok(), "{:?} came", stored());
+    assert_eq!(stored(), Vec::from_iter(0..RECORDS), "each once, in order");
+    for pair in bodies.lock().windows(2) {
+        let [(status, held), (_, next)] = pair else {
+            unreachable!("windows of two");
+        };
+        assert!(
+            matches!(status, 200 | 413) || held == next,
+            "{status} for {held:?}, then {next:?}"
+        );
+    }
+    for status in [413, 503, 400, 401, 403, 204] {
+        let bodies = bodies.lock();
+        let is_met = bodies.iter().any(|(answered, _)| *answered == status);
+        assert!(is_met, "{status} was never answered");
+    }
+}
+
+/// Records that aren't JSON go through between some that are: a receiver that
+/// can't tell a block's records apart has it sent in smaller ones.
+#[cfg(feature = "transport-http")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_that_are_not_json_do_not_stop_a_relay_over_http() {
+    use scalo::framing::FramingConfig;
+    use scalo::transport::AcknowledgementsConfig;
+    use scalo::transport::http::{HttpTransport, HttpTransportConfig};
+
+    let config = HttpTransportConfig {
+        stored_count: Some(stored_count()),
+        framing: FramingConfig {
+            framing_type: "ndjson".into(),
+            ..FramingConfig::default()
+        },
+        ..HttpTransportConfig::default()
+    };
+    let receiver = HttpTransport::builder(&HttpTransportConfig {
+        listen: Some("127.0.0.1:0".into()),
+        ..config.clone()
+    })
+    .acknowledgements(AcknowledgementsConfig::new(true))
+    .armed(true)
+    .start()
+    .await
+    .expect("a receiver");
+    let address = receiver.local_addr().expect("its address");
+    let sender = HttpTransport::new(&HttpTransportConfig {
+        endpoint: Some(format!("http://{address}/ingest")),
+        ..config
+    })
+    .await
+    .expect("a sender");
+    let dir = tempfile::tempdir().expect("a folder");
+    let relay = StoreForward::open(&relay_config(&dir.path().join("relay")), Arc::new(sender))
+        .await
+        .expect("a queue");
+    let payloads = ["{\"a\":1}", "hello", "2", "not json", "[3]"];
+    let records: Vec<Record> = payloads
+        .iter()
+        .map(|payload| Record {
+            payload: Bytes::from(*payload),
+            key: None,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Auto,
+            },
+        })
+        .collect();
+    relay.store(&records).await.expect("stored");
+    let mut came = Vec::new();
+    let receiving = async {
+        while came.len() < payloads.len() {
+            let batch = receiver.recv(10).await.expect("records");
+            let released = receiver.commit(&batch.commit_tokens).await;
+            released.expect("released");
+            let texts = batch.records.iter().map(|record| &record.payload);
+            came.extend(texts.map(|text| String::from_utf8_lossy(text).trim().to_string()));
+        }
+    };
+    let received = tokio::time::timeout(PATIENCE, receiving).await;
+    assert!(received.is_ok(), "{came:?} came");
+    assert_eq!(came, payloads);
+    assert_eq!(relay.status().set_aside, 0);
+    relay.close().await.expect("the relay closes");
+}

@@ -32,9 +32,11 @@ use crate::compression::CompressorPool;
 use crate::framing::Framing;
 use crate::sensitive::SensitiveString;
 use crate::transport::core::Meter;
+use crate::transport::credential_files::{Check, Files, HeaderFile, read_headers, refuse_twice};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::link::{LinkFault, Unstored};
 use crate::transport::proxy::{self, ProxyDialer, ProxyRefused, Refusals, Scheme};
+use crate::transport::stored_count::{CountHeaders, check_count};
 use crate::transport::types::SendResult;
 
 /// Longest same-origin redirect chain `follow_redirects` follows.
@@ -183,6 +185,67 @@ fn header_map(headers: &BTreeMap<String, SensitiveString>) -> TransportResult<He
     Ok(map)
 }
 
+/// The headers of `files`, read now.
+fn file_headers(files: &BTreeMap<String, HeaderFile>) -> TransportResult<HeaderMap> {
+    let read = |path: &std::path::Path| std::fs::read_to_string(path);
+    header_map(&read_headers("HTTP", files, &read)?.into_iter().collect())
+}
+
+/// Headers the sender puts on a request, which one from a file would double.
+const SENDER_HEADERS: [&str; 4] = [
+    "content-encoding",
+    "content-length",
+    "content-type",
+    "traceparent",
+];
+
+/// `stored_count` compiled, once no header it or `header_files` names is set
+/// another way.
+fn check_headers(
+    config: &HttpTransportConfig,
+    targets: &[Target],
+) -> TransportResult<Option<CountHeaders>> {
+    let credentials: Vec<&str> = targets
+        .iter()
+        .filter_map(|target| match &target.auth {
+            Some((name, _)) => Some(name.as_str()),
+            // `user:password@` in the URL.
+            None if has_userinfo(&target.url) => Some(AUTHORIZATION.as_str()),
+            None => None,
+        })
+        .collect();
+    if !config.header_files.is_empty() {
+        let names = config.headers.keys().chain(config.header_files.keys());
+        refuse_twice("HTTP", names.map(String::as_str))?;
+        let mut files = config.header_files.keys();
+        if let Some(name) = files.find(|name| {
+            let mut credentials = credentials.iter();
+            credentials.any(|credential| credential.eq_ignore_ascii_case(name))
+        }) {
+            return Err(TransportError::Config(format!(
+                "HTTP: header {name:?} is set by header_files and by the endpoint's credential"
+            )));
+        }
+        let mut files = config.header_files.keys();
+        if let Some(name) =
+            files.find(|name| SENDER_HEADERS.contains(&name.to_ascii_lowercase().as_str()))
+        {
+            return Err(TransportError::Config(format!(
+                "HTTP: header {name:?} is set by header_files and by the sender itself"
+            )));
+        }
+    }
+    let names = config.headers.keys().chain(config.header_files.keys());
+    check_count(
+        "HTTP",
+        config.stored_count.as_ref(),
+        names.map(String::as_str).chain(credentials),
+        &config.filters_out,
+    )?;
+    let count = config.stored_count.as_ref();
+    count.map(|count| count.compile("HTTP")).transpose()
+}
+
 /// No redirect, or same-origin ones that send the body again. A credential
 /// never follows a request to a host the configuration did not name, and a
 /// 301, 302 or 303 would turn the POST into an empty GET.
@@ -227,8 +290,10 @@ pub(super) enum Answer {
     Delivered,
     /// The endpoint is busy or failing.
     Retry,
-    /// The endpoint took the body with a success `success_status` doesn't list.
-    Unstored,
+    /// The endpoint answered, and that doesn't say the body is stored: a success
+    /// `success_status` doesn't list, or an answer without the count that is
+    /// asked for.
+    Unstored(LinkFault),
     /// The endpoint or its credentials are wrong, which says nothing about the body.
     Hold,
     /// The body can never be accepted.
@@ -249,7 +314,7 @@ pub(super) fn classify(status: StatusCode, success: &[StatusCode]) -> Answer {
         400 | 413 | 422 => Answer::Reject,
         408 | 429 | 500..=599 => Answer::Retry,
         300..=499 => Answer::Hold,
-        200..=299 => Answer::Unstored,
+        200..=299 => Answer::Unstored(LinkFault::StatusNotStored(status.as_u16())),
         // 1xx.
         _ => Answer::Retry,
     }
@@ -286,8 +351,7 @@ impl Target {
                 "HTTP endpoint {shown}: the scheme must be http or https"
             )));
         }
-        let userinfo = !parsed.username().is_empty() || parsed.password().is_some();
-        if userinfo && *auth != HttpAuth::None {
+        if has_userinfo(&parsed) && *auth != HttpAuth::None {
             return Err(TransportError::Config(format!(
                 "HTTP endpoint {shown} has credentials in its URL and auth {} as well: use one",
                 auth.kind()
@@ -308,6 +372,10 @@ impl Target {
             url: parsed,
         })
     }
+}
+
+fn has_userinfo(url: &reqwest::Url) -> bool {
+    !url.username().is_empty() || url.password().is_some()
 }
 
 /// The send half of an HTTP transport.
@@ -332,6 +400,11 @@ pub(super) struct Sender {
     /// The `Content-Encoding` a compressed body goes with.
     encoding: Option<&'static str>,
     success: Vec<StatusCode>,
+    count: Option<CountHeaders>,
+    /// The headers of `header_files`, as last read.
+    file_headers: Arc<arc_swap::ArcSwap<HeaderMap>>,
+    header_files: Arc<BTreeMap<String, HeaderFile>>,
+    files: Files,
     max_retry_after: Duration,
     send_timeout: Duration,
     /// The profile settings `builder` carries, which name a handshake failure.
@@ -386,6 +459,19 @@ impl Sender {
             })
             .collect::<TransportResult<Vec<StatusCode>>>()?;
 
+        let count = check_headers(config, &targets)?;
+        // Before the first read, so a change during it is seen.
+        let files = Files::new(
+            "http",
+            config
+                .header_files
+                .values()
+                .map(|file| file.path.clone().into())
+                .collect(),
+            Duration::from_secs(config.reload_interval_secs),
+        );
+        let file_headers = file_headers(&config.header_files)?;
+
         let builder = builder
             .redirect(redirect_policy(config.follow_redirects))
             .default_headers(header_map(&config.headers)?);
@@ -401,12 +487,13 @@ impl Sender {
         tracing::info!(
             endpoints = ?targets.iter().map(|t| t.shown.as_str()).collect::<Vec<&str>>(),
             auth_kind = config.auth.kind(),
-            headers = ?config.headers.keys().collect::<Vec<&String>>(),
+            headers = ?config.headers.keys().chain(config.header_files.keys()).collect::<Vec<&String>>(),
             framing = %config.framing.framing_type,
             compression = %compression,
             proxy = config.proxy.kind(),
             follow_redirects = config.follow_redirects,
             success_status = ?config.success_status,
+            stored_count = count.is_some(),
             "HTTP sender ready"
         );
         Ok(Self {
@@ -423,6 +510,10 @@ impl Sender {
             )),
             encoding: (!compression.is_none()).then_some(compression.codec.name()),
             success,
+            count,
+            file_headers: Arc::new(arc_swap::ArcSwap::from_pointee(file_headers)),
+            header_files: Arc::new(config.header_files.clone()),
+            files,
             max_retry_after: Duration::from_millis(config.max_retry_after_ms),
             send_timeout: Duration::from_millis(config.send_timeout_ms),
             settings,
@@ -450,6 +541,10 @@ impl Sender {
         records: &[(&str, &[u8])],
         deadline: Option<Instant>,
     ) -> SendResult {
+        let left = deadline.map_or(self.send_timeout, |deadline| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        self.refresh(Check::Due, left / 2).await;
         for run in records.chunk_by(|a, b| a.0 == b.0) {
             let destination = run[0].0;
             let payloads: Vec<&[u8]> = run
@@ -477,6 +572,45 @@ impl Sender {
             }
         }
         SendResult::Ok
+    }
+
+    /// Read `header_files` again when `check` says, waiting no longer than
+    /// `wait`. `true` when one changed.
+    async fn refresh(&self, check: Check, wait: Duration) -> bool {
+        if self.header_files.is_empty() {
+            return false;
+        }
+        let (files, headers) = (
+            Arc::clone(&self.header_files),
+            Arc::clone(&self.file_headers),
+        );
+        let rebuild = move || {
+            headers.store(Arc::new(file_headers(&files).map_err(|e| e.to_string())?));
+            Ok(())
+        };
+        self.files.check(check, wait, rebuild).await
+    }
+
+    /// Whether the next send may go with other headers than `sent`. Another send
+    /// may have put them in already, or a slow mount still be giving them.
+    async fn has_new_headers(&self, sent: &Arc<HeaderMap>, wait: Duration) -> bool {
+        self.refresh(Check::Now, wait).await
+            || !Arc::ptr_eq(sent, &self.file_headers.load())
+            || self.files.is_checking()
+    }
+
+    /// What `status` and the headers with it say about a body of `records`.
+    fn answer(&self, status: StatusCode, headers: &HeaderMap, records: usize) -> Answer {
+        match (classify(status, &self.success), &self.count) {
+            (Answer::Delivered, Some(count)) if !count.confirms(headers, records) => {
+                Answer::Unstored(LinkFault::Unconfirmed)
+            }
+            // A size stays a refusal of the body, which halving answers.
+            (Answer::Reject, Some(_)) if status != StatusCode::PAYLOAD_TOO_LARGE => {
+                Answer::Unstored(LinkFault::Refused)
+            }
+            (answer, _) => answer,
+        }
     }
 
     /// The body as sent, compressed on the blocking pool when `compression`
@@ -540,7 +674,10 @@ impl Sender {
             let left = u32::try_from(total - index).unwrap_or(u32::MAX);
             let budget = deadline.saturating_duration_since(Instant::now()) / left;
             let shown = join(&target.shown, destination);
-            let request = self.request(target, destination, body.clone(), budget);
+            let file_headers = self.file_headers.load_full();
+            let request = self
+                .request(target, destination, body.clone(), records, budget)
+                .headers(HeaderMap::clone(&file_headers));
 
             let timer = HttpTransport::send_timer();
             let answered = request.send().await;
@@ -588,7 +725,7 @@ impl Sender {
             // An answer means the proxy, if any, let the request through.
             target.is_refused.store(false, Ordering::Relaxed);
             let status = response.status();
-            match classify(status, &self.success) {
+            match self.answer(status, response.headers(), records) {
                 Answer::Delivered => {
                     self.note_stored();
                     tracing::debug!(
@@ -628,17 +765,23 @@ impl Sender {
                     wait = wait.max(after);
                     reasons.push(format!("{shown}: HTTP {status}"));
                 }
-                Answer::Unstored => {
-                    let fault = LinkFault::StatusNotStored(status.as_u16());
+                Answer::Unstored(fault) => {
                     faults.unstored(fault, &shown);
                     HttpTransport::count_backpressured();
                     retry = true;
                     wait = wait.max(retry_after(response.headers(), self.max_retry_after));
-                    reasons.push(format!(
-                        "{shown} {fault}; list it in success_status if it is"
-                    ));
+                    let hint = match fault {
+                        LinkFault::StatusNotStored(_) => "; list it in success_status if it is",
+                        _ => "",
+                    };
+                    reasons.push(format!("{shown} {fault}{hint}"));
                 }
                 Answer::Hold => {
+                    // The next send goes with the credential a secret store has written since.
+                    let is_credential =
+                        matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
+                    let wait = deadline.saturating_duration_since(Instant::now()) / (left + 1);
+                    retry |= is_credential && self.has_new_headers(&file_headers, wait).await;
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP endpoint refused the request");
                     faults.unstored(LinkFault::Misconfigured, &shown);
                     HttpTransport::count_send_error();
@@ -648,7 +791,8 @@ impl Sender {
         }
 
         let reason = reasons.join("; ");
-        if retry {
+        // With a count, only a confirmed one ends a record.
+        if retry || self.count.is_some() {
             tracing::debug!(records, reason = %reason, "HTTP batch to be sent again");
             return wait.map_or(SendResult::Backpressured, SendResult::RetryAfter);
         }
@@ -718,6 +862,7 @@ impl Sender {
         target: &Target,
         destination: &str,
         body: bytes::Bytes,
+        records: usize,
         timeout: Duration,
     ) -> reqwest::RequestBuilder {
         let mut request = self
@@ -731,6 +876,9 @@ impl Sender {
         }
         if let Some((name, value)) = &target.auth {
             request = request.header(name.clone(), value.clone());
+        }
+        if let Some(count) = &self.count {
+            request = request.header(count.sent.clone(), HeaderValue::from(records));
         }
         #[cfg(feature = "transport-trace")]
         if let Some(tp) = crate::transport::propagation::current_traceparent() {

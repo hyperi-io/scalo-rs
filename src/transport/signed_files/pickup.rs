@@ -38,6 +38,8 @@ pub(super) struct Pickup {
     generation: Uuid,
     /// The last number copied, which the outbox reads before it removes a file.
     last: Arc<AtomicU64>,
+    /// Whether the mark on disk has `last`.
+    is_marked: bool,
     /// The newest list copied since the start.
     list: u64,
     /// The sender's lock, so nobody else opens the directory while a copy runs on.
@@ -76,6 +78,7 @@ impl Pickup {
             mark_file,
             generation,
             last,
+            is_marked: true,
             list: 0,
             _lock: lock,
         })
@@ -83,6 +86,9 @@ impl Pickup {
 
     /// Copy every file after the mark, then the newest list.
     pub(super) fn run(&mut self) -> io::Result<()> {
+        if !self.is_marked {
+            self.mark()?;
+        }
         let last = self.last.load(Ordering::Acquire);
         let (files, newest_list) = look(last, || names(&self.outbox))?;
         for manifest in &files {
@@ -92,17 +98,25 @@ impl Pickup {
             };
             self.copy(&data)?;
             self.copy(manifest)?;
-            let mark = Mark {
-                generation: self.generation,
-                last: manifest.number,
-            };
-            write_durable(&self.mark_file, &serde_json::to_vec(&mark)?)?;
-            self.last.store(mark.last, Ordering::Release);
+            // Before the mark, so a disk too full for it can lose the file.
+            self.last.store(manifest.number, Ordering::Release);
+            self.mark()?;
         }
         if let Some(name) = newest_list.filter(|name| name.number > self.list) {
             self.copy(&name)?;
             self.list = name.number;
         }
+        Ok(())
+    }
+
+    fn mark(&mut self) -> io::Result<()> {
+        self.is_marked = false;
+        let mark = Mark {
+            generation: self.generation,
+            last: self.last.load(Ordering::Acquire),
+        };
+        write_durable(&self.mark_file, &serde_json::to_vec(&mark)?)?;
+        self.is_marked = true;
         Ok(())
     }
 

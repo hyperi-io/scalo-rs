@@ -167,6 +167,10 @@ fn default_connect_timeout_ms() -> u64 {
     5_000
 }
 
+fn default_reload_interval_secs() -> u64 {
+    30
+}
+
 fn default_send_timeout_ms() -> u64 {
     30_000
 }
@@ -231,6 +235,17 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, crate::sensitive::SensitiveString>,
 
+    /// Headers whose values come from files, by header name, such as a token a
+    /// secret store rewrites. A name is set once, here, in `headers` or by `auth`.
+    #[serde(default)]
+    pub header_files: std::collections::BTreeMap<String, super::HeaderFile>,
+
+    /// How often a send reads the files behind `header_files` again, in seconds.
+    /// Default 30. They are also read when an endpoint answers 401 or 403, which
+    /// is the one time under `0`.
+    #[serde(default = "default_reload_interval_secs")]
+    pub reload_interval_secs: u64,
+
     /// `User-Agent` header. Unset sends none.
     #[serde(default)]
     pub user_agent: Option<String>,
@@ -252,6 +267,14 @@ pub struct HttpTransportConfig {
     /// Statuses that mean the body is stored. Empty, the default, is any 2xx.
     #[serde(default)]
     pub success_status: Vec<u16>,
+
+    /// The headers that make each answer say how many records it stored. Unset
+    /// by default, when a success is enough. Set, a send sends its records again
+    /// after any answer that doesn't confirm them all, a refusal included. Only a
+    /// 413 is a `Reject`. The receive side answers with the count once a
+    /// request's records are released, and an unarmed one with none.
+    #[serde(default)]
+    pub stored_count: Option<super::StoredCount>,
 
     /// `none` (default), `system` (the machine's proxy) or a proxy URL. See
     /// [`ProxyConfig`](crate::transport::ProxyConfig).
@@ -438,6 +461,9 @@ impl Default for HttpTransportConfig {
             framing: default_framing(),
             compression: Compression::NONE,
             success_status: Vec::new(),
+            header_files: std::collections::BTreeMap::new(),
+            reload_interval_secs: default_reload_interval_secs(),
+            stored_count: None,
             proxy: crate::transport::ProxyConfig::None,
             follow_redirects: false,
             max_retry_after_ms: default_max_retry_after_ms(),
@@ -482,6 +508,9 @@ impl std::fmt::Debug for HttpTransportConfig {
             .field("framing", &self.framing)
             .field("compression", &self.compression)
             .field("success_status", &self.success_status)
+            .field("header_files", &self.header_files)
+            .field("reload_interval_secs", &self.reload_interval_secs)
+            .field("stored_count", &self.stored_count)
             .field("proxy", &self.proxy)
             .field("follow_redirects", &self.follow_redirects)
             .field("max_retry_after_ms", &self.max_retry_after_ms)
@@ -692,7 +721,8 @@ impl HttpTransportBuilder<'_> {
     ///
     /// As [`HttpTransport::new`], and a resolver beside a proxy.
     pub async fn start(self) -> TransportResult<HttpTransport> {
-        HttpTransport::new_inner(self).await
+        // Boxed, so an app's own start-up future stays small.
+        Box::pin(HttpTransport::new_inner(self)).await
     }
 }
 
@@ -848,6 +878,11 @@ impl HttpTransport {
                 let app = build_receiver_router(
                     ReceiverState {
                         auth: config.recv_auth.compile()?,
+                        count: config
+                            .stored_count
+                            .as_ref()
+                            .map(|count| count.compile("HTTP"))
+                            .transpose()?,
                         key_param: key_param(&config.recv_path, config.recv_key_param.as_deref())?,
                         intake,
                         in_flight: in_flight.clone(),
@@ -1163,6 +1198,8 @@ fn key_param(path: &str, param: Option<&str>) -> TransportResult<Option<Arc<str>
 struct ReceiverState {
     /// The credential each POST must carry, from `recv_auth`.
     auth: Option<Arc<receive_auth::ReceiveCheck>>,
+    /// The headers of a counted answer, from `stored_count`.
+    count: Option<super::stored_count::CountHeaders>,
     /// The `recv_path` capture that is each record's routing key.
     key_param: Option<Arc<str>>,
     /// Where a request's records wait for `recv`, and its answer for them.
@@ -1329,6 +1366,15 @@ async fn ingest(
         return budget_spent();
     };
 
+    let count = state.count.as_ref().and_then(|count| {
+        let sent = request.headers().get(&count.sent)?;
+        Some((count, sent.to_str().ok()?.trim().parse::<usize>().ok()))
+    });
+    if let Some((count, None)) = &count {
+        let answer = format!("{} is not a number of records", count.sent);
+        return (axum::http::StatusCode::BAD_REQUEST, answer).into_response();
+    }
+
     // Extract W3C traceparent from incoming HTTP headers for distributed tracing
     #[cfg(feature = "transport-trace")]
     if let Some(tp) = request
@@ -1395,9 +1441,41 @@ async fn ingest(
 
     let body_len = body.len();
     let (parts, in_flight) = split_body(state.split.clone(), body, in_flight).await;
+    let records = match &parts {
+        Split::Whole(_) => 1,
+        Split::Each(records) => records.len(),
+        Split::TooMany(_) => 0,
+    };
+    // Stored, they would be answered with a count the sender never takes, and sent for ever.
+    if let Some((_, Some(sent))) = count
+        && sent != records
+        && !matches!(parts, Split::TooMany(_))
+    {
+        tracing::debug!(
+            sent,
+            read = records,
+            "HTTP body refused: its records don't add up"
+        );
+        let answer = format!(
+            "the body reads as {records} records, not the {sent} sent: send fewer per request, \
+             or use the receiver's framing"
+        );
+        return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response();
+    }
     match queue(&state, in_flight, parts, body_len, addr, &captures) {
-        Ok(None) => axum::http::StatusCode::OK.into_response(),
-        Ok(Some(held)) => held_answer(held.outcome().await),
+        // Only in memory, so no count goes with it.
+        Ok(None) if records > 0 => axum::http::StatusCode::OK.into_response(),
+        Ok(held) => {
+            let mut answer = match held {
+                Some(held) => held_answer(held.outcome().await),
+                None => axum::http::StatusCode::OK.into_response(),
+            };
+            if let Some((count, _)) = count.filter(|_| answer.status().is_success()) {
+                let headers = answer.headers_mut();
+                headers.insert(count.stored.clone(), axum::http::HeaderValue::from(records));
+            }
+            answer
+        }
         Err(refused) => refused,
     }
 }
@@ -3775,6 +3853,7 @@ pub(in crate::transport) mod tests {
         inbox.close();
         let state = ReceiverState {
             auth: None,
+            count: None,
             key_param: None,
             intake,
             in_flight: InFlightBudget::new(1024).unwrap(),

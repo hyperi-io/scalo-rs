@@ -1024,8 +1024,12 @@ async fn a_text_of_the_size_it_names_needs_no_room_to_move() {
         }],
     }
     .encode_to_vec();
-    let zstd = ::zstd::bulk::compress(&plain, 3).unwrap();
-    for (body, coding) in [(gzip(&plain), "gzip"), (zstd, "zstd")] {
+    let bodies = [
+        (gzip(&plain), "gzip"),
+        #[cfg(feature = "compression")]
+        (::zstd::bulk::compress(&plain, 3).unwrap(), "zstd"),
+    ];
+    for (body, coding) in bodies {
         assert!((2 * LIMIT - body.len()) / 3 * 2 < plain.len(), "{coding}");
         for protocol in PROTOCOLS {
             let got = call(router.clone(), logs_request(protocol, &body, Some(coding))).await;
@@ -1054,6 +1058,7 @@ async fn a_text_of_the_size_it_names_needs_no_room_to_move() {
 
 /// zstd takes the buffer of a text far larger than its body in steps, so under an
 /// app's own small budget the text is held to what leaves room to move.
+#[cfg(feature = "compression")]
 #[tokio::test]
 async fn a_text_far_larger_than_its_body_is_held_to_the_room_to_move() {
     const LIMIT: usize = 1 << 20;

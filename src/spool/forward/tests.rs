@@ -243,6 +243,128 @@ async fn an_outage_is_held_on_disk_and_never_fails_readiness() {
     assert!(spool.len() <= 1, "stored records leave the disk");
 }
 
+/// The status says what waits and since when, over a restart too, and what the far
+/// end stored or refused.
+#[tokio::test]
+async fn the_status_says_how_far_behind_the_queue_is() {
+    let dir = tempdir().unwrap();
+    let config = quick(dir.path());
+    let far = FarEnd::new(false);
+    let relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    let empty = relay.status();
+    assert_eq!((empty.waiting_blocks, empty.waiting_bytes), (0, 0));
+    assert_eq!((empty.oldest_waiting, empty.last_stored), (None, None));
+    assert!(empty.is_link_up);
+
+    relay.store(&[record("first")]).await.unwrap();
+    let one = relay.status();
+    assert_eq!(one.waiting_blocks, 1);
+    assert!(one.waiting_bytes > 0 && one.oldest_waiting.is_some());
+    until(|| !relay.status().is_link_up).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    relay.store(&[record("second")]).await.unwrap();
+    let two = relay.status();
+    assert_eq!(two.waiting_blocks, 2);
+    assert!(two.waiting_bytes > one.waiting_bytes);
+    let age = Duration::from_millis(300);
+    assert!(two.oldest_waiting >= Some(age), "{two:?}");
+    relay.close().await.unwrap();
+    drop(relay);
+
+    let relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    let opened = relay.status();
+    assert_eq!(opened.waiting_blocks, 2);
+    assert!(
+        opened.oldest_waiting >= Some(age),
+        "before any read: {opened:?}"
+    );
+    let before = SystemTime::now();
+    far.is_up.store(true, Ordering::Relaxed);
+    until(|| relay.status().waiting_blocks == 0).await;
+    let done = relay.status();
+    assert!(
+        done.is_link_up && done.last_stored >= Some(before),
+        "{done:?}"
+    );
+    assert_eq!((done.oldest_waiting, done.waiting_bytes), (None, 0));
+    assert_eq!(done.set_aside, 0);
+
+    relay.store(&[record(OVER)]).await.unwrap();
+    until(|| relay.status().set_aside == 1).await;
+    relay.close().await.unwrap();
+}
+
+/// The age is that of the block at the front, also while it waits to be gathered
+/// behind one that has gone. The gauges say the same.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn the_age_is_that_of_the_block_in_front() {
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+    let recorder = DebuggingRecorder::new();
+    let shown = recorder.snapshotter();
+    let recording = ::metrics::set_default_local_recorder(&recorder);
+    let gauge = |name: &str| {
+        let shown = shown.snapshot().into_vec().into_iter();
+        let mut shown = shown.filter(|(key, ..)| key.key().name() == name);
+        match shown.next() {
+            Some((.., DebugValue::Gauge(value))) => value.into_inner(),
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    let dir = tempdir().unwrap();
+    // A send takes one block, and the one behind it then waits to be gathered.
+    let config = StoreForwardConfig {
+        max_block_bytes: encode(&[record("old")]).len() as u64,
+        ..quick(dir.path())
+    };
+    let mut spool = Spool::open(config.spool()).await.unwrap();
+    spool.push(&encode(&[record("old")])).await.unwrap();
+    spool.close().await.unwrap();
+    let old = Duration::from_millis(500);
+    tokio::time::sleep(old).await;
+
+    let far = FarEnd::new(false);
+    let relay = StoreForward::open_gathering(&config, Arc::clone(&far), Gather::new(1 << 20, HOUR));
+    let relay = relay.await.unwrap();
+    until(|| far.tries.load(Ordering::Relaxed) > 0).await;
+    assert!(gauge("store_forward_oldest_seconds") >= old.as_secs_f64());
+    let stored = Instant::now();
+    relay.store(&[record("new")]).await.unwrap();
+    assert!(relay.status().oldest_waiting >= Some(old));
+    far.takes_ms.store(300, Ordering::Relaxed);
+    far.is_up.store(true, Ordering::Relaxed);
+    until(|| relay.status().waiting_blocks == 1).await;
+    let left = relay.status().oldest_waiting.unwrap();
+    until(|| gauge("store_forward_last_stored_timestamp_seconds") > 1.7e9).await;
+    // The two clocks can be a little apart.
+    let most = stored.elapsed() + Duration::from_millis(50);
+    assert!(left <= most, "{left:?} is over {most:?}");
+    assert!(gauge("store_forward_oldest_seconds") <= most.as_secs_f64());
+    drop(recording);
+}
+
+/// A read gives the time each of its items was written.
+#[tokio::test]
+async fn a_read_says_when_each_item_was_written() {
+    let dir = tempdir().unwrap();
+    let mut spool = Spool::open(SpoolConfig::new(dir.path().join("times")))
+        .await
+        .unwrap();
+    let started = crate::spool_codec::now_ms();
+    spool.push(b"first").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let between = crate::spool_codec::now_ms();
+    spool.push(b"second").await.unwrap();
+    assert_eq!(spool.peek_many(5, u64::MAX).await.unwrap().len(), 2);
+    let ended = crate::spool_codec::now_ms();
+    let [first, second] = *spool.peeked_ms() else {
+        panic!("{:?}", spool.peeked_ms());
+    };
+    assert!(started <= first && first < between, "{first}");
+    assert!(between <= second && second <= ended, "{second}");
+}
+
 /// Everything a record has comes back from its entry, and a cut entry is an
 /// error.
 #[test]

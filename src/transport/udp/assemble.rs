@@ -459,14 +459,7 @@ impl Assembler {
         if heartbeat.is_last && self.ended.numbers.contains_key(&heartbeat.session) {
             return;
         }
-        // A sender's first says 0, so one that says more was missed until now. A
-        // last one can be all that came of a short sender, with repair packets
-        // still to come.
-        let start = if heartbeat.is_last {
-            Numbers::start_from(heartbeat.next)
-        } else {
-            heartbeat.next
-        };
+        let start = Numbers::start_from(heartbeat.next);
         let Some(live) = self.session(heartbeat.session, start, now) else {
             return;
         };

@@ -235,6 +235,8 @@ pub(super) struct Reader {
     starts: BTreeMap<Origin, Start>,
     /// What the last look at the folder found to read.
     queue: VecDeque<Name>,
+    /// The sites it found new files of.
+    waiting: BTreeSet<String>,
     /// The file the copies in hand are to make room for. It goes first in the next
     /// look, or smaller ones would keep taking what those free.
     room_for: Option<Name>,
@@ -285,6 +287,7 @@ impl Reader {
             keys,
             starts,
             queue: VecDeque::new(),
+            waiting: BTreeSet::new(),
             room_for: None,
             short: BTreeSet::new(),
             tried: None,
@@ -309,6 +312,7 @@ impl Reader {
         let mut unknown = BTreeSet::new();
         let mut unknown_before = BTreeSet::new();
         let mut short = BTreeSet::new();
+        let mut waiting = BTreeSet::new();
         for entry in fs::read_dir(folder)? {
             let name = entry?.file_name();
             let Some(name) = name.to_str().and_then(Name::parse) else {
@@ -329,6 +333,7 @@ impl Reader {
                 } else {
                     &mut unknown
                 };
+                waiting.insert(name.0.clone());
                 keep_lowest(into, name, MOST_UNKNOWN);
                 continue;
             };
@@ -342,6 +347,7 @@ impl Reader {
                     done.add(file, start.seen);
                 } else {
                     new.add(file, start.failed);
+                    waiting.insert(name.site);
                 }
             }
         }
@@ -384,6 +390,7 @@ impl Reader {
             self.queue.push_front(first);
         }
         self.short = short;
+        self.waiting = waiting;
         for (origin, is_past_new, is_past_done) in marks {
             if let Some(start) = self.starts.get_mut(&origin) {
                 start.failed = start.failed.filter(|_| !is_past_new);
@@ -537,14 +544,24 @@ impl Reader {
         self.starts.values().map(|start| start.trouble.len()).sum()
     }
 
-    /// Whether another file of `site` may be out. One site leaves room for the rest.
+    /// Whether another file of `site` may be out. Past its first, one site takes
+    /// half of the places at most, and leaves one for each other that waits with
+    /// none and one for a site still to come.
     fn has_place(&self, site: &str) -> bool {
         let most = self.settings.max_open_files;
-        let out = |starts: &mut dyn Iterator<Item = (&Origin, &Start)>| -> usize {
-            starts.map(|(_, start)| start.in_hand.len()).sum()
+        let mut out: BTreeMap<&str, usize> = BTreeMap::new();
+        for ((of, _), start) in &self.starts {
+            if !start.in_hand.is_empty() {
+                *out.entry(of).or_default() += start.in_hand.len();
+            }
+        }
+        let taken: usize = out.values().sum();
+        let Some(&of_site) = out.get(site) else {
+            return taken < most;
         };
-        let of_site = &mut self.starts.iter().filter(|((of, _), _)| of == site);
-        out(&mut self.starts.iter()) < most && out(of_site) < most.div_ceil(2)
+        let has_none = |of: &&String| !out.contains_key(of.as_str());
+        let others = self.waiting.iter().filter(has_none).count() + 1;
+        of_site < most.div_ceil(2) && taken + others < most
     }
 
     /// The start `origin`, which something signed has named.

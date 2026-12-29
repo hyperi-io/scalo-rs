@@ -182,14 +182,16 @@ impl vector::vector_server::Vector for VectorCompatService {
         )?;
 
         let deadline = sender_deadline(request.metadata());
-        let req = request.into_inner();
+        let events = request.into_inner().events;
 
         // Convert every event before queueing any, so a failure queues nothing.
-        let mut payloads = Vec::with_capacity(req.events.len());
+        let sent = events.len();
+        let mut payloads = Vec::with_capacity(sent);
         let mut skipped = Skipped::default();
-        for event_wrapper in &req.events {
-            let Some(json_value) = event_wrapper_to_json(event_wrapper) else {
-                skipped.add(event_wrapper);
+        // Each goes once it is JSON: no limit counts them while the answer waits.
+        for event in events {
+            let Some(json_value) = event_wrapper_to_json(&event) else {
+                skipped.add(&event);
                 continue;
             };
             let payload = serde_json::to_vec(&json_value)
@@ -206,7 +208,7 @@ impl vector::vector_server::Vector for VectorCompatService {
 
         let count = payloads.len();
         let bytes = payloads.iter().map(bytes::Bytes::len).sum::<usize>();
-        let floor = if count < req.events.len() {
+        let floor = if count < sent {
             DeliveryStatus::Dropped
         } else {
             DeliveryStatus::Delivered

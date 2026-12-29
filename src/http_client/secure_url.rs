@@ -19,13 +19,13 @@ pub enum InsecureEndpoint {
     #[error("not a URL")]
     NotAUrl,
 
-    /// The scheme is not `https` and the host is not a loopback address.
-    #[error("must be https, or a loopback address")]
+    /// The URL is neither `https` nor `http` to a loopback address.
+    #[error("must be https, or http to a loopback address")]
     Plaintext,
 }
 
-/// Accept an `https` URL, or a URL whose host is loopback (`localhost`,
-/// 127.0.0.0/8 or `::1`), so a test fixture needs no certificate.
+/// Accept an `https` URL, or an `http` one whose host is loopback
+/// (`localhost`, 127.0.0.0/8 or `::1`), so a test fixture needs no certificate.
 ///
 /// `allow_insecure` accepts any URL that parses, for the audited case such as
 /// mesh-encrypted in-cluster traffic.
@@ -37,10 +37,12 @@ pub enum InsecureEndpoint {
 /// `allow_insecure` is `false`.
 pub fn require_secure_url(url: &str, allow_insecure: bool) -> Result<(), InsecureEndpoint> {
     let parsed = reqwest::Url::parse(url).map_err(|_| InsecureEndpoint::NotAUrl)?;
-    if allow_insecure
-        || parsed.scheme() == "https"
-        || parsed.host_str().is_some_and(crate::loopback::is_loopback)
-    {
+    let accepted = match parsed.scheme() {
+        "https" => true,
+        "http" => parsed.host_str().is_some_and(crate::loopback::is_loopback),
+        _ => false,
+    };
+    if accepted || allow_insecure {
         return Ok(());
     }
     Err(InsecureEndpoint::Plaintext)
@@ -72,7 +74,13 @@ mod tests {
                 false,
                 Err(InsecureEndpoint::Plaintext),
             ),
+            (
+                "ftp://localhost/token",
+                false,
+                Err(InsecureEndpoint::Plaintext),
+            ),
             ("http://idp.example/token", true, Ok(())),
+            ("ftp://localhost/token", true, Ok(())),
             ("idp.example/token", false, Err(InsecureEndpoint::NotAUrl)),
             ("idp.example/token", true, Err(InsecureEndpoint::NotAUrl)),
             ("", false, Err(InsecureEndpoint::NotAUrl)),

@@ -68,6 +68,7 @@ impl Link {
             max_unpacked_bytes: 64 * 1024,
             keep: LONG,
             max_kept_bytes: None,
+            drop_sent_when_full: false,
         };
         let key = SigningKey::from_pem(self.sites[site].0.as_bytes()).unwrap();
         Outbox::open(settings, key, Arc::new(AtomicU64::new(u64::MAX))).unwrap()
@@ -714,6 +715,37 @@ fn a_number_used_again_is_read_again_and_once() {
     }
 }
 
+/// A site past its first file leaves a place for each site that has none, those
+/// here and one that comes later, however long the others' files stay out.
+#[test]
+fn a_site_that_comes_late_finds_a_place() {
+    for (busy, late) in [(&["a", "b"][..], "c"), (&["a", "b", "c"][..], "d")] {
+        let link = Link::new(&["a", "b", "c", "d"]);
+        for site in busy.iter().chain([&late]) {
+            let mut sender = link.sender(site);
+            for name in ["x", "y", "z"] {
+                sender.put(&block(name)).unwrap();
+            }
+        }
+        for site in busy {
+            link.copy(site, |_| true);
+        }
+        let mut reader = link.reader(LONG);
+        let mut stuck = look(&mut reader);
+        stuck.extend(look(&mut reader));
+        assert_eq!(stuck.len(), 3, "{busy:?}");
+        for site in busy {
+            assert!(stuck.iter().any(|of| of.origin.0 == *site), "{site}");
+        }
+        link.copy(late, |_| true);
+        let came: Vec<String> = look(&mut reader)
+            .into_iter()
+            .map(|of| of.origin.0)
+            .collect();
+        assert_eq!(came, [late]);
+    }
+}
+
 /// One site takes half of the places at most, and a start of its sender that
 /// follows another is read before anyone accepts it.
 #[test]
@@ -737,7 +769,7 @@ fn sites_share_the_places_and_a_new_start_is_named() {
             let of_site = round.iter().filter(|checked| checked.origin.0 == site);
             assert!(of_site.count() <= 2, "{site}");
         }
-        assert!(turn > 0 || round.len() == 4, "both sites in the first");
+        assert!(turn > 0 || round.len() == 3, "both sites in the first");
         for checked in round {
             starts.insert(checked.origin.clone());
             assert!(all.insert((checked.origin.clone(), checked.number)));

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::assemble::{Limits, message_cost};
 use super::packet::{Layout, MAX_NAME, MIN_MESSAGE, MIN_PIECE, Repair, WIRE_BYTES};
+use crate::transport::address;
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::filter::FilterRule;
 use crate::transport::in_flight::InFlightBudget;
@@ -152,11 +153,8 @@ impl UdpConfig {
     /// `TransportError::Config` naming the setting that can't be used.
     pub fn validate(&self) -> TransportResult<()> {
         let fail = |what: &str| Err(TransportError::Config(format!("udp: {what}")));
-        let is_address = |(host, port): (&str, &str)| {
-            !host.is_empty() && port.parse::<u16>().is_ok_and(|port| port > 0)
-        };
-        if !self.address.rsplit_once(':').is_some_and(is_address) {
-            return fail("address must be host:port");
+        if address::split(&self.address).is_none_or(|(_, port)| port == 0) {
+            return fail("address must be host:port or [v6]:port");
         }
         if !(576..=LARGEST_DATAGRAM).contains(&self.datagram_bytes) {
             return fail("datagram_bytes must be from 576 to 8972");
@@ -353,12 +351,13 @@ mod tests {
     #[test]
     fn a_setting_out_of_range_is_named() {
         type Change<T> = fn(&mut T);
-        let send: [(&str, Change<UdpConfig>); 14] = [
+        let send: [(&str, Change<UdpConfig>); 15] = [
             ("address", |c| c.address = String::new()),
             ("address", |c| c.address = "host".into()),
             ("address", |c| c.address = "host:70000".into()),
             ("address", |c| c.address = "host:0".into()),
             ("address", |c| c.address = ":7400".into()),
+            ("address", |c| c.address = "::1".into()),
             ("repair_delay_ms", |c| c.repair_delay_ms = 30_001),
             ("burst_packets", |c| c.rate_bytes_per_sec = 1000),
             ("datagram_bytes", |c| c.datagram_bytes = 575),

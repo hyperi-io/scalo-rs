@@ -291,7 +291,7 @@ impl SyslogConfig {
     /// `TransportError::Config` naming the key at fault.
     pub(super) fn validate(&self) -> TransportResult<()> {
         let fail = |what: String| Err(TransportError::Config(format!("syslog: {what}")));
-        if host_of(&self.address).is_none() {
+        if crate::transport::address::split(&self.address).is_none() {
             return fail(format!(
                 "address `{}` is not host:port or [v6]:port",
                 self.address
@@ -359,20 +359,4 @@ fn is_sd_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'=' | b']' | b'"'))
-}
-
-/// The port of an address [`host_of`] takes.
-pub(super) fn port_of(address: &str) -> Option<u16> {
-    host_of(address)?;
-    address.rsplit_once(':')?.1.parse().ok()
-}
-
-/// The host part of `host:port` or `[v6]:port`.
-pub(super) fn host_of(address: &str) -> Option<&str> {
-    if let Some(rest) = address.strip_prefix('[') {
-        let (host, port) = rest.split_once("]:")?;
-        return port.parse::<u16>().ok().map(|_| host);
-    }
-    let (host, port) = address.rsplit_once(':')?;
-    (!host.is_empty() && !host.contains(':') && port.parse::<u16>().is_ok()).then_some(host)
 }

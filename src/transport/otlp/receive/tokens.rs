@@ -13,9 +13,9 @@ use arc_swap::ArcSwap;
 use http::HeaderMap;
 use http::header::AUTHORIZATION;
 
-use super::super::files::{Check, Files};
 use super::config::ReceiveToken;
 use crate::http_server::inbound::{BearerTokens, Rejection, weak_bearer};
+use crate::transport::credential_files::{Check, Files};
 use crate::transport::error::{TransportError, TransportResult};
 
 /// One configured entry's tokens, and whether this load read them.
@@ -47,7 +47,7 @@ impl Tokens {
             return Ok(None);
         }
         let paths = configured.iter().filter_map(|t| t.path.clone());
-        let files = Files::new(paths.map(Into::into).collect(), reload_interval);
+        let files = Files::new("otlp", paths.map(Into::into).collect(), reload_interval);
         let (accepted, unread) = read(configured, None);
         if let Some(refused) = unread.into_iter().next() {
             return Err(refused);
@@ -63,7 +63,7 @@ impl Tokens {
     pub(super) async fn check(&self, headers: &HeaderMap) -> Result<Arc<str>, Rejection> {
         let (accepted, configured) = (Arc::clone(&self.accepted), Arc::clone(&self.configured));
         self.files
-            .check(Check::Due, move || {
+            .check(Check::Due, Files::LONGEST_WAIT, move || {
                 // One bad file holds back no other: its last tokens stay.
                 let (next, unread) = read(&configured, Some(&accepted.load()));
                 accepted.store(Arc::new(next));

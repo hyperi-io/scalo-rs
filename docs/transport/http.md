@@ -28,6 +28,7 @@ transport:
 - `auth` is `none`, `basic` (`username`, `password`), `bearer` (`token`) or `api_key` (`header`, `key`). A `failover` entry with its own `auth` sends that one instead.
 - `user:password@` in an endpoint URL is basic auth, and an endpoint with both that and `auth` is refused at build.
 - `headers` go on every request. Their values are secrets, like passwords and tokens: they serialise as `***REDACTED***`, are marked sensitive on the request, and never appear in `Debug`, an error or a log. A header the sender sets itself (`Content-Type`, `Content-Encoding`, the `auth` header) wins over one of the same name here. Env vars can't name a header with a `-` in it, so set `headers` in a file.
+- `header_files` names a header, the file its value is in and text to put before it, such as `Authorization: {path: /run/secrets/token, prefix: "Bearer "}`. A send reads the files again every `reload_interval_secs` (30), and when an endpoint answers 401 or 403. The records then go with the new value at the next send. A file that can't be read leaves the last value in use, logged once. A name in `header_files` can't be in `headers` or `auth` too, or be one the sender sets itself.
 - `user_agent` unset sends no `User-Agent`.
 - Logs, errors and `Debug` show each URL without its user name, password and query.
 
@@ -100,6 +101,8 @@ Each status maps to an answer, and the answer tells the caller what to do with i
 - A failed TLS handshake (an untrusted or misnamed certificate, a key off `tls.pin_sha256`, a client certificate the endpoint turns away, no version, suite or group in common) is not retried. When no other endpoint takes the body or is worth a retry, the answer is `Fatal(Config)` naming the `TlsFailure`.
 - `Retry-After` is taken in seconds or as an HTTP date, capped at `max_retry_after_ms`. A past date waits nothing. A `max_retry_after_ms` of 0 leaves the caller's own schedule in charge.
 - A listed 202 counts as stored. Left out of the list, it is sent again, because accepted isn't stored. When no endpoint stores a body, `link_fault()` answers `ProxyRefused` if the proxy rejected a tunnel, else why the first endpoint that turned it down did, such as `StatusNotStored(202)`, or `Misconfigured` for a `Fatal(Config)` status or a failed TLS handshake. A busy endpoint sets no fault. The log names the fault once and a stored send clears it. `is_healthy()` leaves it out, because a service fed by push gets nothing to send once it isn't ready.
+
+`stored_count` makes an endpoint say how many records it stored, and takes no other answer as `Ok` ([http-counted-answer.md](http-counted-answer.md)).
 
 Each body goes to `endpoint`, then each `failover` endpoint in order, starting from `endpoint` on every send. The first `Ok` or `Reject` is the answer. When every endpoint fails, a busy or unreachable one anywhere makes the answer a retry, with the longest `Retry-After` any gave, and otherwise it is `Fatal(Config)` naming each endpoint and its status. The endpoints are one destination, so a receiver that drops repeats by record id sees the same ids from each.
 

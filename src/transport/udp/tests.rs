@@ -324,18 +324,25 @@ fn sessions_come_and_go() {
     sink.wait(IDLE * 2);
     assert_eq!(sink.count("udp_sessions_joined_late_total"), 1);
     assert_eq!((sink.count("lost"), sink.got.len()), (1, 2));
-    // Nor for the few a first heartbeat tells of.
-    let mut sink = Sink::new(limits(), BUDGET);
-    let mut third = Source::new(3);
-    (third.next, third.records) = (5, 20);
-    sink.packet(&third.beat(false), false);
-    third.records += 2;
-    third.next += 1;
-    sink.take(&third.one("h"));
-    sink.wait(IDLE * 2);
-    assert_eq!(sink.count("udp_sessions_joined_late_total"), 1);
-    assert_eq!((sink.count("lost"), sink.got.len()), (1, 1));
-    assert_eq!(sink.count("udp_records_lost_total"), 2);
+    // Nor for the ones a first heartbeat tells of, unless they are so few that
+    // the sender has just begun. One more is lost after it.
+    for (next, late, messages, records) in [(5, 0, 6, 22), (64, 0, 65, 22), (65, 1, 1, 2)] {
+        let mut sink = Sink::new(limits(), BUDGET);
+        let mut third = Source::new(3);
+        (third.next, third.records) = (next, 20);
+        sink.packet(&third.beat(false), false);
+        third.records += 2;
+        third.next += 1;
+        sink.take(&third.one("h"));
+        sink.wait(IDLE * 2);
+        assert_eq!(sink.count("udp_sessions_joined_late_total"), late, "{next}");
+        assert_eq!(
+            (sink.count("lost"), sink.got.len()),
+            (messages, 1),
+            "{next}"
+        );
+        assert_eq!(sink.count("udp_records_lost_total"), records, "{next}");
+    }
     // All that comes of one that closed at once is its last heartbeat, then the
     // repair packets of its only message.
     let mut sink = Sink::new(limits(), BUDGET);

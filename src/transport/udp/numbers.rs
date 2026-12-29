@@ -19,8 +19,8 @@ use tokio::time::Instant;
 
 /// The most settled stretches kept apart by unseen numbers.
 const MAX_STRETCHES: usize = 4096;
-/// A session whose first message has at most this number began at 0: the ones
-/// before it are lost or late, not from before the receiver was there.
+/// A session first heard of at this number or below it began at 0: the messages
+/// before are lost or late, not from before the receiver was there.
 const EARLY: u64 = 64;
 /// The sender's progress is noted this many times in an idle time.
 const MARKS: u32 = 8;
@@ -95,7 +95,7 @@ pub(super) struct Numbers {
 }
 
 impl Numbers {
-    /// Where the numbers of a session first seen at message `first` begin.
+    /// Where the numbers of a session first heard of at `first` begin.
     pub(super) const fn start_from(first: u64) -> u64 {
         if first <= EARLY { 0 } else { first }
     }

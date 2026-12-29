@@ -982,6 +982,17 @@ async fn a_pop_leaves_what_no_peek_returned() {
         remove(&path.join("0.q"));
         std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)), "{policy:?}");
         assert_eq!(spool.peek().await.unwrap(), Some(record(3)), "{policy:?}");
+        // Setting the front aside passes the lost segment before the pop does.
+        assert_eq!(spool.peek_many(4, u64::MAX).await.unwrap().len(), 4);
+        remove(&path.join("1.q"));
+        assert_eq!(spool.set_front_aside().await.unwrap(), None, "{policy:?}");
+        std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)), "{policy:?}");
+        assert_eq!(spool.peek().await.unwrap(), Some(record(6)), "{policy:?}");
+        // What `pop_many` removed is no longer the item a later `pop` expects.
+        assert_eq!(spool.peek_many(2, u64::MAX).await.unwrap().len(), 2);
+        spool.pop_many(1).await.unwrap();
+        spool.pop().await.unwrap();
+        assert_eq!(spool.peek().await.unwrap(), Some(record(8)), "{policy:?}");
     }
     // With no record after it, there is nothing to leave.
     let dir = tempdir().unwrap();

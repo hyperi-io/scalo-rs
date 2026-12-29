@@ -7,7 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -19,11 +19,14 @@ use crate::otel_endpoint::{
 use crate::sensitive::SensitiveString;
 use crate::tls::{ClientTls, ClientTlsConfig};
 use crate::transport::connect_to::ConnectTo;
+use crate::transport::credential_files::{
+    HeaderFile, HeaderReader, Watched, read_headers, refuse_twice,
+};
 use crate::transport::error::{TransportError, TransportResult};
-use crate::transport::filter::{FilterAction, FilterRule};
+use crate::transport::filter::FilterRule;
+use crate::transport::stored_count::{StoredCount, check_count};
 
 use super::Signal;
-use super::files::{HeaderReader, Watched};
 
 /// How the transport reaches the collector.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,116 +60,6 @@ pub const OTLP_ACCEPTS: Accepts =
     Accepts::new("transport.otlp.compression", &[Codec::None, Codec::Gzip])
         .without_level()
         .external();
-
-/// A header whose value is read from a file: a token that a secret store
-/// rewrites.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HeaderFile {
-    /// The file. White space round its content is left out.
-    pub path: PathBuf,
-    /// Text put before the content, such as `"Bearer "`.
-    pub prefix: String,
-}
-
-/// The two headers that make an answer say how many records it stored.
-///
-/// The request carries its record count in `sent_header`, and only an answer
-/// with the same number in `stored_header` is a delivery. A proxy that answers
-/// by itself never confirms a request, and one that adds a fixed number confirms
-/// only a request of that many records.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[non_exhaustive]
-pub struct StoredCount {
-    /// Request header: the records in it.
-    pub sent_header: String,
-    /// Response header: the records stored.
-    pub stored_header: String,
-}
-
-/// Headers the protocols and their servers set, which would confirm a send by
-/// accident or break the request.
-const PROTOCOL_HEADERS: [&str; 18] = [
-    "accept",
-    "authorization",
-    "connection",
-    "content-encoding",
-    "content-length",
-    "content-type",
-    "date",
-    "grpc-accept-encoding",
-    "grpc-encoding",
-    "grpc-message",
-    "grpc-message-type",
-    "grpc-status",
-    "grpc-timeout",
-    "host",
-    "te",
-    "trailer",
-    "transfer-encoding",
-    "user-agent",
-];
-
-impl StoredCount {
-    /// The count sent in `sent_header` and answered in `stored_header`.
-    pub fn new(sent_header: impl Into<String>, stored_header: impl Into<String>) -> Self {
-        Self {
-            sent_header: sent_header.into(),
-            stored_header: stored_header.into(),
-        }
-    }
-
-    /// The header names, lower case.
-    ///
-    /// # Errors
-    ///
-    /// `TransportError::Config` for a name that isn't one for text, one of
-    /// [`PROTOCOL_HEADERS`], or the same name twice, which a server that echoes
-    /// headers would confirm.
-    pub(super) fn compile(&self) -> TransportResult<CountHeaders> {
-        if self.sent_header.eq_ignore_ascii_case(&self.stored_header) {
-            return Err(TransportError::Config(
-                "OTLP: stored_count needs two different headers".to_string(),
-            ));
-        }
-        let name = |key: &str, name: &str| {
-            reqwest::header::HeaderName::from_bytes(name.as_bytes())
-                .ok()
-                // gRPC reads such a value as base64.
-                .filter(|parsed| !parsed.as_str().ends_with("-bin"))
-                .filter(|parsed| !PROTOCOL_HEADERS.contains(&parsed.as_str()))
-                .ok_or_else(|| {
-                    TransportError::Config(format!(
-                        "OTLP: stored_count.{key} {name:?} is not a header name for text, or \
-                         the protocol uses it"
-                    ))
-                })
-        };
-        Ok(CountHeaders {
-            sent: name("sent_header", &self.sent_header)?,
-            stored: name("stored_header", &self.stored_header)?,
-        })
-    }
-}
-
-/// [`StoredCount`], checked.
-#[derive(Debug, Clone)]
-pub(super) struct CountHeaders {
-    pub(super) sent: reqwest::header::HeaderName,
-    pub(super) stored: reqwest::header::HeaderName,
-}
-
-impl CountHeaders {
-    /// Whether `answer` says that all `sent` records are stored.
-    pub(super) fn confirms(&self, answer: &reqwest::header::HeaderMap, sent: usize) -> bool {
-        let mut counts = answer.get_all(&self.stored).iter();
-        let stored = counts
-            .next()
-            .and_then(|count| count.to_str().ok()?.trim().parse::<usize>().ok());
-        stored == Some(sent) && counts.next().is_none()
-    }
-}
 
 /// OTLP transport configuration, read from `transport.otlp` or from the
 /// `otlp` section of a [`TransportConfig`](crate::transport::TransportConfig).
@@ -416,24 +309,7 @@ impl OtlpConfig {
         read: &dyn Fn(&Path) -> std::io::Result<String>,
     ) -> TransportResult<BTreeMap<String, SensitiveString>> {
         let mut headers = self.headers.clone();
-        for (name, HeaderFile { path, prefix }) in &self.header_files {
-            let refuse = |why: &str| {
-                TransportError::Config(format!(
-                    "OTLP: header {name:?} from {}: {why}",
-                    path.display()
-                ))
-            };
-            let text = read(path)
-                .map(zeroize::Zeroizing::new)
-                .map_err(|e| refuse(&e.to_string()))?;
-            if text.trim().is_empty() {
-                return Err(refuse("the file is empty"));
-            }
-            headers.insert(
-                name.clone(),
-                SensitiveString::from(format!("{prefix}{}", text.trim())),
-            );
-        }
+        headers.extend(read_headers("OTLP", &self.header_files, read)?);
         Ok(headers)
     }
 
@@ -467,35 +343,15 @@ impl OtlpConfig {
                 "OTLP: timeout_ms must be above 0".to_string(),
             ));
         }
-        if let Some(count) = &self.stored_count
-            && let Some(name) = (self.headers.keys().chain(self.header_files.keys())).find(|name| {
-                name.eq_ignore_ascii_case(&count.sent_header)
-                    || name.eq_ignore_ascii_case(&count.stored_header)
-            })
-        {
-            return Err(TransportError::Config(format!(
-                "OTLP: stored_count's {name:?} is a configured header too"
-            )));
-        }
-        let mut names = std::collections::HashSet::new();
-        let mut all = self.headers.keys().chain(self.header_files.keys());
-        if let Some(twice) = all.find(|name| !names.insert(name.to_ascii_lowercase())) {
-            return Err(TransportError::Config(format!(
-                "OTLP: header {twice:?} is set twice in headers and header_files"
-            )));
-        }
-        if self.stored_count.is_some()
-            && self
-                .filters_out
-                .iter()
-                .any(|filter| filter.action == FilterAction::Drop)
-        {
-            return Err(TransportError::Config(
-                "OTLP: stored_count is set beside an outbound drop filter, which answers Ok \
-                 for a record it never sends"
-                    .to_string(),
-            ));
-        }
+        let names = self.headers.keys().chain(self.header_files.keys());
+        check_count(
+            "OTLP",
+            self.stored_count.as_ref(),
+            names.map(String::as_str),
+            &self.filters_out,
+        )?;
+        let names = self.headers.keys().chain(self.header_files.keys());
+        refuse_twice("OTLP", names.map(String::as_str))?;
         OTLP_ACCEPTS
             .check(self.compression)
             .map_err(|e| TransportError::Config(format!("OTLP: {e}")))?;

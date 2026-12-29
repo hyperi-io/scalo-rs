@@ -58,6 +58,7 @@ use self::format::Formatter;
 use self::relp::{Answer, RelpError, RelpSession};
 use self::stream::{ConnectError, Connector, Idle, Stream, check_idle};
 use super::ack::DeadLetterReason;
+use super::address;
 use super::core::{Lifecycle, Meter};
 use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
@@ -196,9 +197,10 @@ impl SyslogTransport {
         if resolver.is_some() {
             super::resolver::refuse_proxy(&config.proxy, "syslog")?;
         }
+        // `validate` refused an address without them.
+        let (host, port) = address::split(&config.address).unwrap_or_default();
         let tls = if config.uses_tls() {
             let section = config.tls.clone().unwrap_or_default();
-            let host = config::host_of(&config.address).unwrap_or_default();
             let name = section.server_name.as_deref().unwrap_or(host).to_string();
             let server_name = ServerName::try_from(name.clone()).map_err(|e| {
                 TransportError::Config(format!("syslog: TLS server name `{name}`: {e}"))
@@ -235,12 +237,7 @@ impl SyslogTransport {
             send_timeout: Duration::from_millis(config.send_timeout_ms),
             relp_window: config.relp_window,
             connector: Connector::new(
-                (
-                    config::host_of(&config.address)
-                        .unwrap_or_default()
-                        .to_string(),
-                    config::port_of(&config.address).unwrap_or_default(),
-                ),
+                (host.to_string(), port),
                 Duration::from_millis(config.connect_timeout_ms),
                 tls,
                 config.proxy.dialer()?,

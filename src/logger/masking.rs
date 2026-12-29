@@ -1510,19 +1510,36 @@ mod tests {
         assert_eq!(strip("lone \x1b escape"), "lone \x1b escape");
     }
 
+    /// A key after `::` ends a path when one colon follows it, and is a key when
+    /// `=` does.
     #[test]
-    fn a_text_writer_masks_key_colon_value() {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        {
-            let mut writer = writer(&buf, &["password", "auth"], false);
-            io::Write::write_all(&mut writer, b"INFO app: retry password: hunter2 later\n")
-                .unwrap();
+    fn a_text_writer_masks_a_key_with_colons() {
+        for (line, want) in [
+            (
+                "INFO app: retry password: hunter2 later\n",
+                "INFO app: retry password: [CREDENTIAL_FIELD_REDACTED] later\n",
+            ),
+            (
+                "retry password::hunter2\n",
+                "retry password::[CREDENTIAL_FIELD_REDACTED]\n",
+            ),
+            (
+                "profile::db::password: hunter2\n",
+                "profile::db::password: hunter2\n",
+            ),
+            (
+                "profile::db::password=hunter2\n",
+                "profile::db::password=[CREDENTIAL_FIELD_REDACTED]\n",
+            ),
+        ] {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut writer = writer(&buf, &["password", "auth"], false);
+                io::Write::write_all(&mut writer, line.as_bytes()).unwrap();
+            }
+            let guard = buf.lock().unwrap();
+            assert_eq!(String::from_utf8_lossy(&guard), want);
         }
-        let guard = buf.lock().unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&guard),
-            "INFO app: retry password: [CREDENTIAL_FIELD_REDACTED] later\n"
-        );
     }
 
     /// Each `logger.scrub` option against a line it changes the result of:

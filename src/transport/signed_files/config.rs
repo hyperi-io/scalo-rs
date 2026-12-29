@@ -71,6 +71,10 @@ pub struct SignedFilesConfig {
     /// Bytes of files kept in all, past which the oldest go before
     /// `keep_hours`. One not yet in `pickup_path` never goes. Unset, no limit.
     pub max_kept_bytes: Option<u64>,
+    /// While the disk is too full for the next file, delete the oldest files
+    /// already copied to `pickup_path`, before `keep_hours`. Needs
+    /// `pickup_path`. Default false: a send waits for room.
+    pub drop_sent_when_full: bool,
     /// Milliseconds between signed lists of what was sent, which show the
     /// reader what is missing. Default 3600000.
     pub list_interval_ms: u64,
@@ -91,6 +95,7 @@ impl Default for SignedFilesConfig {
             max_record_bytes: MAX_RECORD_BYTES,
             keep_hours: 72,
             max_kept_bytes: None,
+            drop_sent_when_full: false,
             list_interval_ms: 3_600_000,
             filters_out: Vec::new(),
             listen: None,
@@ -136,6 +141,9 @@ impl SignedFilesConfig {
         if self.max_kept_bytes == Some(0) {
             return bad("max_kept_bytes must be above 0, or unset for no limit");
         }
+        if self.drop_sent_when_full && pickup.is_none() {
+            return bad("drop_sent_when_full needs pickup_path, which shows what was copied");
+        }
         if self.keep_hours == 0 || self.list_interval_ms < 1000 {
             return bad("keep_hours must be above 0 and list_interval_ms at least 1000");
         }
@@ -145,6 +153,7 @@ impl SignedFilesConfig {
             max_unpacked_bytes: self.max_unpacked_bytes,
             keep: Duration::from_hours(self.keep_hours.into()),
             max_kept_bytes: self.max_kept_bytes,
+            drop_sent_when_full: self.drop_sent_when_full,
         })
     }
 }
@@ -185,7 +194,10 @@ pub struct SignedFilesListenConfig {
     /// How old a site's newest list can be before the site is reported quiet, in
     /// ms. Default 7200000, two of a sender's lists.
     pub quiet_ms: u64,
-    /// Files read at once. One site takes half at most, rounded up. Default 4.
+    /// Files read at once. A site takes half at most, rounded up, and past its
+    /// first file it leaves a place for each site that has none and one spare.
+    /// More places than sites gives each one, whatever holds the others up.
+    /// Default 4.
     pub max_open_files: usize,
     /// The largest record read, as a line of its file. A file with a larger one
     /// is reported `invalid`. Default 16777216.

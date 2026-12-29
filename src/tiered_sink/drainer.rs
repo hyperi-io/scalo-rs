@@ -8,7 +8,9 @@
 
 //! Background drain task for spooled messages.
 
-use crate::spool_codec::{Decoders, QueueCell, StoreMetrics, Unreadable, written_ms};
+use crate::spool_codec::{
+    Decoders, QueueCell, StoreMetrics, Unreadable, front_written_ms, written_ms,
+};
 use crate::tiered_sink::acks::Acks;
 use crate::tiered_sink::tiered::{Spill, Writer};
 use crate::tiered_sink::{CircuitBreaker, DrainStrategy};
@@ -1167,20 +1169,6 @@ fn note_hold(result: &DrainResult, held: &AtomicBool) {
     } else {
         tracing::info!("The spill's next entry reads again, so the drain resumes");
     }
-}
-
-/// When the next entry in `receiver` was written, read and returned to the
-/// queue, 0 for none.
-pub(crate) fn front_written_ms(receiver: &mut Receiver) -> u64 {
-    let front = match receiver.read(1, u64::MAX, None) {
-        Ok(taken) if taken.entries > 0 => receiver
-            .taken()
-            .first()
-            .map_or_default(|raw| written_ms(raw)),
-        _ => 0,
-    };
-    receiver.commit(0, None);
-    front
 }
 
 /// Records one pass takes: `max_records`, held to a second's worth at `rate`

@@ -139,11 +139,10 @@ pub fn is_shutdown() -> bool {
 /// Trigger shutdown programmatically.
 ///
 /// Cancels the global token. All modules listening on it will
-/// begin their drain/cleanup sequence.
+/// begin their drain/cleanup sequence. A module that takes the token later
+/// gets it already cancelled.
 pub fn trigger() {
-    if let Some(t) = TOKEN.get() {
-        t.cancel();
-    }
+    token().cancel();
 }
 
 /// Wait for SIGTERM or SIGINT, then trigger shutdown.
@@ -424,14 +423,6 @@ mod tests {
     }
 
     #[test]
-    fn trigger_cancels_token() {
-        let t = CancellationToken::new();
-        assert!(!t.is_cancelled());
-        t.cancel();
-        assert!(t.is_cancelled());
-    }
-
-    #[test]
     fn token_is_cloneable_and_shared() {
         let t = CancellationToken::new();
         let c1 = t.clone();
@@ -444,14 +435,6 @@ mod tests {
 
         assert!(c1.is_cancelled());
         assert!(c2.is_cancelled());
-    }
-
-    #[test]
-    fn multiple_triggers_are_idempotent() {
-        let t = CancellationToken::new();
-        t.cancel();
-        t.cancel(); // second cancel should not panic
-        assert!(t.is_cancelled());
     }
 
     #[tokio::test]

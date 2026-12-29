@@ -40,7 +40,6 @@
 mod config;
 #[cfg(test)]
 mod delivery_tests;
-mod files;
 mod log_table;
 mod metrics;
 pub mod proto;
@@ -50,8 +49,9 @@ mod record;
 #[cfg(test)]
 mod tests;
 
+pub use super::{HeaderFile, StoredCount};
 pub use crate::transport::TIME_UNIX_NANO_HEADER;
-pub use config::{HeaderFile, OTLP_ACCEPTS, OtlpConfig, OtlpProtocol, StoredCount};
+pub use config::{OTLP_ACCEPTS, OtlpConfig, OtlpProtocol};
 pub use log_table::{LogRow, iter_log_rows, log_rows};
 pub use metrics::OtlpMetricExporter;
 /// The request [`log_rows`] reads. It decodes from protobuf with `prost` and
@@ -89,20 +89,20 @@ use tonic_types::StatusExt as _;
 use super::ack::{DeadLetterReason, SinkConfirmation};
 use super::connect_to::ConnectTo;
 use super::core::{Lifecycle, Meter};
+use super::credential_files::{Check, Files, HeaderReader};
 use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::filter::{TransportFilterEngine, TransportFilterTierConfig};
 use super::link::{LinkFault, Unstored};
 use super::proxy::Scheme;
 use super::resolver::ConnectResolver;
+use super::stored_count::CountHeaders;
 use super::tonic_channel::{Channels, LONGEST_TIMEOUT};
 use super::traits::{TransportBase, TransportSender};
 use super::types::{PayloadFormat, SendResult};
 use super::work_batch::{Record, RecordMeta};
 use crate::compression::Compression;
 use crate::response_body::CappedReadError;
-use config::CountHeaders;
-use files::{Check, Files, HeaderReader};
 use record::OtlpResource;
 
 /// The most characters of a collector's error text a result carries.
@@ -493,10 +493,11 @@ impl OtlpTransport {
         let stored_count = config
             .stored_count
             .as_ref()
-            .map(config::StoredCount::compile)
+            .map(|count| count.compile("OTLP"))
             .transpose()?;
         let unstored = EachSignal::default();
         let files = Files::new(
+            "otlp",
             config.files(&source.read_header),
             Duration::from_secs(config.reload_interval_secs),
         );
@@ -637,15 +638,13 @@ impl OtlpTransport {
     /// some of its own.
     async fn refresh(&self, check: Check, deadline: Instant) -> bool {
         let (wire, source) = (Arc::clone(&self.wire), Arc::clone(&self.source));
-        let checked = self.files.check(check, move || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let checked = self.files.check(check, left / 2, move || {
             let next = source.wire().map_err(|e| e.to_string())?;
             wire.store(Arc::new(next));
             Ok(())
         });
-        let left = deadline.saturating_duration_since(Instant::now());
-        tokio::time::timeout(left / 2, checked)
-            .await
-            .unwrap_or(false)
+        checked.await
     }
 
     /// Why the TLS handshake behind `error` failed, named on this transport's

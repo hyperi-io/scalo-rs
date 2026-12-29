@@ -468,6 +468,16 @@ impl ServiceMetrics {
                     "store_forward_link_up",
                     "0 from a store and forward block that wasn't stored until one is",
                 ),
+                Series::gauge(
+                    "store_forward_oldest_seconds",
+                    "Age of the oldest store and forward block on disk, 0 for none",
+                )
+                .unit(Unit::Seconds),
+                Series::gauge(
+                    "store_forward_last_stored_timestamp_seconds",
+                    "Unix time the far end last stored a store and forward block",
+                )
+                .unit(Unit::Seconds),
                 Series::counter(
                     "store_forward_set_aside_total",
                     "Records a store and forward queue kept aside, or entries for damaged and undecodable",

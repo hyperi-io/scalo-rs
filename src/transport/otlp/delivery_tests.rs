@@ -22,13 +22,13 @@ use opentelemetry_proto::tonic::common::v1::any_value::Value;
 use prost::Message as _;
 use tonic::Code;
 
-use super::files::{Check, Files};
 use super::{
     HeaderFile, OtlpConfig, OtlpProtocol, OtlpTransport, StoredCount, TooBig, grpc_failure,
 };
 use crate::compression::Codec;
 use crate::tls::test_pki::TestCa;
 use crate::tls::{ClientTlsConfig, TrustChoice};
+use crate::transport::credential_files::{Check, Files};
 use crate::transport::filter::{FilterAction, FilterRule};
 use crate::transport::{
     ConnectResolver, LinkFault, PayloadFormat, ProxyConfig, Record, RecordMeta, SendResult,
@@ -877,12 +877,12 @@ async fn files_are_checked_once_an_interval() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("token");
     tokio::fs::write(&path, "one").await.unwrap();
-    let files = Files::new(vec![path.clone().into()], EVERY);
+    let files = Files::new("otlp", vec![path.clone().into()], EVERY);
     let builds = Arc::new(Mutex::new(0));
     let check = async |when, result: Result<(), String>| {
         let builds = Arc::clone(&builds);
         files
-            .check(when, move || {
+            .check(when, Files::LONGEST_WAIT, move || {
                 *builds.lock().unwrap() += 1;
                 result
             })
@@ -913,7 +913,7 @@ async fn files_are_checked_once_an_interval() {
     // failed, are read again: what is in use may not be built from them.
     let changed_under_it = |text: &'static str| {
         let path = path.clone();
-        files.check(Check::Now, move || {
+        files.check(Check::Now, Files::LONGEST_WAIT, move || {
             crate::tls::test_pki::write(&path, text);
             Ok(())
         })
@@ -931,7 +931,9 @@ async fn files_are_checked_once_an_interval() {
     // A check that hangs is left to it after five seconds.
     tokio::fs::write(&path, "hangs").await.unwrap();
     let (hang_up, hung) = std::sync::mpsc::channel::<()>();
-    let hanging = files.check(Check::Now, move || hung.recv().map_err(|e| e.to_string()));
+    let hanging = files.check(Check::Now, Files::LONGEST_WAIT, move || {
+        hung.recv().map_err(|e| e.to_string())
+    });
     let (got, ()) = tokio::join!(hanging, tokio::time::advance(Files::LONGEST_WAIT));
     assert!(!got, "nobody waits for it any longer");
     assert!(files.is_checking());
@@ -945,7 +947,9 @@ async fn files_are_checked_once_an_interval() {
     // goes out without waiting for it.
     tokio::fs::write(&path, "three").await.unwrap();
     let (go, wait) = std::sync::mpsc::channel::<()>();
-    let left = files.check(Check::Now, move || wait.recv().map_err(|e| e.to_string()));
+    let left = files.check(Check::Now, Files::LONGEST_WAIT, move || {
+        wait.recv().map_err(|e| e.to_string())
+    });
     {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(std::pin::pin!(left).poll(&mut context).is_pending());
