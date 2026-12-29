@@ -40,6 +40,7 @@ pub enum Feed {
     Otlp,
     OtlpJson,
     UdpPackets,
+    SignedFiles,
 }
 
 /// One entry point, called with the input after the pick byte.
@@ -100,6 +101,11 @@ pub fn entries() -> Vec<Entry> {
     entries.push(entry(Feed::UdpPackets, |input| {
         #[cfg(fuzzing)]
         scalo::transport::udp::take_packets(input);
+        let _ = input;
+    }));
+    entries.push(entry(Feed::SignedFiles, |input| {
+        #[cfg(fuzzing)]
+        scalo::transport::signed_files::read_signed_files(input);
         let _ = input;
     }));
     entries
@@ -289,6 +295,16 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
         .map(|request| request.as_bytes().to_vec())
         .into(),
         Feed::UdpPackets => udp_seeds(),
+        Feed::SignedFiles => [
+            "a.00000000-0000-0000-0000-000000000000.00000000000000000001.ndjson.zst",
+            r#"{"payloadType":"application/vnd.scalo.signed-files.list.v1+json","payload":"e30=","signatures":[{"keyid":"","sig":"AAAA"}]}"#,
+            r#"{"site":"a","generation":"00000000-0000-0000-0000-000000000000","number":1,"previous":null,"bytes":1,"unpacked_bytes":1,"records":1,"sha384":"000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000","time_ms":0}"#,
+            r#"{"site":"a","generation":"00000000-0000-0000-0000-000000000000","count":1,"time_ms":0,"last":9,"kept":[[1,2],[4,9]],"not_picked_up":0}"#,
+            r#"{"key":"k","timestamp_ms":1,"format":"json","headers":[{"name":"a","text":"b"},{"name":"c","base64":"/w=="}],"json":{"a":[1,null]}}"#,
+            r#"{"format":"json","text":"a\nb"}"#,
+        ]
+        .map(|text| text.as_bytes().to_vec())
+        .into(),
         Feed::RecordFrame => vec![
             vec![1, 0, 0, 0, 0, 0],
             [&[1][..], &lie].concat(),

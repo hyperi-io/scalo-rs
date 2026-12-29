@@ -553,6 +553,30 @@ async fn a_delivery_the_broker_refuses_fails_the_flush_and_is_counted_once() {
     );
 }
 
+/// Entries for a topic the broker doesn't have fail the flush, and each is
+/// counted once.
+#[tokio::test]
+async fn entries_for_a_topic_that_does_not_exist_are_counted_lost() {
+    if !require_docker() {
+        return;
+    }
+    let topic = common::unique("dlq.missing");
+    let bootstrap = shared_broker().await;
+    let dlq = spawn_dlq(
+        &dlq_config(DlqMode::KafkaOnly, &topic, None),
+        &kafka_config(&bootstrap),
+    );
+    for lost in [ENTRIES as u64, 2 * ENTRIES as u64] {
+        send_all(&dlq, "nowhere", ENTRIES).await;
+        let result = dlq.flush().await;
+        std::assert_matches!(&result, Err(DlqError::Kafka(_)), "{result:?}");
+        assert_eq!(dlq.dropped(), lost);
+    }
+    let admin = KafkaAdmin::new(&kafka_config(&bootstrap)).expect("kafka admin");
+    let topics = admin.list_topics().expect("topics");
+    assert!(!topics.contains(&topic), "it was created");
+}
+
 /// Fan-out: a record Kafka loses is not a loss while the file backend holds it,
 /// and is one once the file backend refused it too.
 #[tokio::test]

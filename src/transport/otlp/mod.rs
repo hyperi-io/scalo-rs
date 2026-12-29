@@ -43,6 +43,7 @@ mod delivery_tests;
 mod files;
 mod log_table;
 mod metrics;
+pub mod proto;
 #[cfg(feature = "http-server")]
 mod receive;
 mod record;

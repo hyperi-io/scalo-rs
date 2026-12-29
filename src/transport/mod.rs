@@ -56,6 +56,7 @@
 //! | **Syslog** | Yes | Yes | RFC 5424 and 3164 over TCP, TLS and UDP, and RELP to send |
 //! | **UDP** | Yes | Yes | One way, for a network with no path back |
 //! | **OTLP** | Yes | Yes | Log records over gRPC or HTTP, from and to OpenTelemetry |
+//! | **Signed files** | Yes | Yes | A link that takes only files one way, as a data diode does |
 //! | **Custom** | Yes | No | A sender the app registers with [`register_sender`] |
 //!
 //! ## Example
@@ -78,7 +79,8 @@ pub mod codec;
     feature = "transport-kafka",
     feature = "transport-syslog",
     feature = "transport-udp",
-    feature = "transport-otlp"
+    feature = "transport-otlp",
+    all(feature = "transport-signed-files", unix)
 ))]
 mod core;
 mod custom;
@@ -92,6 +94,7 @@ pub mod hold;
 mod in_flight;
 #[cfg(any(
     feature = "transport-udp",
+    all(feature = "transport-signed-files", unix),
     all(
         any(feature = "transport-http", feature = "transport-otlp"),
         feature = "http-server"
@@ -176,6 +179,9 @@ pub mod otlp;
 #[cfg(feature = "transport-udp")]
 pub mod udp;
 
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub mod signed_files;
+
 #[cfg(feature = "transport-otlp")]
 mod connect_to;
 
@@ -204,7 +210,7 @@ pub use error::{TransportError, TransportResult};
 pub use factory::ReceiverOptions;
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
-pub use in_flight::{InFlight, InFlightBudget};
+pub use in_flight::{ByteHold, ByteSource, BytesKind, InFlight, InFlightBudget, NoRoom};
 #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 pub use link::LinkFault;
 pub use listener::{GUARDED_RECV_BUFFER_BYTES, Listening, bind_tcp, check_listen};
@@ -262,3 +268,9 @@ pub use otlp::{OtlpListenConfig, OtlpReceiver, OtlpReceiverBuilder, OtlpToken};
 pub use ip_filter::{IpFilterConfig, IpFilterMode};
 #[cfg(feature = "transport-udp")]
 pub use udp::{UdpConfig, UdpListenConfig, UdpReceiver, UdpToken, UdpTransport};
+
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub use signed_files::{
+    SignedFileGap, SignedFileReceiver, SignedFileSender, SignedFileSite, SignedFileState,
+    SignedFileToken, SignedFilesConfig, SignedFilesListenConfig,
+};

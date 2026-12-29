@@ -40,7 +40,11 @@ use crate::transport::{
     TransportSender as Sender,
 };
 
+mod gather;
 mod reserve;
+
+pub use gather::Gather;
+use gather::Gathering;
 
 /// Calls to [`StoreForward::store`] waiting for one sync.
 const MAX_WAITING: usize = 1024;
@@ -231,12 +235,29 @@ impl StoreForward {
         config: &StoreForwardConfig,
         sender: Arc<S>,
     ) -> Result<Self, SpoolError> {
-        Self::open_with(config, sender, UNREADABLE).await
+        Self::open_with(config, sender, None, UNREADABLE).await
+    }
+
+    /// Like [`open`](Self::open), with each block held until it has filled or
+    /// waited as `gather` says. What the queue holds at open goes at once.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open), and `SpoolError::Queue` for a `gather` out of
+    /// range.
+    pub async fn open_gathering<S: Sender + 'static>(
+        config: &StoreForwardConfig,
+        sender: Arc<S>,
+        gather: Gather,
+    ) -> Result<Self, SpoolError> {
+        gather.validate(config)?;
+        Self::open_with(config, sender, Some(gather), UNREADABLE).await
     }
 
     async fn open_with<S: Sender + 'static>(
         config: &StoreForwardConfig,
         sender: Arc<S>,
+        gather: Option<Gather>,
         unreadable: Duration,
     ) -> Result<Self, SpoolError> {
         config.validate()?;
@@ -264,7 +285,10 @@ impl StoreForward {
         let disk = Arc::new(AtomicBool::new(true));
         let closing = CancellationToken::new();
         let (waiting, arrivals) = mpsc::channel(MAX_WAITING);
+        let most_bytes = gather.map_or(config.max_block_bytes, |gather| gather.bytes);
         let task = Task {
+            gathering: Gathering::new(gather),
+            most_bytes,
             unsynced_from: None,
             is_drained: false,
             loaded: Loaded::default(),
@@ -276,7 +300,7 @@ impl StoreForward {
             spool,
             sender,
             arrivals,
-            block_bytes: config.max_block_bytes,
+            block_bytes: most_bytes,
             send_limit: Duration::from_millis(config.send_timeout_ms),
             unkept: None,
             config: config.clone(),
@@ -478,6 +502,9 @@ struct Task<S> {
     sender: Arc<S>,
     arrivals: mpsc::Receiver<Waiting>,
     config: StoreForwardConfig,
+    gathering: Gathering,
+    /// The most encoded bytes in one block.
+    most_bytes: u64,
     loaded: Loaded,
     search: Option<Search>,
     /// The encoded bytes in the next block, fewer after one that was too slow.
@@ -511,13 +538,17 @@ impl<S: Sender + 'static> Task<S> {
         let closing = self.closing.clone();
         report_link(true);
         loop {
-            if self.is_due() {
+            if self.is_due(Instant::now()) {
                 self.send_next().await;
             }
+            // One `now` for both, or a block due between them would wait for more.
+            let now = Instant::now();
             // An entry was set aside or held no records, so the next is due.
-            let is_due = self.is_due();
+            let is_due = self.is_due(now);
             let checking = self.is_reserve_short || !self.disk.takes;
             let retry_at = self.retry_at;
+            // One in the past waits for something else.
+            let due_at = self.gathering.due_at().filter(|at| *at > now);
             tokio::select! {
                 () = closing.cancelled() => break,
                 arrived = self.arrivals.recv() => match arrived {
@@ -535,6 +566,8 @@ impl<S: Sender + 'static> Task<S> {
                 },
                 () = async { tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)).await },
                     if retry_at.is_some() => self.retry_at = None,
+                () = async { tokio::time::sleep_until(due_at.unwrap_or_else(Instant::now)).await },
+                    if due_at.is_some() => {}
                 () = tokio::time::sleep_until(self.check_at), if checking => {
                     self.check_disk().await;
                     let next = if self.disk.takes { RESERVE_CHECK } else { DISK_CHECK };
@@ -553,18 +586,24 @@ impl<S: Sender + 'static> Task<S> {
         ended
     }
 
-    /// Whether an entry can be read and sent now.
-    fn is_due(&self) -> bool {
+    /// Whether an entry can be read and sent at `now`.
+    fn is_due(&self, now: Instant) -> bool {
         self.sending.is_empty()
             && self.retry_at.is_none()
             && !self.is_drained
             && self.unsynced_from != Some(0)
+            && (self.unkept.is_some()
+                || !self.loaded.records.is_empty()
+                // Only a send frees a disk this queue fills.
+                || !self.disk.takes
+                || self.gathering.is_due(now))
     }
 
     /// Everything in the queue is synced.
     fn note_synced(&mut self) {
         self.unsynced_from = None;
         self.is_drained = false;
+        self.gathering.note_synced();
     }
 
     /// Writes `first` and what waits behind it, then syncs once and answers them
@@ -583,6 +622,7 @@ impl<S: Sender + 'static> Task<S> {
                     .send(Err(StoreForwardError::Disk(Arc::new(e))));
                 break;
             }
+            self.gathering.wrote(waiting.entry.len());
             // Its room goes back with the answer, so a round has an end.
             written.push((waiting.stored, waiting.room));
             tokio::task::yield_now().await;
@@ -744,7 +784,7 @@ impl<S: Sender + 'static> Task<S> {
     /// be read or isn't records.
     async fn load(&mut self) {
         let synced = self.unsynced_from.unwrap_or(usize::MAX);
-        let read = self.spool.peek_many(synced, self.config.max_block_bytes);
+        let read = self.spool.peek_many(synced, self.most_bytes);
         let entries = match read.await {
             Ok(entries) => entries,
             Err(e) => {
@@ -764,13 +804,19 @@ impl<S: Sender + 'static> Task<S> {
         self.note_read(true);
         if entries.is_empty() {
             self.is_drained = true;
+            self.gathering.drained();
             return;
         }
+        let bytes = entries.iter().map(|entry| entry.len() as u64).sum();
+        self.gathering
+            .loaded(bytes, entries.len() == self.spool.len());
         let mut records = Vec::new();
         for entry in entries {
             let before = records.len();
             if let Err(e) = decode(&entry, &mut records) {
                 records.truncate(before);
+                // It and those behind it were counted as loaded.
+                self.gathering.restart();
                 // Those before it go first, then it's at the front.
                 if self.loaded.entries.is_empty() {
                     tracing::error!(error = %e, "a store and forward entry isn't records");
@@ -858,7 +904,7 @@ impl<S: Sender + 'static> Task<S> {
         self.streak += 1;
         if self.streak == GROW_AFTER {
             self.streak = 0;
-            self.block_bytes = (self.block_bytes * 2).min(self.config.max_block_bytes);
+            self.block_bytes = (self.block_bytes * 2).min(self.most_bytes);
         }
     }
 
@@ -906,6 +952,7 @@ impl<S: Sender + 'static> Task<S> {
     fn reload(&mut self) {
         self.loaded = Loaded::default();
         self.search = None;
+        self.gathering.restart();
     }
 
     /// Removes the first `entries`, which a `peek_many` returned.
@@ -949,6 +996,7 @@ impl<S: Sender + 'static> Task<S> {
             Ok(None) => self.wait(None),
             Ok(Some(_)) => {
                 self.unreadable_since = None;
+                self.gathering.restart();
                 let gone = before.saturating_sub(self.spool.len());
                 self.count_gone(gone);
                 count_kept(gone.max(1), "damaged");

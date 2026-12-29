@@ -24,7 +24,6 @@ use oci_client::{Client, ParseError, Reference};
 use sha2::{Digest, Sha256};
 
 use super::config::WasmConfig;
-use super::engine::hex;
 use super::trust::parse_sha256;
 use crate::sensitive::SensitiveString;
 
@@ -338,8 +337,8 @@ where
     if actual != expected {
         return Err(PullError::DigestMismatch {
             media_type: media_type.to_string(),
-            expected: hex(&expected),
-            actual: hex(&actual),
+            expected: crate::hex::encode(&expected),
+            actual: crate::hex::encode(&actual),
         });
     }
     Ok(bytes)

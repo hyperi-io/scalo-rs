@@ -250,8 +250,17 @@ pub type SenderConstructor = dyn Fn(CustomSenderConfig) -> BoxSendFuture<'static
     + Send
     + Sync;
 
+/// Names no custom sender takes: every built-in type, and `signed_files`, which
+/// is the config section of one.
+const RESERVED: [&str; TransportType::BUILT_IN.len() + 1] = {
+    let mut names = ["signed_files"; TransportType::BUILT_IN.len() + 1];
+    let (built_in, _) = names.split_at_mut(TransportType::BUILT_IN.len());
+    built_in.copy_from_slice(TransportType::BUILT_IN);
+    names
+};
+
 /// Every constructor registered with [`register_sender`].
-static SENDERS: Registry<SenderConstructor> = Registry::new("transport", TransportType::BUILT_IN);
+static SENDERS: Registry<SenderConstructor> = Registry::new("transport", &RESERVED);
 
 /// Register `constructor` as the sender for config `type: <type_name>`.
 ///
@@ -496,7 +505,7 @@ mod tests {
     #[tokio::test]
     async fn registration_refuses_a_built_in_or_taken_name_and_a_receiver_refuses_custom() {
         registered();
-        for name in ["kafka", "kept_acked", "Kept", "kept-acked"] {
+        for name in ["kafka", "signed_files", "kept_acked", "Kept", "kept-acked"] {
             let refused = register_sender(name, |_config| async {
                 Ok(Kept::new(DeliveryGuarantee::Acknowledged))
             });

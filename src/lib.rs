@@ -125,6 +125,12 @@ mod cgroup;
 pub mod cpu_floor;
 pub mod crypto;
 pub mod env;
+#[cfg(any(
+    feature = "wasm",
+    feature = "http-server",
+    all(feature = "transport-signed-files", unix)
+))]
+mod hex;
 pub mod kafka_config;
 pub mod sensitive;
 
@@ -144,6 +150,7 @@ pub mod backoff;
     feature = "transport-pipe",
     feature = "transport-file",
     feature = "transport-syslog",
+    all(feature = "transport-signed-files", unix),
     feature = "http-server"
 ))]
 pub(crate) mod clock;
@@ -215,7 +222,8 @@ mod loopback;
     feature = "wasm",
     feature = "yaml",
     feature = "secrets",
-    feature = "directory-config"
+    feature = "directory-config",
+    all(feature = "transport-signed-files", unix)
 ))]
 mod capped_read;
 

@@ -79,6 +79,8 @@ pub enum AnySender {
     Syslog(super::syslog::SyslogTransport),
     #[cfg(feature = "transport-udp")]
     Udp(super::udp::UdpTransport),
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    SignedFiles(super::signed_files::SignedFileSender),
     #[cfg(feature = "transport-otlp")]
     Otlp(super::otlp::OtlpTransport),
 
@@ -109,6 +111,8 @@ macro_rules! each_sender {
             AnySender::Syslog($t) => $body,
             #[cfg(feature = "transport-udp")]
             AnySender::Udp($t) => $body,
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            AnySender::SignedFiles($t) => $body,
             #[cfg(feature = "transport-otlp")]
             AnySender::Otlp($t) => $body,
             AnySender::Custom($c) => $custom,
@@ -161,7 +165,8 @@ impl TransportSender for AnySender {
     /// backend. gRPC uses its native single-RPC `RouteBatch` override, OTLP
     /// sends it as one export request unless it is too big, and Kafka queues the whole block
     /// before awaiting any delivery report. HTTP posts each run of records with
-    /// the same key as one body, framed as configured. Every other backend
+    /// the same key as one body, framed as configured. Signed files write the
+    /// block as one file, or several when it is too big. Every other backend
     /// uses the trait's per-record default (see the at-least-once
     /// partial-send caveat on the trait method).
     async fn send_batch(&self, records: &[Record]) -> SendResult {
@@ -277,17 +282,15 @@ impl AnySender {
     /// Build the sender `config` names, then refuse it when its guarantee is
     /// below `config.delivery`. `key` is where the config was read from.
     async fn build(config: &super::TransportConfig, key: Option<&str>) -> TransportResult<Self> {
+        // Opening one writes to its directories, so its guarantee comes first.
+        #[cfg(all(feature = "transport-signed-files", unix))]
+        if config.transport_type == TransportType::SignedFiles {
+            let guarantee = super::signed_files::SignedFileSender::GUARANTEE;
+            check_delivery(config, "signed-files", guarantee, key)?;
+        }
         let sender = Self::construct(config).await?;
         let guarantee = sender.delivery_guarantee();
-        if let Err(refused) = config.delivery.check(sender.name(), guarantee, key) {
-            tracing::error!(
-                transport = sender.name(),
-                key = key.unwrap_or(""),
-                guarantee = %guarantee,
-                delivery = %config.delivery,
-                error = %refused,
-                "transport refused: its delivery guarantee is below the configured delivery"
-            );
+        if let Err(refused) = check_delivery(config, sender.name(), guarantee, key) {
             if let Err(e) = sender.close().await {
                 tracing::warn!(transport = sender.name(), error = %e, "refused transport did not close cleanly");
             }
@@ -379,6 +382,15 @@ impl AnySender {
                     .ok_or_else(|| TransportError::Config("udp config missing".into()))?;
                 Ok(Self::Udp(super::udp::UdpTransport::new(udp_config)?))
             }
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            TransportType::SignedFiles => {
+                let files = config
+                    .signed_files
+                    .as_ref()
+                    .ok_or_else(|| TransportError::Config("signed_files config missing".into()))?;
+                let sender = super::signed_files::SignedFileSender::open(files).await?;
+                Ok(Self::SignedFiles(sender))
+            }
             #[cfg(feature = "transport-otlp")]
             TransportType::Otlp => {
                 let otlp_config = config
@@ -451,6 +463,9 @@ pub enum AnyToken {
     #[cfg(feature = "transport-udp")]
     /// One-way UDP sequence token.
     Udp(super::udp::UdpToken),
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    /// A signed file's token.
+    SignedFiles(super::signed_files::SignedFileToken),
     #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
     /// OTLP sequence and sender token.
     Otlp(super::otlp::OtlpToken),
@@ -475,6 +490,8 @@ impl std::fmt::Display for AnyToken {
             Self::Syslog(t) => std::fmt::Display::fmt(t, f),
             #[cfg(feature = "transport-udp")]
             Self::Udp(t) => std::fmt::Display::fmt(t, f),
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => std::fmt::Display::fmt(t, f),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => std::fmt::Display::fmt(t, f),
             _ => write!(f, "none"),
@@ -524,6 +541,8 @@ pub enum AnyReceiver {
     Syslog(super::syslog::SyslogReceiver),
     #[cfg(feature = "transport-udp")]
     Udp(super::udp::UdpReceiver),
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    SignedFiles(super::signed_files::SignedFileReceiver),
     #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
     Otlp(super::otlp::OtlpReceiver),
 }
@@ -547,6 +566,8 @@ impl TransportBase for AnyReceiver {
             Self::Syslog(t) => t.close().await,
             #[cfg(feature = "transport-udp")]
             Self::Udp(t) => t.close().await,
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => t.close().await,
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.close().await,
             _ => Err(TransportError::Config(
@@ -573,6 +594,8 @@ impl TransportBase for AnyReceiver {
             Self::Syslog(t) => t.is_healthy(),
             #[cfg(feature = "transport-udp")]
             Self::Udp(t) => t.is_healthy(),
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => t.is_healthy(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.is_healthy(),
             _ => false,
@@ -597,6 +620,8 @@ impl TransportBase for AnyReceiver {
             Self::Syslog(t) => t.name(),
             #[cfg(feature = "transport-udp")]
             Self::Udp(t) => t.name(),
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => t.name(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.name(),
             _ => "none",
@@ -621,6 +646,8 @@ impl TransportBase for AnyReceiver {
             Self::Syslog(t) => t.delivery_guarantee(),
             #[cfg(feature = "transport-udp")]
             Self::Udp(t) => t.delivery_guarantee(),
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => t.delivery_guarantee(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.delivery_guarantee(),
             _ => DeliveryGuarantee::Acknowledged,
@@ -645,6 +672,8 @@ impl TransportBase for AnyReceiver {
             Self::Syslog(t) => t.healthcheck().await,
             #[cfg(feature = "transport-udp")]
             Self::Udp(t) => t.healthcheck().await,
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => t.healthcheck().await,
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.healthcheck().await,
             _ => Err(TransportError::Config(
@@ -667,6 +696,7 @@ impl TransportBase for AnyReceiver {
     feature = "transport-http",
     feature = "transport-syslog",
     feature = "transport-udp",
+    all(feature = "transport-signed-files", unix),
     all(feature = "transport-otlp", feature = "http-server")
 ))]
 fn wrap_batch<B: CommitToken>(
@@ -690,6 +720,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog",
             feature = "transport-udp",
+            all(feature = "transport-signed-files", unix),
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -736,6 +767,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv(max).await?;
                 Ok(wrap_batch(batch, AnyToken::Udp))
             }
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => {
+                let batch = t.recv(max).await?;
+                Ok(wrap_batch(batch, AnyToken::SignedFiles))
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 let batch = t.recv(max).await?;
@@ -762,6 +798,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog",
             feature = "transport-udp",
+            all(feature = "transport-signed-files", unix),
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -811,6 +848,11 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv_limited(limits).await?;
                 Ok(wrap_batch(batch, AnyToken::Udp))
             }
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => {
+                let batch = t.recv_limited(limits).await?;
+                Ok(wrap_batch(batch, AnyToken::SignedFiles))
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 let batch = t.recv_limited(limits).await?;
@@ -832,6 +874,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog",
             feature = "transport-udp",
+            all(feature = "transport-signed-files", unix),
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -908,6 +951,14 @@ impl TransportReceiver for AnyReceiver {
                 }))
                 .await
             }
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => {
+                t.commit(&extract_tokens(tokens, |tok| match tok {
+                    AnyToken::SignedFiles(s) => Some(*s),
+                    _ => None,
+                }))
+                .await
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
@@ -940,6 +991,8 @@ impl TransportReceiver for AnyReceiver {
             Self::Syslog(t) => t.ack_control(),
             #[cfg(feature = "transport-udp")]
             Self::Udp(t) => t.ack_control(),
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => t.ack_control(),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.ack_control(),
             _ => None,
@@ -956,6 +1009,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog",
             feature = "transport-udp",
+            all(feature = "transport-signed-files", unix),
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -1050,6 +1104,17 @@ impl TransportReceiver for AnyReceiver {
                 )
                 .await
             }
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => {
+                t.release(
+                    &extract_tokens(tokens, |tok| match tok {
+                        AnyToken::SignedFiles(s) => Some(*s),
+                        _ => None,
+                    }),
+                    outcome,
+                )
+                .await
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => {
                 t.release(
@@ -1077,6 +1142,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog",
             feature = "transport-udp",
+            all(feature = "transport-signed-files", unix),
             all(feature = "transport-otlp", feature = "http-server")
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
@@ -1123,6 +1189,11 @@ impl TransportReceiver for AnyReceiver {
                 AnyToken::Udp(s) => Some(*s),
                 _ => None,
             })),
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            Self::SignedFiles(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
+                AnyToken::SignedFiles(s) => Some(*s),
+                _ => None,
+            })),
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             Self::Otlp(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Otlp(s) => Some(*s),
@@ -1131,6 +1202,27 @@ impl TransportReceiver for AnyReceiver {
             _ => None,
         }
     }
+}
+
+/// The config's `delivery` against the `guarantee` of the sender it names.
+fn check_delivery(
+    config: &super::TransportConfig,
+    transport: &str,
+    guarantee: DeliveryGuarantee,
+    key: Option<&str>,
+) -> TransportResult<()> {
+    let checked = config.delivery.check(transport, guarantee, key);
+    if let Err(error) = &checked {
+        tracing::error!(
+            transport,
+            key = key.unwrap_or(""),
+            guarantee = %guarantee,
+            delivery = %config.delivery,
+            error = %error,
+            "transport refused: its delivery guarantee is below the configured delivery"
+        );
+    }
+    checked
 }
 
 /// Read a [`TransportConfig`](super::TransportConfig) from the global cascade
@@ -1143,6 +1235,20 @@ fn read_transport_config(key: &str) -> TransportResult<Box<super::TransportConfi
     cfg.unmarshal_key::<super::TransportConfig>(key)
         .map(Box::new)
         .map_err(|e| TransportError::Config(format!("failed to read {key}: {e}")))
+}
+
+/// [`read_transport_config`] for a receiver. Signed files with acknowledgements
+/// off fail here, before the receiver starts to read its folder.
+#[cfg(feature = "config")]
+fn read_receiver_config(key: &str) -> TransportResult<Box<super::TransportConfig>> {
+    let config = read_transport_config(key)?;
+    #[cfg(all(feature = "transport-signed-files", unix))]
+    if config.transport_type == TransportType::SignedFiles
+        && let Some(acknowledgements) = acknowledgements_section(key, "signed_files")?
+    {
+        super::signed_files::check_acknowledgements(acknowledgements)?;
+    }
+    Ok(config)
 }
 
 /// The `<key>.<type>.acknowledgements` section, `None` when it is absent.
@@ -1292,6 +1398,7 @@ fn warn_acknowledgements_ignored(
     feature = "transport-http",
     feature = "transport-syslog",
     feature = "transport-udp",
+    all(feature = "transport-signed-files", unix),
     all(feature = "transport-otlp", feature = "http-server")
 ))]
 fn extract_tokens<T>(tokens: &[AnyToken], pick: impl Fn(&AnyToken) -> Option<T>) -> Vec<T> {
@@ -1322,6 +1429,20 @@ fn udp_listen(config: &super::TransportConfig) -> TransportResult<&super::udp::U
         .and_then(|udp| udp.listen.as_ref())
         .ok_or_else(|| {
             TransportError::Config("udp listen config missing: set udp.listen to receive".into())
+        })
+}
+#[cfg(all(feature = "transport-signed-files", unix))]
+fn signed_files_listen(
+    config: &super::TransportConfig,
+) -> TransportResult<&super::signed_files::SignedFilesListenConfig> {
+    config
+        .signed_files
+        .as_ref()
+        .and_then(|files| files.listen.as_ref())
+        .ok_or_else(|| {
+            TransportError::Config(
+                "signed_files listen config missing: set signed_files.listen to receive".into(),
+            )
         })
 }
 
@@ -1501,7 +1622,7 @@ impl AnyReceiver {
     pub async fn from_config(key: &str) -> TransportResult<Self> {
         #[cfg(feature = "config")]
         {
-            let config = read_transport_config(key)?;
+            let config = read_receiver_config(key)?;
             Self::from_transport_config(&config)
                 .await?
                 .apply_acknowledgements(key)
@@ -1529,7 +1650,7 @@ impl AnyReceiver {
     /// Same as [`from_config`](Self::from_config).
     #[cfg(feature = "config")]
     pub async fn from_config_armed(key: &str) -> TransportResult<Self> {
-        let config = read_transport_config(key)?;
+        let config = read_receiver_config(key)?;
         #[cfg(feature = "transport-grpc")]
         if config.transport_type == TransportType::Grpc {
             return armed_grpc(&config, key, |builder| builder)
@@ -1566,7 +1687,7 @@ impl AnyReceiver {
         key: &str,
         governor: &crate::SelfRegulationGovernor,
     ) -> TransportResult<Self> {
-        let config = read_transport_config(key)?;
+        let config = read_receiver_config(key)?;
         #[cfg(feature = "transport-grpc")]
         if config.transport_type == TransportType::Grpc {
             return armed_grpc(&config, key, |builder| {
@@ -1717,6 +1838,9 @@ impl AnyReceiver {
                 warn_acknowledgements_ignored(key, "udp", &WARNED, NO_ACKNOWLEDGEMENT_TO_HOLD);
                 Ok(Self::Udp(t))
             }
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            // `read_receiver_config` has checked the section.
+            Self::SignedFiles(t) => Ok(Self::SignedFiles(t)),
         }
     }
 
@@ -1792,6 +1916,12 @@ impl AnyReceiver {
                 let transport = super::udp::UdpReceiver::new(udp_listen(config)?)?;
                 Ok(Self::Udp(transport))
             }
+            #[cfg(all(feature = "transport-signed-files", unix))]
+            TransportType::SignedFiles => {
+                let listen = signed_files_listen(config)?;
+                let receiver = super::signed_files::SignedFileReceiver::open(listen).await?;
+                Ok(Self::SignedFiles(receiver))
+            }
             #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
             TransportType::Otlp => {
                 let transport =
@@ -1833,7 +1963,7 @@ impl AnyReceiver {
     ) -> TransportResult<Self> {
         #[cfg(feature = "config")]
         {
-            let config = read_transport_config(key)?;
+            let config = read_receiver_config(key)?;
             Self::from_transport_config_with_governor(&config, governor)
                 .await?
                 .apply_acknowledgements(key)
@@ -1868,7 +1998,8 @@ impl AnyReceiver {
     /// - **UDP**: built with `with_pressure` as well, so a message that begins
     ///   while the latch holds is lost, and counted.
     ///
-    /// Backends with no inbound brake the governor works (memory, pipe, file)
+    /// Backends with no inbound brake the governor works (memory, pipe, file,
+    /// signed files)
     /// construct exactly as in
     /// [`from_transport_config`](Self::from_transport_config). The byte-budget
     /// lever reaches them through the governed driver.
@@ -1989,18 +2120,9 @@ impl AnyReceiver {
                 Ok(Self::Otlp(transport))
             }
 
-            // Backends with no inbound brake: construct identically to the
-            // non-governor path. The byte-budget lever reaches these via the
-            // governed driver, not an inbound gate.
-            #[cfg(any(
-                feature = "transport-memory",
-                feature = "transport-pipe",
-                feature = "transport-file"
-            ))]
-            _ => Self::from_transport_config(config).await,
-
-            // No brakeable backend enabled at all: defer entirely to the
-            // non-governor path (handles the "feature not enabled" error too).
+            // No inbound brake, so built as without a governor. The byte budget reaches
+            // these through the governed driver. A transport that isn't built in gets its
+            // error here too.
             _ => Self::from_transport_config(config).await,
         }
     }
@@ -2035,11 +2157,17 @@ mod tests {
             ("syslog", json!({"address": "127.0.0.1:1"})),
             ("udp", json!({"address": "127.0.0.1:1"})),
             ("kafka", json!({"brokers": ["127.0.0.1:1"]})),
+            #[cfg(unix)]
+            (
+                "signed-files",
+                crate::transport::signed_files::sender_section(dir.path()),
+            ),
         ] {
             for (action, has_one) in [("dlq", true), ("drop", false)] {
                 let mut section = section.clone();
                 section["filters_out"] = json!([{"expression": "has(dead)", "action": action}]);
-                let config = json!({"type": name, "delivery": "none", name: section});
+                let key = name.replace('-', "_");
+                let config = json!({"type": name, "delivery": "none", key: section});
                 let config = serde_json::from_value(config).unwrap();
                 let sender = AnySender::from_transport_config(&config).await;
                 let sender = sender.unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -2047,6 +2175,8 @@ mod tests {
                 let routes = std::collections::HashMap::from([("a".into(), sender)]);
                 let by_key = crate::transport::RoutedSender::new(routes, None);
                 assert_eq!(by_key.has_dead_letter_filter(), has_one, "routed {name}");
+                // The next one opens the same directory.
+                let _ = by_key.close().await;
             }
         }
     }
@@ -2293,16 +2423,6 @@ mod governor_tests {
                 t.has_inbound_gate(),
                 "factory-built Kafka receiver must have the governor's inbound gate attached"
             ),
-            #[cfg(any(
-                feature = "transport-grpc",
-                feature = "transport-memory",
-                feature = "transport-pipe",
-                feature = "transport-file",
-                feature = "transport-http",
-                all(feature = "transport-otlp", feature = "http-server"),
-                feature = "transport-syslog",
-                feature = "transport-udp"
-            ))]
             _ => panic!("expected Kafka variant"),
         }
 
@@ -2315,16 +2435,6 @@ mod governor_tests {
                 !t.has_inbound_gate(),
                 "non-governor constructor must leave the inbound gate unattached"
             ),
-            #[cfg(any(
-                feature = "transport-grpc",
-                feature = "transport-memory",
-                feature = "transport-pipe",
-                feature = "transport-file",
-                feature = "transport-http",
-                all(feature = "transport-otlp", feature = "http-server"),
-                feature = "transport-syslog",
-                feature = "transport-udp"
-            ))]
             _ => panic!("expected Kafka variant"),
         }
     }

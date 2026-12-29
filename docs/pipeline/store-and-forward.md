@@ -72,6 +72,18 @@ Calls waiting for the disk hold four full blocks between them, and the next wait
 | `send_timeout_ms` | 60000 | how long the far end has to store a block |
 | `retry_ms`, `max_retry_ms` | 200, 30000 | first and longest wait before a block goes again |
 
+A sender that does better with a few large blocks takes `StoreForward::open_gathering` in place of `open`:
+
+```rust
+use std::time::Duration;
+use scalo::spool::Gather;
+
+let gather = Gather::new(64 * 1024 * 1024, Duration::from_secs(60));
+let relay = StoreForward::open_gathering(&config, Arc::new(sender), gather).await?;
+```
+
+A block goes once that many encoded bytes are synced, with the entries that fit in them. It goes sooner when that long has passed since its oldest records were synced. What the queue holds at open goes at once, and so does all of it while the disk takes no block. The bytes are from `max_block_bytes` to 64 MiB, at most half of `max_size_bytes`, and all in memory while they're sent.
+
 ---
 
 ## Metrics

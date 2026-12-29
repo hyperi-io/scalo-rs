@@ -10,18 +10,18 @@
 //! so a FIFO, a `/proc` file or one growing under the read can't be read whole.
 
 use std::io::{self, Read};
-use std::path::Path;
 
 /// `path`'s bytes, or `None` once it holds more than `limit`.
 ///
 /// # Errors
 ///
 /// The open or read failing.
-pub(crate) fn read(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+#[cfg(any(test, feature = "wasm", feature = "yaml", feature = "secrets"))]
+pub(crate) fn read(path: &std::path::Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
     read_from(std::fs::File::open(path)?, limit)
 }
 
-/// [`read`] from an open file.
+/// An open file's bytes, or `None` once it holds more than `limit`.
 ///
 /// # Errors
 ///
@@ -38,7 +38,10 @@ pub(crate) fn read_from(source: impl Read, limit: usize) -> io::Result<Option<Ve
 ///
 /// The open or read failing.
 #[cfg(any(feature = "secrets", feature = "directory-config"))]
-pub(crate) async fn read_async(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn read_async(
+    path: &std::path::Path,
+    limit: usize,
+) -> io::Result<Option<Vec<u8>>> {
     use tokio::io::AsyncReadExt as _;
 
     let mut bytes = Vec::new();
@@ -52,7 +55,7 @@ pub(crate) async fn read_async(path: &Path, limit: usize) -> io::Result<Option<V
 
 /// The error a caller with no too-large variant of its own returns.
 #[cfg(any(feature = "secrets", feature = "directory-config"))]
-pub(crate) fn too_large(path: &Path, limit: usize) -> io::Error {
+pub(crate) fn too_large(path: &std::path::Path, limit: usize) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("{} is over {limit} bytes", path.display()),

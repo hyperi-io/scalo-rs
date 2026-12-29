@@ -22,6 +22,7 @@ use std::sync::Arc;
 use super::header::{EOF, Header};
 use super::sync::{FileGuard, Home, Shared};
 use super::version::{check_queue_version, refuse_earlier_owner};
+use crate::io::retried;
 
 /// What a queue opens with.
 #[derive(Debug, Clone, Copy)]
@@ -141,9 +142,6 @@ pub(crate) fn open_locked(
     Ok((sender, receiver))
 }
 
-/// Waits between lock attempts, about a quarter second in all.
-const LOCK_RETRY_MS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 128];
-
 /// The inner error of the `WouldBlock` [`channel`] returns when another open
 /// holds a half of the queue.
 #[derive(Debug)]
@@ -161,18 +159,6 @@ impl std::fmt::Display for Held {
 }
 
 impl std::error::Error for Held {}
-
-/// A process spawned anywhere in this one holds a copy of every open file
-/// until it execs, so a lock just released can read as held for that long.
-fn retried<T>(mut attempt: impl FnMut() -> io::Result<Option<T>>) -> io::Result<Option<T>> {
-    for wait in LOCK_RETRY_MS {
-        if let Some(locked) = attempt()? {
-            return Ok(Some(locked));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(wait));
-    }
-    attempt()
-}
 
 fn lock(base: &Path, name: &str, side: &str) -> io::Result<FileGuard> {
     let path = base.join(name);

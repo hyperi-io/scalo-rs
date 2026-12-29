@@ -513,7 +513,7 @@ fn now_secs() -> i64 {
 /// The 32 tag bytes in `text`: 64 hex digits, or base64 of either alphabet.
 fn decode_tag(text: &str) -> Option<Vec<u8>> {
     let bytes = if text.len() == 2 * TAG_LEN {
-        hex_decode(text)?
+        crate::hex::decode(text)?
     } else if text.len() <= 44 {
         STANDARD_ANY
             .decode(text)
@@ -523,34 +523,6 @@ fn decode_tag(text: &str) -> Option<Vec<u8>> {
         return None;
     };
     (bytes.len() == TAG_LEN).then_some(bytes)
-}
-
-fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
-    if !rest.is_empty() {
-        return None;
-    }
-    pairs
-        .iter()
-        .map(|[hi, lo]| Some(hex_digit(*hi)? << 4 | hex_digit(*lo)?))
-        .collect()
-}
-
-fn hex_digit(byte: u8) -> Option<u8> {
-    char::from(byte)
-        .to_digit(16)
-        .and_then(|d| u8::try_from(d).ok())
-}
-
-/// `bytes` as lowercase hex, for the tests that sign a request.
-#[cfg(test)]
-pub(crate) fn hex_lower(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -628,7 +600,7 @@ mod tests {
         let body: &[u8] = br#"{"a":1}"#;
         let ts = NOW.to_string();
         let tag = sign(&ts, "/ingest/a", body);
-        let hex = hex_lower(tag.as_ref());
+        let hex = crate::hex::encode(tag.as_ref());
         let std_padded = base64::engine::general_purpose::STANDARD.encode(tag.as_ref());
         let std_bare = std_padded.trim_end_matches('=').to_string();
         let url_padded = base64::engine::general_purpose::URL_SAFE.encode(tag.as_ref());
@@ -636,11 +608,11 @@ mod tests {
         let prefixed = format!("sha256={hex}");
         let upper = hex.to_ascii_uppercase();
         let stale = (NOW - 301).to_string();
-        let stale_tag = hex_lower(sign(&stale, "/ingest/a", body).as_ref());
+        let stale_tag = crate::hex::encode(sign(&stale, "/ingest/a", body).as_ref());
         let future = (NOW + 301).to_string();
-        let future_tag = hex_lower(sign(&future, "/ingest/a", body).as_ref());
+        let future_tag = crate::hex::encode(sign(&future, "/ingest/a", body).as_ref());
         let shifted = (NOW + 1).to_string();
-        let other_path = hex_lower(sign(&ts, "/ingest/b", body).as_ref());
+        let other_path = crate::hex::encode(sign(&ts, "/ingest/b", body).as_ref());
         let wrong_tag = "ab".repeat(32);
         let long_tag = "a".repeat(200);
 
@@ -869,7 +841,8 @@ mod tests {
 
         let now = now_secs().to_string();
         let old = (now_secs() - 120).to_string();
-        let tag = |time: &str, path: &str| hex_lower(sign(time, path, b"payload").as_ref());
+        let tag =
+            |time: &str, path: &str| crate::hex::encode(sign(time, path, b"payload").as_ref());
         let good = tag(&now, "/hook");
         let nested = tag(&now, "/in/hook");
         let expired = tag(&old, "/hook");

@@ -291,14 +291,56 @@ pub(super) fn create_dir(dir: &Path, mode: Option<FileMode>) -> io::Result<()> {
 
 /// Syncs a directory so a file created or renamed in it survives a crash.
 #[cfg(unix)]
-pub(super) fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
+pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    sync_file(&File::open(dir)?, dir)
 }
 
 /// Windows has no directory handle to sync. NTFS journals the rename itself.
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps, reason = "the same signature as on Unix")]
 pub(super) fn sync_dir(_dir: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Syncs `dir` and every directory above it with `sync`, because making `dir` can
+/// have made any of them.
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
+pub(crate) fn sync_to_root(
+    dir: &Path,
+    mut sync: impl FnMut(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let above = dir.ancestors().filter(|dir| !dir.as_os_str().is_empty());
+    for (index, dir) in above.enumerate() {
+        match sync(dir) {
+            // `dir` and its parent are the ones this process creates entries in, so
+            // they must flush. One above them that it may not open isn't its own.
+            Err(e) if index > 1 && e.kind() == io::ErrorKind::PermissionDenied => {}
+            // macOS's sealed system volume refuses the full flush its sync_all asks for.
+            #[cfg(target_os = "macos")]
+            Err(e)
+                if index > 1
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::Unsupported
+                    ) => {}
+            synced => synced?,
+        }
+    }
+    Ok(())
+}
+
+/// Syncs `file`. A power-cut test goes by its `path`.
+pub(crate) fn sync_file(file: &File, path: &Path) -> io::Result<()> {
+    file.sync_all()?;
+    #[cfg(all(test, unix))]
+    super::power::synced(path);
+    #[cfg(not(all(test, unix)))]
+    let _ = path;
     Ok(())
 }
 
@@ -823,6 +865,45 @@ fn write_compressed(source: &Path, packed: &Path, config: &FileWriterConfig) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each directory up to the root is synced, and one far above that this
+    /// process may not open is passed.
+    #[cfg(any(
+        feature = "spool",
+        feature = "tiered-sink",
+        all(feature = "transport-signed-files", unix)
+    ))]
+    #[test]
+    fn a_sync_to_the_root_covers_every_directory_above() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("var").join("lib").join("relay");
+        fs::create_dir_all(&dir).unwrap();
+        let real = fs::canonicalize(&dir).unwrap();
+        let every: Vec<_> = real.ancestors().collect();
+        let mut synced = Vec::new();
+        let denied = |_: &Path| Err(io::ErrorKind::PermissionDenied.into());
+        sync_to_root(&dir, |dir| {
+            synced.push(dir.to_path_buf());
+            if synced.len() > 2 {
+                denied(dir)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_eq!(synced, every);
+        for (at, kind) in [
+            (0, io::ErrorKind::PermissionDenied),
+            (1, io::ErrorKind::PermissionDenied),
+            (2, io::ErrorKind::Other),
+        ] {
+            let failing = |dir: &Path| {
+                let is_it = dir == every[at];
+                if is_it { Err(kind.into()) } else { Ok(()) }
+            };
+            assert!(sync_to_root(&dir, failing).is_err(), "{kind} at {at}");
+        }
+    }
 
     #[test]
     fn last_newline_end_finds_the_end_of_the_last_whole_line() {

@@ -37,7 +37,7 @@ features = [
     "http", "http-server",
     "transport", "transport-trace",
     "transport-memory", "transport-grpc", "transport-file",
-    "transport-pipe", "transport-http", "transport-syslog", "transport-otlp", "transport-udp", "transport-kafka-config", "transport-proxy",
+    "transport-pipe", "transport-http", "transport-syslog", "transport-otlp", "transport-udp", "transport-signed-files", "transport-kafka-config", "transport-proxy",
     "directory-config",
     "secrets", "secrets-vault",
     "dlq", "dlq-http",
@@ -242,11 +242,13 @@ transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo"
 transport-otlp = ["transport", "transport-proxy", "tls", "reqwest", "dep:httpdate", "dep:http-body-util", "bytes", "tokio", "tokio-util", "dep:tonic", "tonic/default", "dep:hyper-util", "dep:prost", "dep:tonic-types", "dep:opentelemetry-proto", "dep:opentelemetry", "opentelemetry_sdk", "dep:opentelemetry-resource-detectors", "dep:flate2", "tonic/gzip", "base64", "dep:jiff"]
 # Records one way over UDP, with repair packets for what the link loses: docs/transport/udp.md
 transport-udp = ["transport", "sysinfo", "dep:socket2", "tokio-util", "concurrency", "dep:quinn-udp", "grippo/field", "dep:crc32c", "dep:reed-solomon-simd", "dep:uuid", "uuid/v7", "libc"]
+# Records as numbered, signed files over a link that only takes files: docs/transport/signed-files.md
+transport-signed-files = ["transport", "io", "tokio-util", "dep:rustix", "rustix/fs", "dep:aws-lc-rs", "dep:rustls-pki-types", "dep:sha2", "dep:uuid", "uuid/v7", "uuid/serde", "dep:zeroize", "base64", "serde_json/raw_value", "dep:tempfile"]
 # One egress proxy setting for the stream transports: src/transport/proxy.rs
 transport-proxy = ["transport", "tokio", "dep:http", "dep:hyper-util", "dep:socket2", "tower", "hyper-util/client-proxy", "dep:system-configuration", "dep:windows", "windows/Win32_Networking_WinHttp"]
 # A real Squid for proxy tests. Needs a Docker daemon at test time.
 transport-proxy-test-support = ["transport-proxy", "deployment-test-support", "dep:uuid"]
-transport-all = ["transport-memory", "transport-kafka", "transport-grpc", "transport-file", "transport-pipe", "transport-http", "transport-syslog", "transport-otlp", "transport-udp"]
+transport-all = ["transport-memory", "transport-kafka", "transport-grpc", "transport-file", "transport-pipe", "transport-http", "transport-syslog", "transport-otlp", "transport-udp", "transport-signed-files"]
 
 secrets = ["tokio", "tokio-util", "serde_json", "parking_lot", "base64", "dirs", "tracing", "dep:aes-gcm", "dep:hkdf", "dep:sha2"]
 secrets-vault = ["secrets", "vaultrs", "reqwest", "tls"]
@@ -480,7 +482,8 @@ system-configuration = { version = ">=0.8.0, <0.9", optional = true }
 # The process's user, which owns an operator's OpenSSL config for the Kafka TLS floor.
 [target.'cfg(unix)'.dependencies]
 rustix = { version = ">=1.1.6, <2", features = ["process"], optional = true }
-# The test-support staging directory, in the unix-only shared_service module.
+# The test-support staging directory, in the unix-only shared_service module,
+# and the signed-file reader's private copies.
 tempfile = { version = ">=3.27.0, <4", optional = true }
 
 # Reads Group Policy for the managed config layer.
@@ -531,7 +534,7 @@ jsonschema = { version = ">=0.66.1, <0.67", default-features = false }
 
 # Pins the delivery_path bench to a CPU set and each otlp_wire process to one CPU, and reads otlp_wire's CPU clock. Already in the graph through tempfile.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-rustix = { version = ">=1.1.6, <2", features = ["thread", "time"] }
+rustix = { version = ">=1.1.6, <2", features = ["fs", "thread", "time"] }
 # The instr bench's arms, counted loop, teardown checks and Gungraun, which it re-exports.
 # A git dependency, so packaging drops it.
 bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "8dcd5f63d67975a5aae079e63bf6a4d4c174199c" }

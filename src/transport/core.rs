@@ -81,6 +81,7 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
+        all(feature = "transport-signed-files", unix),
         feature = "transport-udp",
         all(
             any(feature = "transport-http", feature = "transport-otlp"),
@@ -103,7 +104,8 @@ pub(crate) trait Meter {
     #[cfg(any(
         feature = "transport-file",
         feature = "transport-pipe",
-        feature = "transport-kafka"
+        feature = "transport-kafka",
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_received_messages<T: super::traits::CommitToken>(
         messages: &[super::types::Message<T>],
@@ -121,7 +123,8 @@ pub(crate) trait Meter {
         feature = "transport-kafka",
         feature = "transport-syslog",
         feature = "transport-udp",
-        feature = "transport-otlp"
+        feature = "transport-otlp",
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_backpressured() {
         count::<Self>(
@@ -137,7 +140,8 @@ pub(crate) trait Meter {
         feature = "transport-kafka",
         feature = "transport-syslog",
         feature = "transport-udp",
-        feature = "transport-otlp"
+        feature = "transport-otlp",
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_send_error() {
         count::<Self>(
@@ -152,7 +156,8 @@ pub(crate) trait Meter {
         feature = "transport-grpc",
         feature = "transport-kafka",
         feature = "transport-syslog",
-        feature = "transport-udp"
+        feature = "transport-udp",
+        all(feature = "transport-signed-files", unix)
     ))]
     fn count_too_large() {
         count::<Self>(
@@ -183,7 +188,8 @@ pub(crate) trait Meter {
         feature = "transport-kafka",
         feature = "transport-syslog",
         feature = "transport-udp",
-        feature = "transport-otlp"
+        feature = "transport-otlp",
+        all(feature = "transport-signed-files", unix)
     ))]
     fn send_timer() -> SendTimer<Self>
     where
@@ -204,7 +210,8 @@ pub(crate) trait Meter {
     feature = "transport-kafka",
     feature = "transport-syslog",
     feature = "transport-udp",
-    feature = "transport-otlp"
+    feature = "transport-otlp",
+    all(feature = "transport-signed-files", unix)
 ))]
 pub(crate) struct SendTimer<M> {
     started: Option<std::time::Instant>,
@@ -217,7 +224,8 @@ pub(crate) struct SendTimer<M> {
     feature = "transport-kafka",
     feature = "transport-syslog",
     feature = "transport-udp",
-    feature = "transport-otlp"
+    feature = "transport-otlp",
+    all(feature = "transport-signed-files", unix)
 ))]
 impl<M: Meter> SendTimer<M> {
     /// Record the time since the timer started.
@@ -238,7 +246,8 @@ impl<M: Meter> SendTimer<M> {
     feature = "transport-grpc",
     feature = "transport-syslog",
     feature = "transport-udp",
-    feature = "transport-otlp"
+    feature = "transport-otlp",
+    all(feature = "transport-signed-files", unix)
 ))]
 pub(crate) use lifecycle::Lifecycle;
 
@@ -249,7 +258,8 @@ pub(crate) use lifecycle::Lifecycle;
     feature = "transport-grpc",
     feature = "transport-syslog",
     feature = "transport-udp",
-    feature = "transport-otlp"
+    feature = "transport-otlp",
+    all(feature = "transport-signed-files", unix)
 ))]
 mod lifecycle {
     use super::Meter;
@@ -351,32 +361,43 @@ fn count<M: Meter + ?Sized>(key: &Key, n: u64) {
     any(
         feature = "transport-grpc",
         feature = "transport-syslog",
-        feature = "transport-udp"
+        feature = "transport-udp",
+        all(feature = "transport-otlp", feature = "http-server")
     )
 ))]
 pub(crate) mod capture {
     use metrics::{
         Counter, Gauge, Histogram, Key, KeyName, Metadata, Recorder, SharedString, Unit,
     };
-    use std::collections::BTreeSet;
-    use std::sync::Mutex;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::atomic::AtomicU64;
+    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
 
     #[derive(Default)]
-    pub(crate) struct Capture(Mutex<BTreeSet<String>>);
+    pub(crate) struct Capture(Mutex<BTreeMap<String, Arc<AtomicU64>>>);
 
     impl Capture {
         /// The series registered so far.
         pub(crate) fn series(&self) -> BTreeSet<String> {
-            self.0.lock().unwrap().clone()
+            self.0.lock().unwrap().keys().cloned().collect()
         }
 
-        fn note(&self, key: &Key) {
+        /// What a counter has counted, 0 for one never registered.
+        #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+        pub(crate) fn counted(&self, series: &str) -> u64 {
+            let series = self.0.lock().unwrap().get(series).cloned();
+            series.map_or(0, |count| count.load(Ordering::Relaxed))
+        }
+
+        fn note(&self, key: &Key) -> Arc<AtomicU64> {
             let labels: Vec<String> = key
                 .labels()
                 .map(|l| format!("{}=\"{}\"", l.key(), l.value()))
                 .collect();
             let series = format!("{}{{{}}}", key.name(), labels.join(","));
-            self.0.lock().unwrap().insert(series);
+            Arc::clone(self.0.lock().unwrap().entry(series).or_default())
         }
     }
 
@@ -385,8 +406,7 @@ pub(crate) mod capture {
         fn describe_gauge(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
         fn describe_histogram(&self, _: KeyName, _: Option<Unit>, _: SharedString) {}
         fn register_counter(&self, key: &Key, _: &Metadata<'_>) -> Counter {
-            self.note(key);
-            Counter::noop()
+            Counter::from_arc(self.note(key))
         }
         fn register_gauge(&self, key: &Key, _: &Metadata<'_>) -> Gauge {
             self.note(key);

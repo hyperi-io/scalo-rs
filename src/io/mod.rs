@@ -30,7 +30,23 @@
 
 mod config;
 mod durable;
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
+mod lock;
 mod ndjson_writer;
+#[cfg(all(test, unix))]
+#[cfg_attr(
+    not(any(
+        feature = "spool",
+        feature = "tiered-sink",
+        feature = "transport-signed-files"
+    )),
+    allow(dead_code, reason = "their tests are what cuts the power")
+)]
+pub(crate) mod power;
 mod rotating;
 
 #[cfg(feature = "transport-file")]
@@ -44,10 +60,22 @@ pub use config::{
     RotatedNaming, RotationPeriod,
 };
 pub use durable::write_durable;
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub(crate) use lock::lock_dir;
+#[cfg(any(feature = "spool", feature = "tiered-sink"))]
+pub(crate) use lock::retried;
 #[cfg(any(feature = "spool", feature = "tiered-sink"))]
 pub(crate) use ndjson_writer::same_file;
 pub use ndjson_writer::{AsyncNdjsonWriter, NdjsonWriter};
 #[cfg(feature = "dlq")]
 pub(crate) use rotating::Limit;
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
+pub(crate) use rotating::sync_to_root;
 #[cfg(feature = "transport-file")]
 pub(crate) use rotating::{RotatedFile, Stamp, rotated_oldest_first};
+#[cfg(all(feature = "transport-signed-files", unix))]
+pub(crate) use rotating::{sync_dir, sync_file};

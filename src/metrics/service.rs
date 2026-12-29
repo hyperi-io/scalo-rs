@@ -114,9 +114,9 @@ impl ServiceMetrics {
                 .labels(&transport),
                 Series::counter(
                     "transport_message_too_large_total",
-                    "Records over a sender's size ceiling, refused before sending or by the receiver",
+                    "Records over a sender's or receiver's size ceiling, and OTLP requests over a limit, named by reason",
                 )
-                .labels(&transport),
+                .labels(&["transport", "reason"]),
                 Series::counter(
                     "transport_truncated_total",
                     "Messages cut to a sender's size ceiling and sent",
@@ -770,7 +770,7 @@ mod tests {
             ("test_app_transport_commit_errors_total", vec!["transport"]),
             (
                 "test_app_transport_message_too_large_total",
-                vec!["transport"],
+                vec!["transport", "reason"],
             ),
             (
                 "test_app_transport_coalesced_records_total",

@@ -38,6 +38,7 @@ use std::time::{Duration, Instant};
 
 use crate::backoff::Backoff;
 use crate::compression::Codec;
+use crate::io::sync_to_root;
 use crate::yaque::{self, QueueState};
 
 use serde::{Deserialize, Serialize};
@@ -627,22 +628,9 @@ pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     }
     #[cfg(not(any(unix, windows)))]
     let _ = path;
+    #[cfg(all(test, unix))]
+    crate::io::power::synced(path);
     Ok(())
-}
-
-/// The directories a sync flushes: the queue's own, and on the first sync every
-/// directory above it up to the root, because opening creates the whole path
-/// and any of those entries can be new.
-fn directories_to_sync(path: &Path, ancestors: bool) -> Vec<PathBuf> {
-    if !ancestors {
-        return vec![path.to_path_buf()];
-    }
-    let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    absolute
-        .ancestors()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .collect()
 }
 
 /// Flush what was written since the last sync to stable storage, and return
@@ -679,34 +667,37 @@ pub(crate) fn sync_segments(
             .write(true)
             .open(path.join(format!("{number}.q")))
         {
-            Ok(closed) => closed.sync_data()?,
+            Ok(closed) => sync_segment(&closed, path, number)?,
             // The receiver consumed and deleted it since.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-    file.sync_data()?;
+    sync_segment(&file, path, segment)?;
     if last != Some(segment) {
-        for (index, dir) in directories_to_sync(path, last.is_none()).iter().enumerate() {
-            match sync_directory(dir) {
-                Ok(()) => {}
-                // The queue's directory and its parent are the ones this process
-                // creates entries in, so they must flush. Above them, one it may not
-                // open is one it did not create.
-                Err(e) if index > 1 && e.kind() == io::ErrorKind::PermissionDenied => {}
-                // macOS's sealed system volume refuses the full flush its sync_all asks for.
-                #[cfg(target_os = "macos")]
-                Err(e)
-                    if index > 1
-                        && matches!(
-                            e.kind(),
-                            io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::Unsupported
-                        ) => {}
-                Err(e) => return Err(e),
-            }
+        if last.is_none() {
+            sync_to_root(path, sync_directory)?;
+        } else {
+            sync_directory(path)?;
         }
     }
     Ok(segment)
+}
+
+/// Syncs the bytes of segment `number` of the queue at `path`.
+fn sync_segment(file: &std::fs::File, path: &Path, number: u64) -> io::Result<()> {
+    file.sync_data()?;
+    #[cfg(all(test, unix))]
+    {
+        let segment = path.join(format!("{number}.q"));
+        // The receiver can have deleted it.
+        if segment.exists() {
+            crate::io::power::synced(&segment);
+        }
+    }
+    #[cfg(not(all(test, unix)))]
+    let _ = (path, number);
+    Ok(())
 }
 
 /// Errors that describe the host, not the queue: quarantining would not help.
@@ -1608,6 +1599,8 @@ mod tests {
     #[test]
     fn a_sync_covers_what_was_written_since_the_last() {
         let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        crate::io::power::watch(dir.path());
         let path = dir.path().join("queue");
         let (mut sender, _receiver) = open_queue(&path, CorruptionPolicy::Fail, options()).unwrap();
         for _ in 0..3 {
@@ -1620,9 +1613,30 @@ mod tests {
         assert_eq!(found, [0, 1, 2]);
         let first = sync_segments(&path, None, open(&sender)).unwrap();
         assert_eq!(first, 2, "the open segment");
+        #[cfg(unix)]
+        {
+            // The queue's directory is new, so the one above it is synced as well.
+            let left = dir.path().join("left");
+            crate::io::power::cut(&left);
+            for number in 0..3 {
+                let name = format!("{number}.q");
+                let written = std::fs::read(path.join(&name)).unwrap();
+                assert_eq!(
+                    std::fs::read(left.join("queue").join(&name)).unwrap(),
+                    written
+                );
+            }
+        }
         std::fs::remove_file(path.join("1.q")).unwrap();
         let again = sync_segments(&path, Some(1), open(&sender)).unwrap();
         assert_eq!(again, 2);
+        #[cfg(unix)]
+        {
+            // A new segment has its directory synced, which shows what went.
+            let left = dir.path().join("left-again");
+            crate::io::power::cut(&left);
+            assert!(!left.join("queue").join("1.q").exists());
+        }
         assert_eq!(sync_segments(&path, Some(2), open(&sender)).unwrap(), 2);
     }
 
@@ -1713,42 +1727,6 @@ mod tests {
                 .unwrap();
             assert_eq!(*waiters.current.lock(), Some(want));
         }
-    }
-
-    /// The first sync flushes each directory up to the root, and later syncs
-    /// only the queue's.
-    #[test]
-    fn the_first_sync_flushes_every_directory_above_the_queue() {
-        let root = tempfile::tempdir().unwrap();
-        let queue = root
-            .path()
-            .join("var")
-            .join("lib")
-            .join("service")
-            .join("spool");
-        std::fs::create_dir_all(&queue).unwrap();
-
-        let first = directories_to_sync(&queue, false);
-        assert_eq!(
-            first,
-            std::slice::from_ref(&queue),
-            "later syncs flush the queue's directory"
-        );
-
-        let all = directories_to_sync(&queue, true);
-        let real = std::fs::canonicalize(&queue).unwrap();
-        assert_eq!(all.first(), Some(&real));
-        for level in ["service", "lib", "var"] {
-            assert!(
-                all.iter().any(|dir| dir.ends_with(level)),
-                "{level} is in {all:?}"
-            );
-        }
-        // `/` on unix, a drive's root such as `\\?\C:\` on Windows.
-        assert!(
-            all.last().is_some_and(|root| root.parent().is_none()),
-            "ends at the root: {all:?}"
-        );
     }
 
     /// A directory flushes on every platform with one: Linux and macOS by

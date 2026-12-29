@@ -6,8 +6,8 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! Kafka, gRPC, OTLP, HTTP, file, syslog and UDP, each as a pair over a real
-//! socket, file or broker. The two halves come from config through [`AnySender`] and
+//! Kafka, gRPC, OTLP, HTTP, file, syslog, UDP and signed files, each as a pair
+//! over a real socket, file or broker. The two halves come from config through [`AnySender`] and
 //! [`AnyReceiver`], as an app builds them.
 //!
 //! [`check`] gives each pair the same cases: a block arrives as sent, records
@@ -377,6 +377,50 @@ async fn syslog() {
         adds_text: true,
         is_binary: false,
         away: Some(str::to_string),
+    }))
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_files() {
+    let dir = tempfile::tempdir().expect("a folder");
+    let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).expect("a key");
+    for (name, pem) in [
+        ("site.key", pair.serialize_pem()),
+        ("site.pub", pair.public_key_pem()),
+    ] {
+        let written = tokio::fs::write(dir.path().join(name), pem).await;
+        written.expect("the key");
+    }
+    Box::pin(check(Pair {
+        input: |at| {
+            let listen = json!({
+                "path": format!("{at}/files/outbox"),
+                "state_path": format!("{at}/state"),
+                "sites": {"site-a": format!("{at}/site.pub")},
+                "scan_interval_ms": 20,
+            });
+            json!({"type": "signed-files", "signed_files": {"listen": listen}})
+        },
+        output: |at| {
+            let files = json!({
+                "path": format!("{at}/files"),
+                "site": "site-a",
+                "signing_key_file": format!("{at}/site.key"),
+                // What each file reserves on the disk.
+                "max_unpacked_bytes": 65536,
+            });
+            json!({"type": "signed-files", "delivery": "flush", "signed_files": files})
+        },
+        place: dir.path().display().to_string(),
+        key: "events".to_string(),
+        undelivered: Undelivered::ReadAgain,
+        kept: Kept::KeyAndHeaders,
+        adds_text: false,
+        is_binary: true,
+        // A sender can't tell who reads its folder.
+        away: None,
     }))
     .await;
 }

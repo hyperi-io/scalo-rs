@@ -10,6 +10,7 @@
 //! 5-byte prefix included, because tonic decompresses and decodes a message
 //! before a byte budget can refuse it.
 
+use std::borrow::Cow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -36,7 +37,7 @@ use tonic_types::{ErrorDetails, StatusExt as _};
 use super::decode::{OtlpEncoding, OtlpSignal};
 use super::service::CODINGS;
 use crate::compression::Codec;
-use crate::transport::in_flight::{InFlight, InFlightBudget};
+use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget, NoRoom};
 
 /// The compressed flag and the length before a gRPC message.
 const PREFIX: usize = 5;
@@ -60,7 +61,7 @@ pub(super) enum Protocol {
 pub(super) enum Refusal {
     /// Send it again, after this long when the receiver knows.
     Busy {
-        message: &'static str,
+        message: Cow<'static, str>,
         after: Option<Duration>,
     },
     /// Fewer records a request would do.
@@ -340,7 +341,7 @@ pub(super) async fn read_body(
 ) -> Result<(Bytes, InFlight), Refusal> {
     let most = max_bytes.saturating_add(protocol.overhead());
     // Nothing always fits.
-    let mut held = budget.try_reserve(0).ok_or_else(no_room)?;
+    let mut held = budget.try_reserve(0).ok_or_else(out_of_memory)?;
     let mut parts: Vec<Bytes> = Vec::new();
     let mut read = 0_usize;
     loop {
@@ -357,11 +358,10 @@ pub(super) async fn read_body(
             continue;
         }
         if read + data.len() > most {
-            return Err(Refusal::TooLarge(format!(
-                "too large: a request over max_body_bytes ({max_bytes})"
-            )));
+            let text = format!("a request over max_body_bytes ({max_bytes})");
+            return Err(too_large("body_bytes", &text));
         }
-        reserve(&mut held, budget, data.len() + PART_BYTES)?;
+        reserve(&mut held, data.len() + PART_BYTES, BytesKind::Arrived)?;
         read += data.len();
         parts.push(data);
     }
@@ -370,9 +370,9 @@ pub(super) async fn read_body(
         1 => parts.swap_remove(0),
         _ => {
             // Joined once, with the copy reserved until the parts go.
-            reserve(&mut held, budget, read)?;
+            reserve(&mut held, read, BytesKind::ToAllocate)?;
             let mut whole = Vec::new();
-            whole.try_reserve_exact(read).map_err(|_| no_room())?;
+            whole.try_reserve_exact(read).map_err(|_| out_of_memory())?;
             for part in parts {
                 whole.extend_from_slice(&part);
             }
@@ -389,42 +389,50 @@ fn broken_off(error: &axum::Error) -> Refusal {
     let error: &(dyn std::error::Error + 'static) = error;
     let mut causes = std::iter::successors(Some(error), |error| error.source());
     if causes.any(|cause| cause.is::<http_body_util::LengthLimitError>()) {
-        return Refusal::TooLarge("too large: a request over the server's body limit".to_string());
+        return too_large("body_bytes", "a request over the server's body limit");
     }
     tracing::debug!(%error, "an OTLP request's body broke off");
     Refusal::Busy {
-        message: "the body broke off: send it again",
+        message: "the body broke off: send it again".into(),
         after: None,
     }
 }
 
-/// Reserve `bytes` more for a request. One that needs more than the whole
-/// budget is too large, since waiting would never help it.
-pub(super) fn reserve(
-    held: &mut InFlight,
-    budget: &InFlightBudget,
-    bytes: usize,
-) -> Result<(), Refusal> {
-    let needed = held.bytes().saturating_add(bytes);
-    let most = budget.max_bytes().min(u32::MAX as usize);
-    if needed > most {
-        return Err(Refusal::TooLarge(format!(
-            "too large: it needs {needed} bytes to decode, over the {most} for every request"
-        )));
-    }
-    if held.try_grow(bytes) {
-        return Ok(());
-    }
-    Err(no_room())
+/// Reserve `bytes` more for a request.
+pub(super) fn reserve(held: &mut InFlight, bytes: usize, kind: BytesKind) -> Result<(), Refusal> {
+    held.grow(bytes, kind).map_err(|no_room| match no_room {
+        NoRoom::Now { message, after } => busy_for_bytes(message, after),
+        NoRoom::Never { message } => too_large("in_flight_bytes", &message),
+    })
 }
 
 /// The answer to a request the byte budget has no room for, counted as shed.
-pub(super) fn no_room() -> Refusal {
+fn busy_for_bytes(message: Cow<'static, str>, after: Option<Duration>) -> Refusal {
     super::service::shed("in_flight_bytes");
     Refusal::Busy {
-        message: "the receiver holds as many bytes as it may: send it again",
-        after: Some(Duration::from_secs(1)),
+        message,
+        after: Some(after.unwrap_or(Duration::from_secs(1))),
     }
+}
+
+/// The answer to a request the allocator has no room for.
+pub(super) fn out_of_memory() -> Refusal {
+    busy_for_bytes("the receiver is out of memory: send it again".into(), None)
+}
+
+/// The answer to a request over the limit `reason` names, counted.
+pub(super) fn too_large(reason: &'static str, text: &str) -> Refusal {
+    count_too_large(reason);
+    Refusal::TooLarge(format!("too large: {text}"))
+}
+
+pub(super) fn count_too_large(reason: &'static str) {
+    metrics::counter!(
+        "transport_message_too_large_total",
+        "transport" => "otlp",
+        "reason" => reason
+    )
+    .increment(1);
 }
 
 /// A gRPC answer's one message, then the trailers that say it is whole.

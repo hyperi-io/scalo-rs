@@ -44,7 +44,7 @@ impl Role {
 }
 
 /// One certificate's expiry, in seconds since the Unix epoch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Expiry {
     at: i64,
     subject: String,
@@ -64,7 +64,7 @@ impl Expiry {
     }
 }
 
-/// The certificates in one [`Role`], the first to expire first.
+/// The certificates in one [`Role`], each once, the first to expire first.
 #[derive(Debug, Default)]
 struct Held {
     expiries: Vec<Expiry>,
@@ -75,7 +75,8 @@ struct Held {
 impl Held {
     /// Hold these instead.
     fn replace(&mut self, mut expiries: Vec<Expiry>) {
-        expiries.sort_by_key(|e| e.at);
+        expiries.sort();
+        expiries.dedup();
         self.expiries = expiries;
     }
 
@@ -228,18 +229,19 @@ mod tests {
     fn a_reload_warns_about_a_new_certificate() {
         let now = 95 * DAY;
         let mut held = Held::default();
-        for (days, want) in [
-            (vec![100, 105], vec![100, 105]),
-            (vec![105], vec![]),
+        for (days, want, near) in [
+            (vec![100, 105], vec![100, 105], 2),
+            (vec![105], vec![], 1),
             // Day 125 is still 30 days off.
-            (vec![125, 100], vec![]),
-            (vec![120, 100], vec![120]),
-            (vec![99, 100, 99], vec![99]),
-            (vec![], vec![]),
-            (vec![99], vec![]),
+            (vec![125, 100], vec![], 1),
+            (vec![120, 100], vec![120], 2),
+            // As two chains with the same intermediate give it.
+            (vec![99, 100, 99], vec![99], 2),
+            (vec![], vec![], 0),
+            (vec![99], vec![], 1),
         ] {
             held.replace(days.iter().copied().map(expiry).collect());
-            assert_eq!(due(&mut held, now).0, want, "{days:?}");
+            assert_eq!(due(&mut held, now), (want, near), "{days:?}");
         }
     }
 }

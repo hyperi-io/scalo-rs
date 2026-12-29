@@ -33,7 +33,6 @@
 
 use std::borrow::Cow;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tracing::{debug, error, info, warn};
@@ -84,8 +83,6 @@ pub struct KafkaDlqInner {
     routing: DlqRouting,
     topic_suffix: String,
     common_topic: String,
-    entries_written: AtomicU64,
-    write_errors: AtomicU64,
     /// Queued entries no other backend holds, whose fate no barrier has counted.
     sole_custody: u64,
     /// Entries the last `send_batch` queued before it failed.
@@ -113,11 +110,6 @@ impl std::fmt::Debug for KafkaDlqInner {
             .field("routing", &self.routing)
             .field("topic_suffix", &self.topic_suffix)
             .field("common_topic", &self.common_topic)
-            .field(
-                "entries_written",
-                &self.entries_written.load(Ordering::Relaxed),
-            )
-            .field("write_errors", &self.write_errors.load(Ordering::Relaxed))
             .finish_non_exhaustive()
     }
 }
@@ -157,8 +149,6 @@ impl KafkaDlqInner {
             routing: dlq_config.routing,
             topic_suffix: dlq_config.topic_suffix.clone(),
             common_topic,
-            entries_written: AtomicU64::new(0),
-            write_errors: AtomicU64::new(0),
             sole_custody: 0,
             queued_before_failure: 0,
             durable_losses: 0,
@@ -279,7 +269,7 @@ impl KafkaDlqInner {
     /// queue. The producer's background delivery thread does the network
     /// I/O -- `send()` is sync-shaped and returns immediately.
     ///
-    /// On `Err` the entries before the one that failed are already queued;
+    /// On `Err` the entries before the one that failed are already queued, and
     /// `queued_before_failure` says how many.
     ///
     /// Takes the delivery failures reported since the last write first, so
@@ -303,7 +293,7 @@ impl KafkaDlqInner {
     /// takes is no loss.
     pub(crate) fn send_copies(&self, entries: &[DlqEntry]) {
         for entry in entries {
-            // `enqueue` logs and counts the failure.
+            // `enqueue` logs the failure.
             let _ = self.enqueue(entry, KafkaProducer::send_copy);
         }
     }
@@ -326,7 +316,6 @@ impl KafkaDlqInner {
             .map_err(|e| DlqError::Serialization(format!("DLQ serialise: {e}")))?;
 
         if let Err(e) = send(&self.producer, &topic, &payload) {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
             error!(
                 error = %e,
                 topic = %topic,
@@ -338,7 +327,6 @@ impl KafkaDlqInner {
         if entry.payload.len() < whole.payload.len() {
             ::metrics::counter!("dlq_payload_truncated_total").increment(1);
         }
-        self.entries_written.fetch_add(1, Ordering::Relaxed);
         debug!(topic = %topic, reason = %entry.reason, "DLQ entry queued to Kafka");
         Ok(())
     }
@@ -484,18 +472,6 @@ impl KafkaDlqInner {
         self.refused = RefusedEntries::default();
         std::mem::take(&mut self.durable_losses)
     }
-
-    /// Number of entries successfully queued.
-    #[must_use]
-    pub fn entries_written(&self) -> u64 {
-        self.entries_written.load(Ordering::Relaxed)
-    }
-
-    /// Number of queue-submit errors.
-    #[must_use]
-    pub fn write_errors(&self) -> u64 {
-        self.write_errors.load(Ordering::Relaxed)
-    }
 }
 
 /// A producer config for a broker that refuses at once -- port 1 on
@@ -550,49 +526,6 @@ mod tests {
         client_gate::assert_builds_under_production(backend_refusal);
     }
 
-    #[test]
-    fn resolve_topic_per_table() {
-        let routing = DlqRouting::PerTable;
-        let suffix = ".dlq";
-        let common = "loader.dlq";
-
-        let entry = DlqEntry::new("loader", "error", vec![]).with_destination("acme.auth");
-        let topic = match routing {
-            DlqRouting::PerTable => entry
-                .destination
-                .as_ref()
-                .map_or_else(|| common.to_string(), |dest| format!("{dest}{suffix}")),
-            DlqRouting::Common => common.to_string(),
-        };
-        assert_eq!(topic, "acme.auth.dlq");
-
-        let entry_no_dest = DlqEntry::new("loader", "error", vec![]);
-        let topic = match routing {
-            DlqRouting::PerTable => entry_no_dest
-                .destination
-                .as_ref()
-                .map_or_else(|| common.to_string(), |dest| format!("{dest}{suffix}")),
-            DlqRouting::Common => common.to_string(),
-        };
-        assert_eq!(topic, "loader.dlq");
-    }
-
-    #[test]
-    fn resolve_topic_common_ignores_destination() {
-        let routing = DlqRouting::Common;
-        let common = "all-errors.dlq";
-
-        let entry = DlqEntry::new("loader", "error", vec![]).with_destination("acme.auth");
-        let topic = match routing {
-            DlqRouting::Common => common.to_string(),
-            DlqRouting::PerTable => unreachable!(
-                "per-table case is exercised by the sibling test; this match must hit Common"
-            ),
-        };
-        let _ = entry;
-        assert_eq!(topic, "all-errors.dlq");
-    }
-
     #[tokio::test]
     async fn the_ack_wait_is_the_configured_send_timeout() {
         let dlq_config = KafkaDlqConfig {
@@ -621,22 +554,30 @@ mod tests {
         assert_eq!(backend.take_durable_losses(), 1);
     }
 
-    /// An entry with no destination goes to the service's own topic when no
-    /// common topic is configured, and to the configured one when it is.
+    /// An entry goes to its destination's topic only when each table has one.
+    /// The rest go to the common topic, the service's own unless configured.
     #[tokio::test]
-    async fn the_common_topic_is_the_services_own_unless_configured() {
-        let entry = DlqEntry::new("loader", "err", b"x".to_vec());
-        let backend =
-            KafkaDlqInner::new(&unreachable_broker(), &KafkaDlqConfig::default(), "loader")
-                .expect("backend");
-        assert_eq!(backend.resolve_topic(&entry), "loader.dlq");
-
-        let configured = KafkaDlqConfig {
-            common_topic: Some("acme_loader_dlq".into()),
-            ..KafkaDlqConfig::default()
-        };
-        let backend =
-            KafkaDlqInner::new(&unreachable_broker(), &configured, "loader").expect("backend");
-        assert_eq!(backend.resolve_topic(&entry), "acme_loader_dlq");
+    async fn an_entry_goes_to_the_topic_its_routing_names() {
+        use DlqRouting::{Common, PerTable};
+        let plain = DlqEntry::new("loader", "err", b"x".to_vec());
+        let to_table = plain.clone().with_destination("acme.auth");
+        for (routing, common_topic, entry, topic) in [
+            (PerTable, None, &to_table, "acme.auth-dead"),
+            (PerTable, Some("all-errors"), &to_table, "acme.auth-dead"),
+            (PerTable, None, &plain, "loader.dlq"),
+            (PerTable, Some("all-errors"), &plain, "all-errors"),
+            (Common, None, &to_table, "loader.dlq"),
+            (Common, Some("all-errors"), &to_table, "all-errors"),
+        ] {
+            let config = KafkaDlqConfig {
+                routing,
+                common_topic: common_topic.map(Into::into),
+                topic_suffix: "-dead".into(),
+                ..KafkaDlqConfig::default()
+            };
+            let backend =
+                KafkaDlqInner::new(&unreachable_broker(), &config, "loader").expect("backend");
+            assert_eq!(backend.resolve_topic(entry), topic, "{routing:?}");
+        }
     }
 }

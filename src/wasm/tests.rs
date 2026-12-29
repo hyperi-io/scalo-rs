@@ -309,7 +309,7 @@ fn the_loader_refuses_each_unsafe_plugin_before_any_guest_code_runs() {
     let last = flipped.len() - 1;
     flipped[last] ^= 0xff;
     let pinned = TrustPolicy {
-        sha256: Some(super::engine::hex(&digest)),
+        sha256: Some(crate::hex::encode(&digest)),
         ..UNSIGNED_OK
     };
     let bad_pin = TrustPolicy {
@@ -612,7 +612,7 @@ fn the_info_gauge_has_one_owner_per_live_plugin_with_its_labels() {
     let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
     let labels = [
         "fixture".to_string(),
-        super::engine::hex(&digest),
+        crate::hex::encode(&digest),
         "unsigned".to_string(),
     ];
     let old = engine
