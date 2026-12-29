@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.1](https://github.com/hyperi-io/scalo-rs/compare/v2.15.0...v2.15.1) (2026-12-29)
+
+### Bug Fixes
+
+* keep a relay's records on disk through an outage ([47d4e09](https://github.com/hyperi-io/scalo-rs/commit/47d4e091429225de8d7ae93936da3da5bc7d56fc)), closes [#1017](https://github.com/hyperi-io/scalo-rs/issues/1017) [#1049](https://github.com/hyperi-io/scalo-rs/issues/1049)
+
 ## [2.15.0](https://github.com/hyperi-io/scalo-rs/compare/v2.14.92...v2.15.0) (2026-12-28)
 
 ### Features
