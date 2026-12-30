@@ -964,6 +964,37 @@ async fn a_pop_after_a_segment_changed_takes_nothing() {
     assert_eq!(spool.pop_front().await.unwrap(), Some(record(13)));
 }
 
+/// A header that names another length since the peek, with its parity bits right,
+/// takes no record with it.
+#[tokio::test]
+async fn a_pop_takes_nothing_of_another_length() {
+    for count in [1, 2] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("length");
+        let mut spool = filled(&path, 3).await;
+        let is_block = count > 1;
+        if is_block {
+            assert_eq!(spool.peek_many(count, u64::MAX).await.unwrap().len(), count);
+        } else {
+            assert_eq!(spool.peek().await.unwrap(), Some(record(0)));
+        }
+        let segment = path.join("0.q");
+        let sound = bytes_of(&segment);
+        // Records 0 and 1 read as one, so the block would end with record 2.
+        let both = crate::yaque::Header::for_len(2 * ENTRY - 4).unwrap();
+        overwrite(&segment, 0, &both.encode());
+        let popped = if is_block {
+            spool.pop_many(count).await
+        } else {
+            spool.pop().await
+        };
+        std::assert_matches!(popped, Err(SpoolError::Queue(_)), "{count}");
+        overwrite(&segment, 0, &sound);
+        assert_reads(&mut spool, 0..3, "after").await;
+        assert_drained(&mut spool, "after").await;
+    }
+}
+
 /// `pop` leaves a record no peek returned, once the one it did return went with
 /// its segment file.
 #[tokio::test]

@@ -1873,6 +1873,27 @@ async fn a_counted_413_is_a_refusal_when_listed_as_success() {
     assert_eq!(got(&result), Got::TooLarge, "{result:?}");
 }
 
+/// A 202 that `success_status` lists is a delivery once its count is right.
+#[tokio::test]
+async fn a_listed_202_is_a_delivery_with_a_full_count() {
+    use crate::transport::StoredCount;
+
+    for (stored, want) in [("1", Got::Ok), ("0", Got::Backpressured)] {
+        let answer = reply(202, &[("x-records-stored", stored)]);
+        let server = Server::start(move |_| answer.clone()).await;
+        let config = HttpTransportConfig {
+            stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
+            success_status: vec![202],
+            ..HttpTransportConfig::sender(&server.url())
+        };
+        let result = sender(&config)
+            .await
+            .send_batch(&[record(None, "{}")])
+            .await;
+        assert_eq!(got(&result), want, "{stored} stored: {result:?}");
+    }
+}
+
 /// An endpoint that doesn't confirm a body leaves it to the next one, and each
 /// framing counts what it put in a body.
 #[tokio::test]

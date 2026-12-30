@@ -544,6 +544,9 @@ async fn run_on_a_small_disk(dir: &Path) {
         "not the small disk"
     );
     let filler = disk.join("filler");
+    let unnamed = tempfile::tempfile_in(&disk).expect("a file as a copy is");
+    assert_eq!(copies(&disk), 1);
+    drop(unnamed);
     let sender = sender(dir, "in/files", "site.key").await;
     let rooms: Vec<usize> = (0..24).map(|step| step * 16 * 1024).collect();
     let mut failed = 0;

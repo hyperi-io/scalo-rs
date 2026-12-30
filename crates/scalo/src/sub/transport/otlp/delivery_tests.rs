@@ -49,8 +49,9 @@ enum Reply {
     Fixed(&'static str),
     /// Success with no stored header.
     Plain,
-    /// The right count with a 202 and a wait, as a gateway answers. HTTP alone.
-    Accepted,
+    /// The right count with this status and a wait, as a gateway answers. HTTP
+    /// alone.
+    Gateway(u16),
     /// OTLP's partial success, with one record turned down.
     Partial,
     /// The right count, over a body that is no OTLP response. HTTP alone.
@@ -149,9 +150,10 @@ impl Stub {
             Reply::Stored => ([(STORED, sent(headers))], Vec::new()).into_response(),
             Reply::Fixed(count) => ([(STORED, count)], Vec::new()).into_response(),
             Reply::Plain => StatusCode::OK.into_response(),
-            Reply::Accepted => {
+            Reply::Gateway(status) => {
+                let status = StatusCode::from_u16(status).unwrap();
                 let headers = [(STORED, sent(headers)), ("retry-after", "7".into())];
-                (StatusCode::ACCEPTED, headers).into_response()
+                (status, headers).into_response()
             }
             Reply::Partial => partial().encode_to_vec().into_response(),
             Reply::Garbled => ([(STORED, sent(headers))], vec![0xff_u8; 4]).into_response(),
@@ -193,7 +195,7 @@ impl LogsService for Stub {
             .and_then(|v| v.to_str().ok());
         let mut response = tonic::Response::new(ExportLogsServiceResponse::default());
         match self.answer(request.get_ref(), authorization) {
-            Reply::Stored | Reply::Garbled | Reply::Accepted => {
+            Reply::Stored | Reply::Garbled | Reply::Gateway(_) => {
                 let count = sent(request.metadata().as_ref());
                 let metadata = response.metadata_mut();
                 metadata.insert(STORED, count.parse().unwrap());
@@ -277,10 +279,11 @@ async fn only_a_full_count_is_a_delivery() {
             Some(LinkFault::Misconfigured),
         ),
     ];
-    let accepted = Some(LinkFault::StatusNotStored(202));
+    let not_stored = |status| Some(LinkFault::StatusNotStored(status));
     let over_http = [
         (Reply::Garbled, "Ok", HELD, unconfirmed),
-        (Reply::Accepted, "Ok", "RetryAfter(7s)", accepted),
+        (Reply::Gateway(202), "Ok", "RetryAfter(7s)", not_stored(202)),
+        (Reply::Gateway(204), "Ok", "RetryAfter(7s)", not_stored(204)),
     ];
     for protocol in PROTOCOLS {
         let http_only = (protocol == OtlpProtocol::Http).then_some(over_http);

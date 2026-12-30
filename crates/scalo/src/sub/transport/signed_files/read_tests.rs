@@ -815,7 +815,8 @@ fn a_place_is_kept_for_a_site_with_files_alone() {
 }
 
 /// A site the reader doesn't know has its first file read though another's names
-/// are always rejected and the known ones are busy, wherever its name sorts.
+/// are always rejected and the known ones are busy, wherever its name sorts. Each
+/// site's files come in the order of their numbers.
 #[test]
 fn a_new_site_does_not_wait_for_busy_or_rejected_ones() {
     for (busy, new) in [(["a", "c"], "d"), (["a", "d"], "c"), (["c", "d"], "a")] {
@@ -831,16 +832,25 @@ fn a_new_site_does_not_wait_for_busy_or_rejected_ones() {
         }
         let mut reader = link.reader_with(LONG, LONG, 2);
         let mut out = look(&mut reader);
+        let mut given: Vec<(String, u64)> = Vec::new();
+        given.extend(out.iter().map(|of| (of.origin.0.clone(), of.number)));
         link.copy("b", |name| name.number == 1);
         fs::write(link.arrived("b", 1, Part::Manifest), "nobody signed this").unwrap();
         link.copy(new, |_| true);
-        let mut seen = BTreeSet::new();
         for _ in 0..4 {
             finish(&mut reader, out.remove(0));
-            out.extend(look(&mut reader));
-            seen.extend(out.iter().map(|of| of.origin.0.clone()));
+            let more = look(&mut reader);
+            given.extend(more.iter().map(|of| (of.origin.0.clone(), of.number)));
+            out.extend(more);
         }
-        assert!(seen.contains(new), "{new} beside {busy:?}: {seen:?}");
+        let numbers = |site: &str| -> Vec<u64> {
+            let of_site = given.iter().filter(|(of, _)| of == site);
+            of_site.map(|(_, number)| *number).collect()
+        };
+        assert!(!numbers(new).is_empty(), "{new} beside {busy:?}: {given:?}");
+        for site in ["a", "b", "c", "d"] {
+            assert!(numbers(site).is_sorted(), "{site}: {given:?}");
+        }
     }
 }
 

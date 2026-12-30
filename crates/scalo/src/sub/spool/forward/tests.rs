@@ -485,6 +485,26 @@ async fn a_size_limit_is_learned_through_an_outage() {
     }
 }
 
+/// A stored block that holds more than half of the refused bytes is the size the
+/// next ones have.
+#[tokio::test]
+async fn a_size_limit_is_the_largest_block_that_went() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    far.most.store(15, Ordering::Relaxed);
+    let relay = StoreForward::open(&patient(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let long = record(&"x".repeat(LONGEST));
+    let mut block = vec![long; 8];
+    block.extend(std::iter::repeat_n(record("x"), 8));
+    relay.store(&block).await.unwrap();
+    far.stored(16).await;
+    relay.store(&block[..8]).await.unwrap();
+    far.stored(24).await;
+    assert_eq!(*far.blocks.lock(), [8, 4, 2, 1, 1, 8]);
+}
+
 /// A read gives the time each of its items was written.
 #[tokio::test]
 async fn a_read_says_when_each_item_was_written() {

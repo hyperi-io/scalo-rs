@@ -8,6 +8,7 @@
 
 //! Disk-backed async FIFO queue implementation.
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,13 +46,14 @@ pub struct Spool {
     packed: Vec<u8>,
     /// Decompresses each pop under the codec its entry names.
     decoders: Decoders,
-    /// Where the front record starts, once a peek has decoded it.
-    peeked: Option<yaque::QueueState>,
+    /// Where the front record starts and its bytes on disk, once a peek has
+    /// decoded it.
+    peeked: Option<(yaque::QueueState, usize)>,
     /// What `peek` returned has gone, so nothing is popped until the next peek.
     is_front_lost: bool,
-    /// Where the front record starts and how many of them, once a
+    /// Where the front record starts and the bytes on disk of each, once a
     /// [`peek_many`](Self::peek_many) has decoded them.
-    peeked_many: Option<(yaque::QueueState, usize)>,
+    peeked_many: Option<(yaque::QueueState, VecDeque<usize>)>,
     /// When each item the last peek returned was written, in Unix milliseconds.
     peeked_ms: Vec<u64>,
     full: FullDisk,
@@ -501,7 +503,7 @@ impl Spool {
                     let taken = live(&mut self.queue)?.receiver.taken();
                     self.peeked_ms.push(spool_codec::written_ms(&taken[0]));
                     self.finish(false);
-                    self.peeked = self.front();
+                    self.peeked = self.front().map(|front| (front, written));
                     return Ok(Some(out));
                 }
                 Err(Unreadable::Damaged(error)) => self.drop_damaged(written, &error)?,
@@ -527,8 +529,10 @@ impl Spool {
     /// item `peek` returned is no longer in front, such as after its segment file
     /// has gone.
     pub async fn pop(&mut self) -> Result<()> {
-        let is_peeked = self.peeked.is_some();
-        if self.is_front_lost || (is_peeked && self.peeked != self.front()) {
+        let peeked = self.peeked;
+        let is_peeked = peeked.is_some();
+        let start = peeked.map(|(start, _)| start);
+        if self.is_front_lost || (is_peeked && start != self.front()) {
             return Err(changed());
         }
         if self.holds() && !is_peeked {
@@ -537,8 +541,10 @@ impl Spool {
         live(&mut self.queue)?.receiver.take_changed();
         let front = self.read_front()?;
         // A damaged header behind a segment that has gone opens the queue afresh,
-        // and nothing is then in front.
-        if is_peeked && (live(&mut self.queue)?.receiver.take_changed() || front.is_none()) {
+        // and nothing is then in front. One damaged since the peek can name
+        // another length.
+        let is_as_peeked = front == peeked.map(|(_, len)| len);
+        if is_peeked && (live(&mut self.queue)?.receiver.take_changed() || !is_as_peeked) {
             self.finish(false);
             self.is_front_lost = true;
             return Err(changed());
@@ -569,6 +575,7 @@ impl Spool {
         let Some(first) = self.peek().await? else {
             return Ok(Vec::new());
         };
+        let mut lens: VecDeque<usize> = self.peeked.iter().map(|(_, len)| *len).collect();
         let mut decoded = first.len() as u64;
         let mut items = vec![first];
         if max_items > 1 && decoded < max_bytes {
@@ -597,12 +604,13 @@ impl Spool {
                 }
                 decoded += item.len() as u64;
                 items.push(item);
+                lens.push_back(raw.len());
                 self.peeked_ms.push(spool_codec::written_ms(raw));
             }
             self.finish(false);
             read.map_err(SpoolError::Io)?;
         }
-        self.peeked_many = self.front().map(|front| (front, items.len()));
+        self.peeked_many = self.front().map(|front| (front, lens));
         Ok(items)
     }
 
@@ -629,12 +637,13 @@ impl Spool {
     ///
     /// [`SpoolError::Queue`], with nothing removed, for more items than that or
     /// once the front has moved. An I/O error leaves the rest in the queue, and so
-    /// does a segment file of theirs that has gone, or come back, since.
+    /// does a segment file of theirs that has gone, or come back, since, or an item
+    /// of another length.
     pub async fn pop_many(&mut self, items: usize) -> Result<()> {
         let peeked = self.peeked_many.take();
         let peeked =
-            peeked.filter(|(front, count)| Some(*front) == self.front() && items <= *count);
-        let Some((_, count)) = peeked else {
+            peeked.filter(|(front, lens)| Some(*front) == self.front() && items <= lens.len());
+        let Some((_, mut lens)) = peeked else {
             return Err(SpoolError::Queue(format!(
                 "the front {items} items aren't the ones peek_many returned"
             )));
@@ -660,6 +669,11 @@ impl Spool {
             if records == 0 {
                 return Err(SpoolError::Queue("the queue ended early".into()));
             }
+            // A header damaged since the peek can name another length.
+            if !taken.iter().map(Vec::len).eq(lens.drain(..records)) {
+                self.finish(false);
+                return Err(changed());
+            }
             self.finish_many(records);
             left = left.saturating_sub(records);
             self.taken_many(records, written);
@@ -668,7 +682,7 @@ impl Spool {
             self.peeked = None;
         }
         self.release_drained();
-        self.peeked_many = self.front().map(|front| (front, count - items));
+        self.peeked_many = self.front().map(|front| (front, lens));
         Ok(())
     }
 
