@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use scalo::spool::{Gather, StoreForward, StoreForwardConfig};
-use scalo::transport::signed_files::{SITE_HEADER, SignedFileGap, SignedFileState};
+use scalo::transport::signed_files::SITE_HEADER;
 use scalo::transport::{
     DeliveryStatus, PayloadFormat, Record, RecordMeta, SignedFileReceiver, SignedFileSender,
     SignedFilesConfig, SignedFilesListenConfig, TransportBase as _, TransportReceiver as _,
@@ -535,6 +535,8 @@ fn noise(number: usize) -> String {
 /// of both and has room again after.
 #[cfg(target_os = "linux")]
 async fn run_on_a_small_disk(dir: &Path) {
+    use scalo::transport::signed_files::{SignedFileGap, SignedFileState};
+
     let disk = dir.join("in");
     let size = rustix::fs::statvfs(&disk).expect("the disk's size");
     assert!(
