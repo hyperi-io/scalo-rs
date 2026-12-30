@@ -54,11 +54,12 @@ Each block becomes one file, or several when it's over `max_unpacked_bytes`. Man
 | `max_record_bytes` | 16777216 | largest record as a line of the file |
 | `keep_hours` | 72 | how long a file stays in `outbox/` |
 | `max_kept_bytes` | - | most bytes of files in `outbox/`, the oldest going first |
+| `drop_sent_when_full` | false | on a full disk, delete files copied to `pickup_path` |
 | `list_interval_ms` | 3600000 | how often it lists what it has sent |
 | `filters_out` | - | outbound filters |
 
 - A copy job reads `path/outbox/`, in any order and as often as you like, and removes nothing. For a tool that takes files away, set `pickup_path`.
-- The sender keeps a little over `max_unpacked_bytes` of the disk for the next file, where the filesystem can hold space. While the disk has no room to keep it, a send answers `RetryAfter`.
+- The sender keeps a little over `max_unpacked_bytes` of the disk for the next file, where the filesystem can hold space. While the disk has no room to keep it, a send answers `RetryAfter`. With `drop_sent_when_full`, which needs `pickup_path`, files already copied to `pickup_path` leave `outbox/` first, the oldest first, if they make enough room. The signed list has room made for it the same way. Where the filesystem can't hold space, none go for the next file.
 - `max_kept_bytes` is checked before each send, so a block's own files can pass it. The signed lists don't count.
 - With `pickup_path` set, a file stays until it's copied there. While `max_kept_bytes` is full of files not copied yet, a send answers `RetryAfter` too.
 - A record whose line in the file is over `max_record_bytes` or `max_unpacked_bytes` is dead-lettered (`FilteredDlq`).
@@ -80,12 +81,13 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `scan_interval_ms` | 1000 | how often it looks at the folder |
 | `settle_ms` | 3600000 | how long after the reader hears of a file it's missing |
 | `quiet_ms` | 7200000 | how old a site's newest list can be |
-| `max_open_files` | 4 | files read at once, half of them (rounded up) for one site |
+| `max_open_files` | 4 | files read at once |
 | `max_record_bytes` | 16777216 | largest record as a line of the file |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 | `filters_in` | - | inbound filters |
 
 - `state_path` needs room for a copy of each file being read. A file with no room for its copy waits for the copies in hand to go, and the files after it wait too. With none in hand it's passed over as `NoRoom`, the receiver is unhealthy until it fits, and the others are read.
+- Set `max_open_files` above the number of sites. A site takes half the places at most, rounded up. Past its first file it leaves one for each other site with files waiting and none open, and one spare. So while the app holds on to files, sites already waiting and one that comes later have a place. With more busy sites than places, they take turns.
 - A key file can hold several keys and is read at the start. To replace a key, add the new one here and restart the reader before the sender uses it.
 - A record's line is JSON. A payload that isn't text takes a third more than its size, and text that isn't JSON on one line up to six times. One line over the reader's `max_record_bytes` makes the whole file `Invalid`, so never set the sender's above it.
 - A file that fails is tried again after a second and then up to 10 minutes apart (1 minute for `NoRoom`), or as soon as it changes.
@@ -115,6 +117,6 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `signed_files_read_total{site}` | files read and released |
 | `signed_files_rejected_total{reason}` | files and lists that couldn't be used, each tried again |
 | `signed_files_conflicts_total{site}` | a number used again for other content |
-| `signed_files_dropped_early_total` | files deleted for `max_kept_bytes` before `keep_hours` |
+| `signed_files_dropped_early_total` | files deleted before `keep_hours`, for want of room |
 
 The reasons are `incomplete`, `damaged`, `invalid`, `failed` and `no_room`. Files of a site with no key here are passed over. A site that has one and signs with another shows as `damaged`. The log says so for each file, or once for the site while nothing of that start of its sender was ever read. Alert on `signed_files_missing` and `signed_files_site_quiet`. A rise in `signed_files_conflicts_total` means a site's `path` went back to an old copy, or its key is used elsewhere.

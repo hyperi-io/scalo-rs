@@ -40,7 +40,6 @@
 mod config;
 #[cfg(test)]
 mod delivery_tests;
-mod files;
 mod log_table;
 mod metrics;
 pub mod proto;
@@ -50,8 +49,9 @@ mod record;
 #[cfg(test)]
 mod tests;
 
+pub use super::{HeaderFile, StoredCount};
 pub use crate::transport::TIME_UNIX_NANO_HEADER;
-pub use config::{HeaderFile, OTLP_ACCEPTS, OtlpConfig, OtlpProtocol, StoredCount};
+pub use config::{OTLP_ACCEPTS, OtlpConfig, OtlpProtocol};
 pub use log_table::{LogRow, iter_log_rows, log_rows};
 pub use metrics::OtlpMetricExporter;
 /// The request [`log_rows`] reads. It decodes from protobuf with `prost` and
@@ -89,20 +89,20 @@ use tonic_types::StatusExt as _;
 use super::ack::{DeadLetterReason, SinkConfirmation};
 use super::connect_to::ConnectTo;
 use super::core::{Lifecycle, Meter};
+use super::credential_files::{Check, Files, HeaderReader};
 use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::filter::{TransportFilterEngine, TransportFilterTierConfig};
 use super::link::{LinkFault, Unstored};
 use super::proxy::Scheme;
 use super::resolver::ConnectResolver;
+use super::stored_count::CountHeaders;
 use super::tonic_channel::{Channels, LONGEST_TIMEOUT};
 use super::traits::{TransportBase, TransportSender};
 use super::types::{PayloadFormat, SendResult};
 use super::work_batch::{Record, RecordMeta};
 use crate::compression::Compression;
 use crate::response_body::CappedReadError;
-use config::CountHeaders;
-use files::{Check, Files, HeaderReader};
 use record::OtlpResource;
 
 /// The most characters of a collector's error text a result carries.
@@ -493,10 +493,11 @@ impl OtlpTransport {
         let stored_count = config
             .stored_count
             .as_ref()
-            .map(config::StoredCount::compile)
+            .map(|count| count.compile("OTLP"))
             .transpose()?;
         let unstored = EachSignal::default();
         let files = Files::new(
+            "otlp",
             config.files(&source.read_header),
             Duration::from_secs(config.reload_interval_secs),
         );
@@ -578,29 +579,30 @@ impl OtlpTransport {
         }
     }
 
-    /// Whether a success with these headers leaves any of `sent` records
-    /// unconfirmed.
+    /// Whether a success with this HTTP status and these headers leaves any of
+    /// `sent` records unconfirmed. OTLP has 200 alone as a success, and a gateway
+    /// can answer 202 before anything is stored.
     fn is_unconfirmed(
         &self,
         signal: Signal,
+        status: u16,
         answer: &reqwest::header::HeaderMap,
         sent: usize,
     ) -> bool {
         let Some(count) = &self.stored_count else {
             return false;
         };
-        if count.confirms(answer, sent) {
-            return false;
-        }
+        let fault = match status {
+            200 if count.confirms(answer, sent) => return false,
+            200 => LinkFault::Unconfirmed,
+            other => LinkFault::StatusNotStored(other),
+        };
         let said = answer
             .get(&count.stored)
             .map(|v| format!("{v:?} records stored of {sent}"));
-        self.unstored.of(signal).note(
-            LinkFault::Unconfirmed,
-            "otlp",
-            &self.endpoint,
-            said.as_deref(),
-        );
+        self.unstored
+            .of(signal)
+            .note(fault, "otlp", &self.endpoint, said.as_deref());
         true
     }
 
@@ -637,15 +639,13 @@ impl OtlpTransport {
     /// some of its own.
     async fn refresh(&self, check: Check, deadline: Instant) -> bool {
         let (wire, source) = (Arc::clone(&self.wire), Arc::clone(&self.source));
-        let checked = self.files.check(check, move || {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let checked = self.files.check(check, left / 2, move || {
             let next = source.wire().map_err(|e| e.to_string())?;
             wire.store(Arc::new(next));
             Ok(())
         });
-        let left = deadline.saturating_duration_since(Instant::now());
-        tokio::time::timeout(left / 2, checked)
-            .await
-            .unwrap_or(false)
+        checked.await
     }
 
     /// Why the TLS handshake behind `error` failed, named on this transport's
@@ -799,8 +799,8 @@ impl OtlpTransport {
         // mount still be giving it.
         if matches!(result, SendResult::Fatal(TransportError::Config(_)))
             && (self.refresh(Check::Now, deadline).await
-                || !Arc::ptr_eq(&wire, &self.wire.load())
-                || self.files.is_checking())
+                || self.files.is_checking()
+                || !Arc::ptr_eq(&wire, &self.wire.load()))
         {
             return SendResult::Backpressured.into();
         }
@@ -850,7 +850,7 @@ impl OtlpTransport {
                     Ok(response) => {
                         self.refusals.clear("otlp");
                         let headers = response.metadata().as_ref();
-                        if self.is_unconfirmed(signal, headers, counted.count()) {
+                        if self.is_unconfirmed(signal, 200, headers, counted.count()) {
                             return SendResult::Backpressured;
                         }
                         accepted(response.into_inner(), counted, is_partial)
@@ -982,7 +982,9 @@ impl OtlpTransport {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("protobuf"));
-        if status.is_success() && self.is_unconfirmed(signal, response.headers(), counted.count()) {
+        if status.is_success()
+            && self.is_unconfirmed(signal, status.as_u16(), response.headers(), counted.count())
+        {
             return SendResult::Backpressured;
         }
         let body = crate::response_body::read_capped(response, MAX_RESPONSE_BYTES).await;

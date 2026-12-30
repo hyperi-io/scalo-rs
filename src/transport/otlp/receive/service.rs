@@ -20,7 +20,6 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use tokio::time::Instant;
 
 use super::super::OFF_WORKER_BYTES;
-use super::super::config::CountHeaders;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpDecodeError, OtlpExport, OtlpSignal, count_entries};
 use super::plain_size::{decoder_needs, named_size, takes_one_buffer};
@@ -35,6 +34,7 @@ use crate::transport::error::TransportResult;
 use crate::transport::hold::hold_budget;
 use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget};
 use crate::transport::request_queue::{BodyDecoders, body_codec};
+use crate::transport::stored_count::CountHeaders;
 
 /// How many times its size a zstd body that names none is first taken to be. One
 /// that is larger is decompressed again, held to the most it may be.
@@ -305,7 +305,7 @@ impl<H: OtlpHandler> OtlpService<H> {
             count: config
                 .stored_count
                 .as_ref()
-                .map(super::super::StoredCount::compile)
+                .map(|count| count.compile("OTLP"))
                 .transpose()?,
             budget: InFlightBudget::new(config.max_in_flight_bytes)?,
             decoders: BodyDecoders::new()?,

@@ -70,6 +70,8 @@
 //! ```
 
 pub mod ack;
+#[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
+mod address;
 pub mod codec;
 #[cfg(any(
     feature = "transport-file",
@@ -83,6 +85,8 @@ pub mod codec;
     all(feature = "transport-signed-files", unix)
 ))]
 mod core;
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+mod credential_files;
 mod custom;
 mod delivery;
 mod detect;
@@ -123,6 +127,8 @@ pub(crate) mod queue_bytes;
 ))]
 mod request_queue;
 mod resolver;
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+mod stored_count;
 mod traits;
 mod types;
 #[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
@@ -211,8 +217,6 @@ pub use factory::ReceiverOptions;
 pub use factory::{AnyReceiver, AnySender, AnyToken};
 pub use finalizer::{BatchFinalizer, DeliveryStatus, PieceFinalizer};
 pub use in_flight::{ByteHold, ByteSource, BytesKind, InFlight, InFlightBudget, NoRoom};
-#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
-pub use link::LinkFault;
 pub use listener::{GUARDED_RECV_BUFFER_BYTES, Listening, bind_tcp, check_listen};
 pub use resolver::ConnectResolver;
 pub use routed::RoutedSender;
@@ -225,6 +229,8 @@ pub use work_batch::{
     Header, PARTITION_KEY_HEADER, Record, RecordCodecError, RecordMeta, TIME_UNIX_NANO_HEADER,
     WorkBatch,
 };
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+pub use {credential_files::HeaderFile, link::LinkFault, stored_count::StoredCount};
 
 #[cfg(feature = "transport-kafka")]
 pub use kafka::KafkaTransport;

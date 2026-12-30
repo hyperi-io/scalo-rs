@@ -81,6 +81,17 @@ impl ServiceApp for ProbeApp {
     }
 }
 
+/// Nothing else in this process takes the token, so the trigger comes first.
+#[test]
+fn a_shutdown_triggered_before_anyone_listens_is_kept() {
+    assert!(!scalo::shutdown::is_shutdown());
+    scalo::shutdown::trigger();
+    assert!(scalo::shutdown::is_shutdown());
+    assert!(scalo::shutdown::token().is_cancelled());
+    scalo::shutdown::trigger();
+    assert!(scalo::shutdown::is_shutdown());
+}
+
 /// In the re-run, run the probe and say so. Anywhere else, do nothing.
 fn ran_as_probe() -> bool {
     let Ok(settings) = std::env::var(PROBE_CONFIG) else {

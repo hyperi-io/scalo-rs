@@ -90,6 +90,7 @@ impl Site {
             max_unpacked_bytes: 64 * 1024,
             keep: HOUR,
             max_kept_bytes: None,
+            drop_sent_when_full: false,
         }
     }
 
@@ -552,6 +553,79 @@ fn files_go_once_old_or_over_the_limit_and_copied() {
     }
 }
 
+/// Work a full disk stops goes on once enough files copied for pickup are gone.
+#[test]
+fn a_full_disk_loses_files_picked_up_until_the_work_is_done() {
+    use std::cell::Cell;
+    use std::io::{Error, ErrorKind};
+
+    /// What one file takes on the disk, in its whole blocks.
+    const FILE: u64 = 1 << 32;
+
+    // (the setting, the error, bytes to write, the last number copied, times the
+    // work fails, whether it's done, the first file left of 3)
+    let full = ErrorKind::StorageFull;
+    let quota = ErrorKind::QuotaExceeded;
+    for (is_on, kind, bytes, copied, failures, is_done, first_left) in [
+        (true, full, 0, 3, 2_u32, true, 3),
+        (true, quota, 0, 3, 1, true, 2),
+        (true, full, 0, 3, 9, false, 4),
+        (true, full, 0, 1, 2, false, 2),
+        (true, full, u64::MAX, 3, 1, false, 1),
+        // The disk's own room counts for nothing against a quota, whose files go one
+        // at a time and none where all of them are too few.
+        (true, quota, 2 * FILE, 3, 1, true, 2),
+        (true, quota, 2 * FILE, 2, 2, true, 3),
+        (true, quota, 2 * FILE, 2, 3, false, 3),
+        (true, quota, 2 * FILE + 1, 2, 1, false, 1),
+        (true, quota, 3 * FILE + 1, 3, 1, false, 1),
+        (true, ErrorKind::PermissionDenied, 0, 3, 1, false, 1),
+        (false, full, 0, 3, 1, false, 1),
+    ] {
+        let what = format!("{is_on} {kind} {bytes:#x} {copied} {failures}");
+        let site = Site::new();
+        let settings = Settings {
+            drop_sent_when_full: is_on,
+            ..site.settings()
+        };
+        let copied = Arc::new(AtomicU64::new(copied));
+        let mut outbox = site.open_with(settings, &copied).unwrap();
+        for name in ["a", "b", "c"] {
+            outbox.put(&block(name)).unwrap();
+        }
+        let block = rustix::fs::statvfs(site.dir.path())
+            .unwrap()
+            .f_frsize
+            .max(1);
+        let there = names(&site.path("files/outbox")).unwrap().into_iter();
+        let first = there.filter(|name| name.number <= bytes / FILE && name.part != Part::List);
+        let files: u64 = first
+            .map(|name| site.path("files/outbox").join(name.to_string()))
+            .map(|path| path.metadata().unwrap().len().next_multiple_of(block))
+            .sum();
+        let bytes = if bytes == u64::MAX {
+            bytes
+        } else {
+            files + bytes % FILE
+        };
+        let left = Cell::new(failures);
+        let done = outbox.with_room(bytes, |_| {
+            let Some(less) = left.get().checked_sub(1) else {
+                return Ok(());
+            };
+            left.set(less);
+            Err(Error::from(kind))
+        });
+        assert_eq!(
+            done.map_err(|e| e.kind()),
+            if is_done { Ok(()) } else { Err(kind) },
+            "{what}"
+        );
+        let files = site.read(&site.path("files/outbox"));
+        assert!(files.into_keys().eq(first_left..4), "{what}");
+    }
+}
+
 #[test]
 fn a_directory_its_state_does_not_know_does_not_open() {
     type Break = fn(&Site);
@@ -678,6 +752,40 @@ fn a_link_in_the_pickup_folder_is_not_written_through() {
     outbox.pickup(to.clone()).unwrap().run().unwrap();
     assert_eq!(fs::read(&other).unwrap(), b"kept");
     assert!(site.read(&to).into_keys().eq([1]));
+}
+
+/// A copied file counts as copied though the mark can't be written, so it can go
+/// from a disk with no room for the mark, which is written once there is some.
+#[test]
+fn a_copy_counts_before_its_mark_is_written() {
+    let site = Site::new();
+    let (to, mark) = (site.path("pickup"), site.path("files/picked_up.json"));
+    fs::create_dir(&to).unwrap();
+    let copied = Arc::new(AtomicU64::new(0));
+    let mut outbox = site.open_with(site.settings(), &copied).unwrap();
+    for name in ["a", "b"] {
+        outbox.put(&block(name)).unwrap();
+    }
+    outbox.list().unwrap();
+    let mut pickup = outbox.pickup(to.clone()).unwrap();
+    // No file can take a folder's name.
+    fs::create_dir(&mark).unwrap();
+    pickup.run().unwrap_err();
+    assert_eq!(site.newest_list(&to).count, 1, "nor the list");
+    assert_eq!(
+        copied.load(Ordering::Relaxed),
+        2,
+        "one doesn't stop the next"
+    );
+    outbox.put(&block("c")).unwrap();
+    pickup.run().unwrap_err();
+    assert_eq!(copied.load(Ordering::Relaxed), 3);
+    fs::remove_dir(&mark).unwrap();
+    pickup.run().unwrap();
+    copied.store(0, Ordering::Relaxed);
+    drop(pickup);
+    outbox.pickup(to).unwrap();
+    assert_eq!(copied.load(Ordering::Relaxed), 3, "the mark says so too");
 }
 
 /// Stopped at each step, the copies go on where they were, in order, and a file
@@ -969,7 +1077,7 @@ fn a_file_has_its_space_before_it_comes() {
 async fn a_setting_out_of_range_is_named() {
     type Change = fn(&mut SignedFilesConfig);
     let site = Site::new();
-    let cases: [(Change, &str); 11] = [
+    let cases: [(Change, &str); 12] = [
         (|c| c.path = PathBuf::new(), "path"),
         (|c| c.pickup_path = Some(PathBuf::new()), "pickup_path"),
         (|c| c.site = "North".into(), "site"),
@@ -977,6 +1085,7 @@ async fn a_setting_out_of_range_is_named() {
         (|c| c.max_unpacked_bytes = 1, "max_unpacked_bytes"),
         (|c| c.max_record_bytes = 1, "max_record_bytes"),
         (|c| c.max_kept_bytes = Some(0), "max_kept_bytes"),
+        (|c| c.drop_sent_when_full = true, "pickup_path"),
         (|c| c.keep_hours = 0, "keep_hours"),
         (|c| c.list_interval_ms = 0, "list_interval_ms"),
         (

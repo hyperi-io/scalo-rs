@@ -66,13 +66,18 @@ fn record(payload: String) -> Record {
     }
 }
 
-async fn sender(dir: &Path, files: &str, key: &str) -> SignedFileSender {
+fn config(dir: &Path, files: &str, key: &str) -> SignedFilesConfig {
     let mut config = SignedFilesConfig::default();
     config.path = dir.join(files);
     config.site = SITE.into();
     config.signing_key_file = dir.join(key);
     config.max_unpacked_bytes = 64 * 1024;
     config.list_interval_ms = 1000;
+    config
+}
+
+async fn sender(dir: &Path, files: &str, key: &str) -> SignedFileSender {
+    let config = config(dir, files, key);
     SignedFileSender::open(&config).await.expect("a sender")
 }
 
@@ -487,6 +492,10 @@ async fn records_outlive_kills_and_a_link_that_loses_files() {
     );
 }
 
+/// Room for the reader's state on the small disk, and too little for a copy.
+#[cfg(target_os = "linux")]
+const NO_COPY: usize = 8 * 1024;
+
 /// Fill the small disk `on` to all but `room` bytes.
 #[cfg(target_os = "linux")]
 fn fill(on: &Path, room: usize) {
@@ -495,6 +504,17 @@ fn fill(on: &Path, room: usize) {
     let bytes = filler.metadata().expect("its size").len();
     let left = bytes.saturating_sub(room as u64);
     filler.set_len(left).expect("leave some room");
+}
+
+/// The copies this process has open on the small disk `on`. They have no name.
+#[cfg(target_os = "linux")]
+fn copies(on: &Path) -> usize {
+    let on = fs::canonicalize(on).expect("the disk's own path");
+    let open = fs::read_dir("/proc/self/fd").expect("what is open");
+    let files = open.filter_map(|file| fs::read_link(file.ok()?.path()).ok());
+    files
+        .filter(|file| file.starts_with(&on) && file.to_string_lossy().ends_with(" (deleted)"))
+        .count()
 }
 
 /// A record that doesn't compress, of the number `number`.
@@ -515,6 +535,8 @@ fn noise(number: usize) -> String {
 /// of both and has room again after.
 #[cfg(target_os = "linux")]
 async fn run_on_a_small_disk(dir: &Path) {
+    use scalo::transport::signed_files::{SignedFileGap, SignedFileState};
+
     let disk = dir.join("in");
     let size = rustix::fs::statvfs(&disk).expect("the disk's size");
     assert!(
@@ -551,36 +573,46 @@ async fn run_on_a_small_disk(dir: &Path) {
         numbers.iter().copied().eq(1..=last),
         "a file for each record"
     );
+    for name in names(&outbox).iter().filter(|name| number(name).is_some()) {
+        let len = outbox.join(name).metadata().expect("a file").len();
+        assert!(len > NO_COPY as u64, "{name}: {len}");
+    }
 
     let mut arrived = Vec::new();
     let state = disk.join("state");
-    let receiver = reader_of(dir, &outbox, &state).await;
-    let read = async |arrived: &mut Vec<Bytes>| {
+    let read = async |receiver: &SignedFileReceiver, arrived: &mut Vec<Bytes>| {
         let batch = receiver.recv(1).await.expect("records");
         let released = receiver.commit(&batch.commit_tokens).await;
         released.expect("released");
         arrived.extend(batch.records.into_iter().map(|record| record.payload));
     };
+    let receiver = reader_of(dir, &outbox, &state).await;
     until("the first record is here", 1, async || {
-        read(&mut arrived).await;
+        read(&receiver, &mut arrived).await;
         arrived.len()
     })
     .await;
-    // It can't copy the next file.
-    fill(&disk, 0);
-    until("the reader has no room", false, async || {
-        read(&mut arrived).await;
-        receiver.is_healthy()
+    // Closed while the disk fills, or a copy it has would make room for the next.
+    receiver.close().await.expect("the receiver closes");
+    until("its copies are gone", 0, async || copies(&disk)).await;
+    fill(&disk, NO_COPY);
+    let receiver = reader_of(dir, &outbox, &state).await;
+    until("the reader has no room", (true, false), async || {
+        read(&receiver, &mut arrived).await;
+        let gaps = receiver.gaps().await.expect("what is missing");
+        let is_short = |gap: &SignedFileGap| gap.state == SignedFileState::NoRoom;
+        (gaps.iter().any(is_short), receiver.is_healthy())
     })
     .await;
+    assert_eq!(arrived.len(), 1);
     for room in rooms.iter().cycle().take(4 * rooms.len()) {
         fill(&disk, *room);
-        read(&mut arrived).await;
+        read(&receiver, &mut arrived).await;
         fs::remove_file(&filler).expect("make room");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     until("every record is here", rooms.len(), async || {
-        read(&mut arrived).await;
+        read(&receiver, &mut arrived).await;
         arrived.len()
     })
     .await;
@@ -602,12 +634,115 @@ async fn run_on_a_small_disk(dir: &Path) {
     assert!(arrived == sent, "{} of {}", arrived.len(), sent.len());
 }
 
+/// Files copied for pickup make room on a full disk, the oldest first, and stay
+/// where they wouldn't make enough.
+#[cfg(target_os = "linux")]
+async fn run_out_of_room_with_files_picked_up(dir: &Path) {
+    const RECORDS: u64 = 400;
+    #[cfg(feature = "metrics")]
+    let shown = {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let shown = recorder.snapshotter();
+        recorder.install().expect("the only recorder");
+        shown
+    };
+    let disk = dir.join("in");
+    let (outbox, pickup) = (disk.join("files/outbox"), dir.join("pickup"));
+    fs::create_dir(&pickup).expect("a pickup folder");
+    let mut config = config(dir, "in/files", "site.key");
+    config.pickup_path = Some(pickup.clone());
+    config.drop_sent_when_full = true;
+    // One due while the disk is full would lose a file for its own room.
+    config.list_interval_ms = 3_600_000;
+    let sender = SignedFileSender::open(&config).await.expect("a sender");
+    let newest_list = || names(&outbox).into_iter().rfind(|name| is_list(name));
+    until("its first list is here", true, async || {
+        newest_list().is_some()
+    })
+    .await;
+    let numbers = |dir: &Path| -> BTreeSet<u64> {
+        let names = names(dir);
+        names.iter().filter_map(|name| number(name)).collect()
+    };
+    let is_copied = async |last: u64| {
+        until("each file is copied", true, async || {
+            numbers(&pickup).into_iter().eq(1..=last)
+        })
+        .await;
+        let mark = format!("\"last\":{last}}}");
+        until("the mark says so", true, async || {
+            let text = fs::read_to_string(disk.join("files/picked_up.json"));
+            text.is_ok_and(|text| text.ends_with(&mark))
+        })
+        .await;
+    };
+
+    let sent = sender.send_record(&record(noise(1))).await;
+    assert!(sent.is_ok(), "{sent:?}");
+    is_copied(1).await;
+    // What fills the disk is another's, and one file is too little room.
+    fill(&disk, 0);
+    let sent = sender.send_record(&record(noise(2))).await;
+    assert!(sent.is_ok(), "it has its space: {sent:?}");
+    is_copied(2).await;
+    fill(&disk, 0);
+    let sent = sender.send_record(&record(noise(3))).await;
+    assert!(
+        matches!(sent, scalo::transport::SendResult::RetryAfter(_)),
+        "{sent:?}"
+    );
+    assert!(numbers(&outbox).into_iter().eq(1..=2), "they stay");
+    fs::remove_file(disk.join("filler")).expect("make room");
+
+    for number in 3..=RECORDS {
+        let record = record(noise(usize::try_from(number).expect("small")));
+        let sent = sender.send_record(&record).await;
+        assert!(sent.is_ok(), "file {number}: {sent:?}");
+        is_copied(number).await;
+    }
+    let left = numbers(&outbox);
+    let first = *left.first().expect("the newest files");
+    assert!(first > 100, "the disk holds {} files", left.len());
+    assert!(left.iter().copied().eq(first..=RECORDS), "the oldest went");
+    #[cfg(feature = "metrics")]
+    {
+        use metrics_util::debugging::DebugValue;
+        let dropped = shown.snapshot().into_vec().into_iter();
+        let dropped: Vec<DebugValue> = dropped
+            .filter(|(key, ..)| key.key().name() == "signed_files_dropped_early_total")
+            .map(|(.., value)| value)
+            .collect();
+        assert_eq!(dropped, [DebugValue::Counter(first - 1)]);
+    }
+    let before = newest_list();
+    fill(&disk, 0);
+    sender.close().await.expect("the sender closes");
+    assert!(newest_list() > before, "the last list has room");
+    // Made as root where the host lets nobody else mount.
+    fs::remove_dir_all(&pickup).expect("remove the copies");
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_disk_that_fills_up_loses_nothing() {
     if let Ok(dir) = std::env::var(DIR) {
         return run_on_a_small_disk(Path::new(&dir)).await;
     }
+    with_a_small_disk("a_disk_that_fills_up_loses_nothing");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_picked_up_make_room_on_a_full_disk() {
+    if let Ok(dir) = std::env::var(DIR) {
+        return run_out_of_room_with_files_picked_up(Path::new(&dir)).await;
+    }
+    with_a_small_disk("files_picked_up_make_room_on_a_full_disk");
+}
+
+/// Run `test` again with 4 MiB of disk at `in` of the directory [`DIR`] names.
+#[cfg(target_os = "linux")]
+fn with_a_small_disk(test: &str) {
     let temp = tempfile::tempdir().expect("a directory");
     let dir = temp.path();
     write_keys(dir, "site");
@@ -632,6 +767,6 @@ async fn a_disk_that_fills_up_loses_nothing() {
         eprintln!("skipped: this host lets nobody mount a small disk");
         return;
     };
-    let run = "exec \"$0\" --exact a_disk_that_fills_up_loses_nothing --nocapture";
+    let run = format!("exec \"$0\" --exact {test} --nocapture");
     assert!(in_namespace(way, &format!("{small} && {run}")));
 }

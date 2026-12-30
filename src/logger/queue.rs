@@ -18,6 +18,7 @@
 //! [`WAIT_FOR_ROOM`] for room. A `security` event or one with an `audit` field
 //! is always queued.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,6 +47,35 @@ const SPARE_MAX_BYTES: usize = 64 * 1024;
 
 /// Level names in [`slot`] order.
 const LEVELS: [&str; 5] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR"];
+
+thread_local! {
+    static WRITING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as masking or queueing a line until it drops.
+pub(crate) struct Writing(bool);
+
+impl Writing {
+    pub(crate) fn start() -> Self {
+        Self(
+            WRITING
+                .try_with(|writing| writing.replace(true))
+                .unwrap_or(true),
+        )
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let _ = WRITING.try_with(|writing| writing.set(self.0));
+    }
+}
+
+/// Whether this thread is between a line's masking and its place in the queue,
+/// or is the writer thread.
+pub(crate) fn is_writing() -> bool {
+    WRITING.try_with(Cell::get).unwrap_or(false)
+}
 
 /// Bounds on the queue and how the writer thread writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +120,7 @@ pub(crate) enum Writes {
     BufferedPipe,
 }
 
-/// The layout of the drop report the writer thread writes.
+/// The layout of a line written with no formatter: a drop report or a panic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReportLayout {
     Text,
@@ -237,7 +267,10 @@ impl LineQueue {
         let writer = Arc::clone(&shared);
         std::thread::Builder::new()
             .name("log-writer".into())
-            .spawn(move || write_lines(&writer, out))?;
+            .spawn(move || {
+                let _writing = Writing::start();
+                write_lines(&writer, out);
+            })?;
         Ok(Self { shared })
     }
 
@@ -363,6 +396,13 @@ fn wait_until<'a>(
 #[derive(Clone, Copy)]
 pub(crate) struct QueueWriter(pub &'static LineQueue);
 
+impl QueueWriter {
+    /// A writer for one ERROR line.
+    pub(crate) fn make_error(self) -> QueuedLine<'static> {
+        self.0.line_as(Level::ERROR, Class::High)
+    }
+}
+
 impl<'a> MakeWriter<'a> for QueueWriter {
     type Writer = QueuedLine<'static>;
 
@@ -396,6 +436,7 @@ impl Write for QueuedLine<'_> {
 
 impl Drop for QueuedLine<'_> {
     fn drop(&mut self) {
+        let _writing = Writing::start();
         let line = std::mem::take(&mut self.line);
         if line.is_empty() {
             self.queue.shared.recycle(line);
@@ -525,9 +566,8 @@ fn report_drops<W: Write>(shared: &Shared, out: &mut W, reported: &mut [u64; 5])
     }
 }
 
-/// The drop report line in `layout`.
-fn drop_report(counts: &[(&str, u64)], layout: ReportLayout) -> Vec<u8> {
-    const MESSAGE: &str = "log lines dropped because the log writer fell behind";
+/// The time as a log line has it.
+pub(super) fn now() -> String {
     let mut timestamp = String::new();
     if UtcTime::rfc_3339()
         .format_time(&mut Writer::new(&mut timestamp))
@@ -535,6 +575,13 @@ fn drop_report(counts: &[(&str, u64)], layout: ReportLayout) -> Vec<u8> {
     {
         timestamp.clear();
     }
+    timestamp
+}
+
+/// The drop report line in `layout`.
+fn drop_report(counts: &[(&str, u64)], layout: ReportLayout) -> Vec<u8> {
+    const MESSAGE: &str = "log lines dropped because the log writer fell behind";
+    let timestamp = now();
     let dropped: Vec<String> = counts
         .iter()
         .map(|(level, count)| format!("\"{level}\":{count}"))
@@ -605,6 +652,36 @@ mod tests {
         fn len(&self) -> usize {
             self.0.lock().unwrap().0.len()
         }
+    }
+
+    /// A writer that says whether its thread is [`Writing`].
+    struct Asks(Sender<bool>);
+
+    impl Write for Asks {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(is_writing());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The writer thread, and one that masks a line, say so to the panic hook.
+    #[test]
+    fn a_thread_that_writes_a_line_says_so() {
+        let (tell, told) = mpsc::channel();
+        let queue = LineQueue::spawn(Asks(tell.clone()), QueueConfig::default()).unwrap();
+        queue.line().write_all(b"line\n").unwrap();
+        assert!(queue.flush(Duration::from_secs(5)));
+        assert_eq!(told.try_iter().collect::<Vec<bool>>(), [true], "the writer");
+
+        let masked = subscriber(move || Asks(tell.clone()), false);
+        tracing::subscriber::with_default(masked, || tracing::info!("line"));
+        let masking: Vec<bool> = told.try_iter().collect();
+        assert!(!masking.is_empty() && masking.iter().all(|is| *is));
+        assert!(!is_writing(), "not once it's done");
     }
 
     /// A writer whose every write fails.

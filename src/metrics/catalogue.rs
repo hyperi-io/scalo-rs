@@ -267,6 +267,11 @@ fn process_and_container(registry: &MetricRegistry) {
             .unit(Unit::Bytes),
             Series::gauge("process_open_fds", "Number of open file descriptors").unit(Unit::Count),
             Series::gauge(
+                "process_max_fds",
+                "Most file descriptors the process may open",
+            )
+            .unit(Unit::Count),
+            Series::gauge(
                 "process_start_time_seconds",
                 "Start time of the process since unix epoch in seconds",
             )

@@ -23,6 +23,8 @@ The table lists each probe, what it means, when it fails and what Kubernetes doe
 
 `/readyz` fails when the runtime has not handed control to the app yet, the registry has an `Unhealthy` component, or the readiness callback returns false. While the service is parked at the [idle gate](lifecycle.md) the callback is skipped and `/readyz` answers 200 unless a component is `Unhealthy`.
 
+The log says which one it was, once when it changes: a WARN with the `component` that turned `Unhealthy` or that the app's check fails, and an INFO when it's back. It says so too for one that was never ready. A name in `health.report_only` isn't logged, and the body doesn't change.
+
 That is the whole surface. There are no aliases and no startup endpoint --
 every retired path returns 404. A `startupProbe` targets `/livez`.
 

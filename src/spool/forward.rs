@@ -20,11 +20,13 @@
 //! does fail it.
 
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -35,6 +37,7 @@ use crate::backoff::Backoff;
 use crate::io::is_full;
 use crate::spool::kept::{Kept, SetAside};
 use crate::spool::{CorruptionPolicy, Spool, SpoolConfig, SpoolError};
+use crate::spool_codec::now_ms;
 use crate::transport::{
     DeadLetterReason, Record, SendResult, SinkConfirmation, TransportError,
     TransportSender as Sender,
@@ -42,9 +45,12 @@ use crate::transport::{
 
 mod gather;
 mod reserve;
+mod status;
 
 pub use gather::Gather;
 use gather::Gathering;
+pub use status::StoreForwardStatus;
+use status::{AGE_EVERY, Progress};
 
 /// Calls to [`StoreForward::store`] waiting for one sync.
 const MAX_WAITING: usize = 1024;
@@ -64,6 +70,9 @@ const UNREADABLE: Duration = Duration::from_mins(1);
 
 /// Blocks stored in a row before the next is twice as large.
 const GROW_AFTER: u32 = 16;
+
+/// Tries in a row that hold a block before it goes on in halves.
+const HALVE_AFTER: u32 = 10;
 
 /// The most `max_block_bytes` can be, well under what one spool entry can.
 const LARGEST_BLOCK: u64 = 32 * 1024 * 1024;
@@ -206,6 +215,9 @@ pub struct StoreForward {
     room: Arc<Semaphore>,
     max_block_bytes: u64,
     disk: Arc<AtomicBool>,
+    /// Asserted unwind-safe so the relay stays `UnwindSafe` as it was: each lock
+    /// writes plain numbers.
+    progress: AssertUnwindSafe<Arc<Mutex<Progress>>>,
     closing: CancellationToken,
     task: tokio::sync::Mutex<Option<JoinHandle<Result<(), SpoolError>>>>,
     #[cfg(feature = "health")]
@@ -283,10 +295,13 @@ impl StoreForward {
         let held = tokio::task::spawn_blocking(move || prepare(&path, most));
         let is_reserve_short = !matches!(held.await, Ok(Ok(())));
         let disk = Arc::new(AtomicBool::new(true));
+        let progress = Arc::new(Mutex::new(Progress::default()));
         let closing = CancellationToken::new();
         let (waiting, arrivals) = mpsc::channel(MAX_WAITING);
         let most_bytes = gather.map_or(config.max_block_bytes, |gather| gather.bytes);
-        let task = Task {
+        let mut task = Task {
+            progress: Arc::clone(&progress),
+            written: VecDeque::new(),
             gathering: Gathering::new(gather),
             most_bytes,
             unsynced_from: None,
@@ -313,9 +328,11 @@ impl StoreForward {
             sending: JoinSet::new(),
             retry_at: None,
             failures: 0,
+            holds: 0,
             is_link_up: true,
             check_at: Instant::now(),
         };
+        task.report();
         #[cfg(feature = "health")]
         let health = {
             let disk = Arc::clone(&disk);
@@ -332,6 +349,7 @@ impl StoreForward {
             room: Arc::new(Semaphore::new(room)),
             max_block_bytes: config.max_block_bytes,
             disk,
+            progress: AssertUnwindSafe(progress),
             closing,
             task: tokio::sync::Mutex::new(Some(tokio::spawn(task.run()))),
             #[cfg(feature = "health")]
@@ -384,6 +402,13 @@ impl StoreForward {
     #[must_use]
     pub fn takes_records(&self) -> bool {
         self.disk.load(Ordering::Relaxed)
+    }
+
+    /// How far behind the far end is, for a health report or an operator's page.
+    /// Readiness goes by [`takes_records`](Self::takes_records).
+    #[must_use]
+    pub fn status(&self) -> StoreForwardStatus {
+        self.progress.lock().status()
     }
 
     /// Stop. A block being sent is dropped and goes again after a restart.
@@ -469,8 +494,9 @@ struct Search {
     left: usize,
     /// How many go next.
     next: usize,
-    /// The most bytes stored since it began.
-    fits: u64,
+    /// Half of the last block refused for its size, or the most bytes stored since.
+    /// `None` where none was refused.
+    fits: Option<u64>,
 }
 
 /// What the disk last did.
@@ -493,6 +519,11 @@ impl Disk {
 /// Owns the queue. Nothing else reads or writes it.
 struct Task<S> {
     spool: Spool,
+    /// What the handle's `status` says.
+    progress: Arc<Mutex<Progress>>,
+    /// When the blocks at the front were written, in Unix milliseconds, as far as
+    /// they were read.
+    written: VecDeque<u64>,
     /// How many entries were synced when a sync last failed. The ones behind
     /// them aren't sent until a sync covers them.
     unsynced_from: Option<usize>,
@@ -528,6 +559,8 @@ struct Task<S> {
     /// When a held block goes again.
     retry_at: Option<Instant>,
     failures: u32,
+    /// How often in a row the far end held a block.
+    holds: u32,
     is_link_up: bool,
     /// When a disk that takes no records is looked at next.
     check_at: Instant,
@@ -547,6 +580,8 @@ impl<S: Sender + 'static> Task<S> {
             let is_due = self.is_due(now);
             let checking = self.is_reserve_short || !self.disk.takes;
             let retry_at = self.retry_at;
+            self.report();
+            let is_waiting = !self.spool.is_empty();
             // One in the past waits for something else.
             let due_at = self.gathering.due_at().filter(|at| *at > now);
             tokio::select! {
@@ -573,6 +608,7 @@ impl<S: Sender + 'static> Task<S> {
                     let next = if self.disk.takes { RESERVE_CHECK } else { DISK_CHECK };
                     self.check_at = Instant::now() + next;
                 }
+                () = tokio::time::sleep(AGE_EVERY), if is_waiting => {}
                 () = std::future::ready(()), if is_due => {}
             }
         }
@@ -584,6 +620,28 @@ impl<S: Sender + 'static> Task<S> {
             tracing::error!(error = %e, "store and forward's last sync failed");
         }
         ended
+    }
+
+    /// Says how far behind the queue is.
+    fn report(&mut self) {
+        if self.spool.is_empty() {
+            self.written.clear();
+        } else if self.written.is_empty() {
+            // One that can't be read is 0, so it's asked for once.
+            self.written.push_back(self.spool.front_ms().unwrap_or(0));
+        }
+        let age = {
+            let mut progress = self.progress.lock();
+            progress.bytes = self.spool.queued_bytes();
+            progress.blocks = self.spool.len();
+            progress.oldest_ms = self.written.front().copied();
+            progress.is_link_down = !self.is_link_up;
+            progress.age()
+        };
+        // 0 would say that nothing waits.
+        if age.is_some() || self.spool.is_empty() {
+            report_oldest(age);
+        }
     }
 
     /// Whether an entry can be read and sent at `now`.
@@ -623,6 +681,10 @@ impl<S: Sender + 'static> Task<S> {
                 break;
             }
             self.gathering.wrote(waiting.entry.len());
+            if self.spool.len() == 1 {
+                self.written.clear();
+                self.written.push_back(now_ms());
+            }
             // Its room goes back with the answer, so a round has an end.
             written.push((waiting.stored, waiting.room));
             tokio::task::yield_now().await;
@@ -641,6 +703,7 @@ impl<S: Sender + 'static> Task<S> {
                 self.note_disk(Some(e));
             }
         }
+        self.report();
         for (stored, _room) in written {
             let answer = synced.clone().map_err(StoreForwardError::Disk);
             let _ = stored.send(answer);
@@ -802,6 +865,8 @@ impl<S: Sender + 'static> Task<S> {
         };
         self.unreadable_since = None;
         self.note_read(true);
+        self.written.clear();
+        self.written.extend(self.spool.peeked_ms());
         if entries.is_empty() {
             self.is_drained = true;
             self.gathering.drained();
@@ -843,8 +908,15 @@ impl<S: Sender + 'static> Task<S> {
             sent,
         } = block;
         let count = records.len();
+        self.holds = match sent {
+            Sent::Held(_) => self.holds.saturating_add(1),
+            Sent::Stored | Sent::Refused(_) => 0,
+        };
         match sent {
             Sent::Stored => {
+                let now = SystemTime::now();
+                self.progress.lock().last_stored = Some(now);
+                report_stored(now);
                 self.note_link(true);
                 self.failures = 0;
                 self.note_stored(count, bytes, took);
@@ -857,13 +929,23 @@ impl<S: Sender + 'static> Task<S> {
                     self.note_slow(count, bytes, took);
                 }
                 self.wait(asked);
+                // A sender that posts each record by itself stores those before a
+                // refused one again at every try.
+                if count > 1 && self.holds >= HALVE_AFTER {
+                    self.search = Some(Search {
+                        left: count,
+                        next: count.div_ceil(2),
+                        fits: self.search.as_ref().and_then(|search| search.fits),
+                    });
+                }
             }
             Sent::Refused(_) if count > 1 => {
                 self.loaded.put_back(records);
                 self.search = Some(Search {
                     left: count,
                     next: count / 2,
-                    fits: self.search.as_ref().map_or(0, |search| search.fits),
+                    // Holds can make the next ones smaller than the limit does.
+                    fits: Some(bytes / 2),
                 });
             }
             Sent::Refused(None | Some(TransportError::MessageTooLarge { .. })) => {
@@ -877,7 +959,7 @@ impl<S: Sender + 'static> Task<S> {
                 self.search = Some(Search {
                     left: 1,
                     next: 1,
-                    fits: u64::MAX,
+                    fits: None,
                 });
                 self.note_link(false);
                 self.wait(None);
@@ -892,10 +974,10 @@ impl<S: Sender + 'static> Task<S> {
         if let Some(search) = &mut self.search {
             search.left = search.left.saturating_sub(count);
             search.next = (search.left / 2).max(1);
-            search.fits = search.fits.max(bytes);
+            search.fits = search.fits.map(|fits| fits.max(bytes));
             if search.left == 0 {
                 // Each record was taken, so they were too much at once.
-                self.block_bytes = self.block_bytes.min(search.fits);
+                self.block_bytes = self.block_bytes.min(search.fits.unwrap_or(u64::MAX));
                 self.streak = 0;
                 self.search = None;
             }
@@ -977,7 +1059,7 @@ impl<S: Sender + 'static> Task<S> {
         match kept {
             Ok(kept) => {
                 tracing::warn!(reason, path = %kept.path.display(), "kept records aside");
-                count_kept(1, reason);
+                self.count_kept(1, reason);
                 true
             }
             Err(e) => {
@@ -999,7 +1081,7 @@ impl<S: Sender + 'static> Task<S> {
                 self.gathering.restart();
                 let gone = before.saturating_sub(self.spool.len());
                 self.count_gone(gone);
-                count_kept(gone.max(1), "damaged");
+                self.count_kept(gone.max(1), "damaged");
             }
             Err(e) => {
                 tracing::error!(error = %e, "can't set a damaged entry aside");
@@ -1015,8 +1097,15 @@ impl<S: Sender + 'static> Task<S> {
         }
     }
 
+    /// `records` were kept aside, or entries.
+    fn count_kept(&self, records: usize, reason: &'static str) {
+        self.progress.lock().set_aside += records as u64;
+        count_kept(records, reason);
+    }
+
     /// `entries` left the front of the queue.
     fn count_gone(&mut self, entries: usize) {
+        self.written.drain(..entries.min(self.written.len()));
         if let Some(synced) = &mut self.unsynced_from {
             *synced = synced.saturating_sub(entries);
         }
@@ -1138,6 +1227,26 @@ fn report_link(is_up: bool) {
     ::metrics::gauge!("store_forward_link_up").set(f64::from(u8::from(is_up)));
     #[cfg(not(feature = "metrics"))]
     let _ = is_up;
+}
+
+/// The age of the oldest block, 0 for none.
+fn report_oldest(age: Option<Duration>) {
+    #[cfg(feature = "metrics")]
+    ::metrics::gauge!("store_forward_oldest_seconds").set(age.unwrap_or_default().as_secs_f64());
+    #[cfg(not(feature = "metrics"))]
+    let _ = age;
+}
+
+fn report_stored(now: SystemTime) {
+    #[cfg(feature = "metrics")]
+    {
+        let since = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        ::metrics::gauge!("store_forward_last_stored_timestamp_seconds").set(since.as_secs_f64());
+    }
+    #[cfg(not(feature = "metrics"))]
+    let _ = now;
 }
 
 fn count_kept(records: usize, reason: &'static str) {

@@ -39,6 +39,7 @@ pub mod format;
 pub mod helpers;
 pub(crate) mod line_cap;
 mod masking;
+mod panics;
 mod queue;
 pub mod security;
 
@@ -79,9 +80,10 @@ const FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Wait up to two seconds for the lines logged so far to reach stderr.
 ///
-/// The logger runs this itself at process exit and before a panic message.
-/// A process that ends by `abort`, `_exit` or a fatal signal skips both, so
-/// call it first there. It returns at once before [`setup`] has run.
+/// The logger runs this itself at process exit on Unix, and after a panic that
+/// ends the process. A process that ends by `abort`, `_exit` or a fatal signal
+/// skips both, so call it first there. It returns at once before [`setup`] has
+/// run.
 pub fn flush() {
     if let Some(queue) = LINE_QUEUE.get() {
         queue.flush(FLUSH_TIMEOUT);
@@ -108,22 +110,11 @@ fn line_queue(config: queue::QueueConfig) -> Result<&'static queue::LineQueue, L
         started = true;
         queue
     });
+    #[cfg(unix)]
     if started {
-        flush_on_exit();
+        flush_at_exit();
     }
     Ok(queue)
-}
-
-/// Flush before a panic message and at process exit, so the lines that
-/// explain a failure reach stderr ahead of it.
-fn flush_on_exit() {
-    let previous = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        flush();
-        previous(info);
-    }));
-    #[cfg(unix)]
-    flush_at_exit();
 }
 
 /// Register [`finish`] with the C runtime, which runs it when `main` returns
@@ -693,6 +684,10 @@ impl LoggerSettings {
 
 /// Initialise the global logger with custom options.
 ///
+/// From here on a panic is one masked ERROR line with the target `panic` and its
+/// place in the code, in place of the panic hook there was. An app with a hook of
+/// its own sets it after this.
+///
 /// # Errors
 ///
 /// Returns an error if the logger is already initialised.
@@ -791,6 +786,7 @@ pub fn setup_with_layers(
 
     let queue = queue::QueueWriter(line_queue(settings.queue_config(format))?);
     let max_line_bytes = settings.line_limit();
+    let (layout, panics);
     let stack = match format {
         LogFormat::Json => {
             let writer = masking::make_masking_writer(
@@ -801,12 +797,14 @@ pub fn setup_with_layers(
                 opts.service_version.clone(),
             )
             .with_max_line_bytes(max_line_bytes);
+            (layout, panics) = (queue::ReportLayout::Json, writer.clone());
             let printed = json_layer(opts.add_source, span_events, writer);
             layer_stack(printed, throttle_filter, otel, layers, &mut level_handle)
         }
         LogFormat::Text => {
             let writer = masking::make_masking_writer(queue, scrubber, false, None, None)
                 .with_max_line_bytes(max_line_bytes);
+            (layout, panics) = (queue::ReportLayout::Text, writer.clone());
             let ansi = colour_enabled(
                 std::env::var("LOG_COLOR").ok().as_deref(),
                 is_no_color(),
@@ -827,6 +825,7 @@ pub fn setup_with_layers(
     };
 
     install(stack)?;
+    panics::install(panics, layout);
 
     let _ = LOGGER_INIT.set(());
     let _ = LEVEL_HANDLE.set(level_handle);

@@ -77,7 +77,7 @@ pub const HTTP_ACCEPTS: Accepts = Accepts::new(
 
 #[cfg(feature = "http-server")]
 use super::ack::AckControl;
-use super::ack::{AcknowledgementsConfig, AcknowledgingReceiver};
+use super::ack::{AcknowledgementsConfig, AcknowledgingReceiver, SinkConfirmation};
 use super::core::{Lifecycle, Meter};
 use super::error::{TransportError, TransportResult};
 #[cfg(feature = "http-server")]
@@ -167,6 +167,10 @@ fn default_connect_timeout_ms() -> u64 {
     5_000
 }
 
+fn default_reload_interval_secs() -> u64 {
+    30
+}
+
 fn default_send_timeout_ms() -> u64 {
     30_000
 }
@@ -231,6 +235,17 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub headers: std::collections::BTreeMap<String, crate::sensitive::SensitiveString>,
 
+    /// Headers whose values come from files, by header name, such as a token a
+    /// secret store rewrites. A name is set once, here, in `headers` or by `auth`.
+    #[serde(default)]
+    pub header_files: std::collections::BTreeMap<String, super::HeaderFile>,
+
+    /// How often a send reads the files behind `header_files` again, in seconds.
+    /// Default 30. They are also read when an endpoint answers 401 or 403, which
+    /// is the one time under `0`.
+    #[serde(default = "default_reload_interval_secs")]
+    pub reload_interval_secs: u64,
+
     /// `User-Agent` header. Unset sends none.
     #[serde(default)]
     pub user_agent: Option<String>,
@@ -249,9 +264,18 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub compression: Compression,
 
-    /// Statuses that mean the body is stored. Empty, the default, is any 2xx.
+    /// Statuses that mean the body is stored. Empty, the default, is any 2xx, or
+    /// any but 202 with `stored_count`.
     #[serde(default)]
     pub success_status: Vec<u16>,
+
+    /// The headers that make each answer say how many records it stored. Unset
+    /// by default, when a success is enough. Set, a send sends its records again
+    /// after any answer that doesn't confirm them all, a refusal included. Only a
+    /// 413 is a `Reject`. The receive side answers with the count once a
+    /// request's records are released, and an unarmed one with none.
+    #[serde(default)]
+    pub stored_count: Option<super::StoredCount>,
 
     /// `none` (default), `system` (the machine's proxy) or a proxy URL. See
     /// [`ProxyConfig`](crate::transport::ProxyConfig).
@@ -438,6 +462,9 @@ impl Default for HttpTransportConfig {
             framing: default_framing(),
             compression: Compression::NONE,
             success_status: Vec::new(),
+            header_files: std::collections::BTreeMap::new(),
+            reload_interval_secs: default_reload_interval_secs(),
+            stored_count: None,
             proxy: crate::transport::ProxyConfig::None,
             follow_redirects: false,
             max_retry_after_ms: default_max_retry_after_ms(),
@@ -482,6 +509,9 @@ impl std::fmt::Debug for HttpTransportConfig {
             .field("framing", &self.framing)
             .field("compression", &self.compression)
             .field("success_status", &self.success_status)
+            .field("header_files", &self.header_files)
+            .field("reload_interval_secs", &self.reload_interval_secs)
+            .field("stored_count", &self.stored_count)
             .field("proxy", &self.proxy)
             .field("follow_redirects", &self.follow_redirects)
             .field("max_retry_after_ms", &self.max_retry_after_ms)
@@ -591,6 +621,10 @@ pub struct HttpTransport {
     #[cfg(feature = "http-server")]
     recv_timeout_ms: u64,
 
+    /// A listener whose answers carry `stored_count`.
+    #[cfg(feature = "http-server")]
+    is_counted: bool,
+
     /// The `acknowledgements` section this transport was built with.
     acknowledgements: AcknowledgementsConfig,
 
@@ -692,7 +726,8 @@ impl HttpTransportBuilder<'_> {
     ///
     /// As [`HttpTransport::new`], and a resolver beside a proxy.
     pub async fn start(self) -> TransportResult<HttpTransport> {
-        HttpTransport::new_inner(self).await
+        // Boxed, so an app's own start-up future stays small.
+        Box::pin(HttpTransport::new_inner(self)).await
     }
 }
 
@@ -813,13 +848,12 @@ impl HttpTransport {
         )?;
 
         #[cfg(feature = "http-server")]
+        let (armed, hold) = (options.armed, options.max_hold);
+        #[cfg(feature = "http-server")]
         let pending = config
             .listen
             .as_ref()
-            .map(|_| {
-                let max_hold = options.max_hold;
-                hold_registry(config, options.acknowledgements, options.armed, max_hold)
-            })
+            .map(|_| hold_registry(config, options.acknowledgements, armed, hold))
             .transpose()?;
 
         #[cfg(feature = "http-server")]
@@ -848,6 +882,11 @@ impl HttpTransport {
                 let app = build_receiver_router(
                     ReceiverState {
                         auth: config.recv_auth.compile()?,
+                        count: config
+                            .stored_count
+                            .as_ref()
+                            .map(|count| count.compile("HTTP"))
+                            .transpose()?,
                         key_param: key_param(&config.recv_path, config.recv_key_param.as_deref())?,
                         intake,
                         in_flight: in_flight.clone(),
@@ -922,6 +961,8 @@ impl HttpTransport {
             lifecycle: Lifecycle::new::<Self>(move || !refusals.is_refused()),
             #[cfg(feature = "http-server")]
             recv_timeout_ms: config.recv_timeout_ms,
+            #[cfg(feature = "http-server")]
+            is_counted: config.listen.is_some() && config.stored_count.is_some(),
             acknowledgements: options.acknowledgements,
             #[cfg(feature = "http-server")]
             pending,
@@ -935,8 +976,16 @@ impl HttpTransport {
     ///
     /// `AnyReceiver::from_config` reads it from `<key>.http.acknowledgements`,
     /// and a section present with no `enabled` key turns it on.
+    ///
+    /// A listener with `stored_count` keeps them on, or it would answer with no
+    /// count and its senders would repeat their records for ever.
     #[must_use]
     pub fn with_acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
+        #[cfg(feature = "http-server")]
+        if self.is_counted && !acknowledgements.enabled {
+            tracing::error!("HTTP listen: stored_count needs acknowledgements, so they stay on");
+            return self;
+        }
         self.acknowledgements = acknowledgements;
         #[cfg(feature = "http-server")]
         if let Some(pending) = &self.pending {
@@ -989,6 +1038,12 @@ fn hold_registry(
     if max_hold.is_zero() {
         return Err(TransportError::Config(
             "max_hold_ms is 0, which answers every held request 503".into(),
+        ));
+    }
+    // It would never answer with a count, so the sender would send for ever.
+    if config.stored_count.is_some() && !acknowledgements.enabled {
+        return Err(TransportError::Config(
+            "HTTP listen: stored_count needs acknowledgements.enabled".into(),
         ));
     }
     Ok(PendingRegistry::new(HoldSettings {
@@ -1163,6 +1218,8 @@ fn key_param(path: &str, param: Option<&str>) -> TransportResult<Option<Arc<str>
 struct ReceiverState {
     /// The credential each POST must carry, from `recv_auth`.
     auth: Option<Arc<receive_auth::ReceiveCheck>>,
+    /// The headers of a counted answer, from `stored_count`.
+    count: Option<super::stored_count::CountHeaders>,
     /// The `recv_path` capture that is each record's routing key.
     key_param: Option<Arc<str>>,
     /// Where a request's records wait for `recv`, and its answer for them.
@@ -1311,13 +1368,29 @@ async fn ingest(
         return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     };
 
+    let count = state.count.as_ref().and_then(|count| {
+        let mut sent = request.headers().get_all(&count.sent).iter();
+        let number = sent.next()?.to_str().ok();
+        let number = number.and_then(|number| number.trim().parse::<usize>().ok());
+        Some((count, number.filter(|_| sent.next().is_none())))
+    });
+    if let Some((count, None)) = &count {
+        let answer = format!("{} is not one number of records", count.sent);
+        return (axum::http::StatusCode::BAD_REQUEST, answer).into_response();
+    }
+    // An empty record is an empty body, which its sender can then set aside.
+    let empty = || match count {
+        Some((_, Some(sent))) if sent > 0 => miscounted(0, sent),
+        _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
+    };
+
     let declared = request
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     match declared {
-        Some(0) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+        Some(0) => return empty(),
         Some(n) if n > state.max_body_bytes => {
             return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
@@ -1363,7 +1436,7 @@ async fn ingest(
         return unauthorized(auth, addr, rejection);
     }
     if body.is_empty() {
-        return axum::http::StatusCode::BAD_REQUEST.into_response();
+        return empty();
     }
     // Keep exactly the bytes read. A short body returns the rest of its reservation.
     in_flight.shrink_to(body.len());
@@ -1388,18 +1461,55 @@ async fn ingest(
             Err(e) => return undecoded(e.kind()),
         };
         if decoded.is_empty() {
-            return axum::http::StatusCode::BAD_REQUEST.into_response();
+            return empty();
         }
         bytes::Bytes::from(decoded)
     };
 
     let body_len = body.len();
     let (parts, in_flight) = split_body(state.split.clone(), body, in_flight).await;
+    let records = match &parts {
+        Split::Whole(_) => 1,
+        Split::Each(records) => records.len(),
+        Split::TooMany(_) => 0,
+    };
+    // Stored, they would be answered with a count the sender never takes, and sent for ever.
+    if let Some((_, Some(sent))) = count
+        && sent != records
+        && !matches!(parts, Split::TooMany(_))
+    {
+        return miscounted(records, sent);
+    }
     match queue(&state, in_flight, parts, body_len, addr, &captures) {
-        Ok(None) => axum::http::StatusCode::OK.into_response(),
-        Ok(Some(held)) => held_answer(held.outcome().await),
+        // Only in memory, so no count goes with it.
+        Ok(None) if records > 0 => axum::http::StatusCode::OK.into_response(),
+        Ok(held) => {
+            let mut answer = match held {
+                Some(held) => held_answer(held.outcome().await),
+                None => axum::http::StatusCode::OK.into_response(),
+            };
+            if let Some((count, _)) = count.filter(|_| answer.status().is_success()) {
+                let headers = answer.headers_mut();
+                headers.insert(count.stored.clone(), axum::http::HeaderValue::from(records));
+            }
+            answer
+        }
         Err(refused) => refused,
     }
+}
+
+/// Refuse a body of `read` records that says it has `sent`, so its sender halves
+/// it.
+#[cfg(feature = "http-server")]
+fn miscounted(read: usize, sent: usize) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    tracing::debug!(sent, read, "HTTP body refused: its records don't add up");
+    let answer = format!(
+        "the body reads as {read} records, not the {sent} sent: send fewer per request, or use \
+         the receiver's framing"
+    );
+    (axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response()
 }
 
 /// Answer a held request from its outcome: 200 once every record was
@@ -1677,6 +1787,15 @@ impl Meter for HttpTransport {
 }
 
 impl TransportSender for HttpTransport {
+    /// `Remote` with `stored_count`, since a 2xx by itself can be a proxy's.
+    fn confirms_delivery(&self) -> SinkConfirmation {
+        if self.sender.as_ref().is_some_and(send::Sender::counts) {
+            SinkConfirmation::Remote
+        } else {
+            SinkConfirmation::None
+        }
+    }
+
     fn has_dead_letter_filter(&self) -> bool {
         self.filter_engine.has_dlq_filters_out()
     }
@@ -3775,6 +3894,7 @@ pub(in crate::transport) mod tests {
         inbox.close();
         let state = ReceiverState {
             auth: None,
+            count: None,
             key_param: None,
             intake,
             in_flight: InFlightBudget::new(1024).unwrap(),

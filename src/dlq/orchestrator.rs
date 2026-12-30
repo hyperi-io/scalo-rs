@@ -536,6 +536,10 @@ impl Dlq {
     /// disabled DLQ counts the entries in `dropped` and returns `Ok`, as
     /// `send` does.
     ///
+    /// With `max_payload_bytes` unset, `Ok` can mean that Kafka has only the
+    /// start of a payload too large for it, where no other backend took the
+    /// whole. Set it to `null` to get the error instead.
+    ///
     /// # Errors
     ///
     /// `File` or `Kafka` when no backend holds the entries, the durable flush

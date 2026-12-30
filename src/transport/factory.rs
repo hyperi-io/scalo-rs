@@ -1305,9 +1305,10 @@ async fn armed_grpc(
 }
 
 /// An HTTP receive server built from `config`, with its
-/// `<key>.http.acknowledgements` section, armed before it listens.
+/// `<key>.http.acknowledgements` section, armed before it listens unless `wire`
+/// says not.
 #[cfg(all(feature = "config", feature = "transport-http"))]
-async fn armed_http(
+async fn http_receiver(
     config: &super::TransportConfig,
     key: &str,
     wire: impl FnOnce(super::http::HttpTransportBuilder<'_>) -> super::http::HttpTransportBuilder<'_>,
@@ -1623,6 +1624,13 @@ impl AnyReceiver {
         #[cfg(feature = "config")]
         {
             let config = read_receiver_config(key)?;
+            // `stored_count` needs the section before the build.
+            #[cfg(feature = "transport-http")]
+            if config.transport_type == TransportType::Http {
+                return http_receiver(&config, key, |builder| builder.armed(false))
+                    .await
+                    .map(Self::Http);
+            }
             Self::from_transport_config(&config)
                 .await?
                 .apply_acknowledgements(key)
@@ -1659,7 +1667,7 @@ impl AnyReceiver {
         }
         #[cfg(feature = "transport-http")]
         if config.transport_type == TransportType::Http {
-            return armed_http(&config, key, |builder| builder)
+            return http_receiver(&config, key, |builder| builder)
                 .await
                 .map(Self::Http);
         }
@@ -1702,7 +1710,7 @@ impl AnyReceiver {
         }
         #[cfg(feature = "transport-http")]
         if config.transport_type == TransportType::Http {
-            return armed_http(&config, key, |builder| {
+            return http_receiver(&config, key, |builder| {
                 let builder = builder.pressure(governor.pressure());
                 match governor.next_hop_deadline() {
                     Some(_) => builder.max_hold(governor.max_hold()),
@@ -1964,7 +1972,17 @@ impl AnyReceiver {
         #[cfg(feature = "config")]
         {
             let config = read_receiver_config(key)?;
-            Self::from_transport_config_with_governor(&config, governor)
+            #[cfg_attr(
+                not(feature = "transport-http"),
+                allow(unused_mut, reason = "only HTTP sets one before the build")
+            )]
+            let mut options = ReceiverOptions::default();
+            // `stored_count` needs the section before the build.
+            #[cfg(feature = "transport-http")]
+            if config.transport_type == TransportType::Http {
+                options.acknowledgements = acknowledgements_section(key, "http")?;
+            }
+            Self::from_transport_config_governed(&config, governor, &options)
                 .await?
                 .apply_acknowledgements(key)
         }
@@ -2758,6 +2776,67 @@ mod governor_tests {
             assert_eq!(code, 200, "{name}");
 
             receiver.close().await.expect("receiver close");
+        }
+    }
+
+    /// A listener with `stored_count` starts from the cascade, armed or not, once
+    /// its section turns acknowledgements on.
+    #[cfg(all(
+        feature = "config",
+        feature = "transport-http",
+        feature = "http-server"
+    ))]
+    #[tokio::test]
+    async fn a_counted_listener_starts_from_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = "\
+is_on:
+  type: http
+  http:
+    listen: '127.0.0.1:0'
+    stored_count: {sent_header: x-records-sent, stored_header: x-records-stored}
+    acknowledgements: {enabled: true}
+is_off:
+  type: http
+  http:
+    listen: '127.0.0.1:0'
+    stored_count: {sent_header: x-records-sent, stored_header: x-records-stored}
+";
+        tokio::fs::write(dir.path().join("settings.yaml"), settings)
+            .await
+            .unwrap();
+        crate::config::setup(crate::config::ConfigOptions {
+            config_paths: vec![dir.path().to_path_buf()],
+            ..crate::config::ConfigOptions::default()
+        })
+        .unwrap();
+        let governor = governor(false);
+        for (key, is_on) in [("is_on", true), ("is_off", false)] {
+            for (built, is_armed) in [
+                (AnyReceiver::from_config(key).await, false),
+                (
+                    AnyReceiver::from_config_with_governor(key, &governor).await,
+                    false,
+                ),
+                (AnyReceiver::from_config_armed(key).await, true),
+                (
+                    AnyReceiver::from_config_with_governor_armed(key, &governor).await,
+                    true,
+                ),
+            ] {
+                match built {
+                    Ok(receiver) => {
+                        let control = receiver.ack_control().unwrap();
+                        assert!(is_on && control.enabled(), "{key}");
+                        assert_eq!(control.is_armed(), is_armed, "{key}");
+                    }
+                    Err(e) => {
+                        let refused = e.to_string();
+                        assert!(!is_on, "{key}: {refused}");
+                        assert!(refused.contains("needs acknowledgements.enabled"));
+                    }
+                }
+            }
         }
     }
 

@@ -19,7 +19,9 @@ let relay = StoreForward::open(&config, Arc::new(sender)).await?;
 relay.store(&batch.records).await?;
 ```
 
-`sender` is any `TransportSender` whose `Ok` means stored: Kafka with `acks` `all` (with 1, a leader that fails can lose records), gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP with `stored_count` set ([otlp.md](../transport/otlp.md)). A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A record that a `drop` rule in `filters_out` matches is `Ok` too, so it leaves the disk unsent. The warning at open catches none of these. It covers only a sender whose `confirms_delivery` is `None`, and Kafka, gRPC and OTLP never answer that. A sender with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
+`sender` is any `TransportSender` whose `Ok` means stored: Kafka with `acks` `all` (with 1, a leader that fails can lose records), gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP ([otlp.md](../transport/otlp.md)) or HTTP ([http-counted-answer.md](../transport/http-counted-answer.md)) with `stored_count` set.
+
+A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A record that a `drop` rule in `filters_out` matches is `Ok` too, so it leaves the disk unsent. The warning at open catches none of these. It covers only a sender whose `confirms_delivery` is `None`, which Kafka, gRPC, OTLP and HTTP with `stored_count` never answer. A sender with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
 
 ---
 
@@ -39,7 +41,9 @@ The sender's answer for a block decides where its records go:
 | nothing, because the sender can't take the record | goes to a `corrupt-*` folder too |
 | nothing, because its own filter picks a record for a dead-letter queue | stays and holds the queue |
 
-Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records before a rejected one are stored first, in order. Those behind it follow once it's set aside and wait while it holds the queue. If all of them are taken in smaller blocks, the block was too large. Later blocks are kept to the largest that went.
+Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records before a rejected one are stored first, in order. Those behind it follow once it's set aside and wait while it holds the queue. If all of them are taken in smaller blocks, the block was too large. Later blocks are kept to half the size that was too large, or to the largest that went if that's more.
+
+After ten `RetryAfter`, `Backpressured`, `Fatal` or missing answers in a row, in any mix, a block goes again in halves. A sender that posts each record by itself stores those before a rejected one at every try, and this ends that. Once the whole block is stored, the next has its old size, unless slow answers or a size limit made it smaller.
 
 One record that isn't answered in time gets up to 4 times `send_timeout_ms`. 16 blocks stored in a row double the block again.
 
@@ -93,7 +97,9 @@ With the `metrics` feature:
 | Metric | |
 | --- | --- |
 | `store_forward_link_up` | 0 after a send or read that held the queue, 1 after the next block stored |
+| `store_forward_oldest_seconds` | age of the oldest block on disk, 0 with none |
+| `store_forward_last_stored_timestamp_seconds` | when the far end last stored a block |
 | `store_forward_set_aside_total{reason}` | kept aside: `refused`, `damaged` or `undecodable` |
 | `spool_queue_depth` | entries on disk, one for each `store` of records and a few from disk checks |
 
-The rest of the spool's series are in [spool-durability.md](spool-durability.md). Alert on `spool_queue_depth` growing, and on any rise in `store_forward_set_aside_total`, `spool_quarantined_total` or `spool_segments_lost_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.
+The rest of the spool's series are in [spool-durability.md](spool-durability.md). `StoreForward::status` gives an app the same: the bytes and blocks that wait, disk checks included, the age of the oldest, when the far end last stored one, what was kept aside and whether the link is up. Alert on `store_forward_oldest_seconds` past the longest outage you allow for, and on any rise in `store_forward_set_aside_total`, `spool_quarantined_total` or `spool_segments_lost_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.

@@ -849,14 +849,21 @@ fn the_endpoint_guard_name_deadline_and_origins_are_public() {
         endpoint_name("https://u:pw@idp.example:8443/token?secret=s"),
         "https://idp.example:8443/token"
     );
-    let http = HttpClient::new(HttpClientConfig {
-        timeout_secs: 2,
-        max_retries: 1,
-        max_retry_interval_ms: 500,
-        ..Default::default()
-    })
-    .unwrap();
-    assert_eq!(exchange_deadline(&http), Duration::from_millis(4500));
+    for (timeout_secs, max_retries, max_retry_interval_ms, expected) in [
+        (2, 1, 500, Duration::from_millis(4500)),
+        (u64::MAX, 1, 500, Duration::MAX),
+        (2, u32::MAX, u64::MAX, Duration::MAX),
+    ] {
+        let http = HttpClient::new(HttpClientConfig {
+            timeout_secs,
+            max_retries,
+            max_retry_interval_ms,
+            ..Default::default()
+        })
+        .unwrap();
+        let case = format!("{timeout_secs} s, {max_retries} times");
+        assert_eq!(exchange_deadline(&http), expected, "{case}");
+    }
 
     let origins = Origins::parse(["https://api.example.com"]).unwrap();
     for (url, admitted) in [

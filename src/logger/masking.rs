@@ -32,6 +32,7 @@ use tracing::Metadata;
 use tracing_subscriber::fmt::MakeWriter;
 
 use super::line_cap::{self, TRUNCATED_JSON, cut_at, object_span};
+use super::queue::{QueueWriter, QueuedLine, Writing};
 use super::{LoggerError, ScrubAllowMarker, ScrubSettings};
 use crate::spare::{self, Spare};
 
@@ -298,6 +299,7 @@ where
 }
 
 /// Makes a [`MaskingWriter`] around the writer `inner` makes for each event.
+#[derive(Clone)]
 pub(crate) struct MakeMaskingWriter<M> {
     inner: M,
     scrubber: Option<Arc<Scrubber>>,
@@ -324,6 +326,13 @@ impl<M> MakeMaskingWriter<M> {
             service_version: self.service_version.clone(),
             max_line_bytes: self.max_line_bytes,
         }
+    }
+}
+
+impl MakeMaskingWriter<QueueWriter> {
+    /// A masked writer for one ERROR line.
+    pub(super) fn make_error(&self) -> MaskingWriter<QueuedLine<'static>> {
+        self.wrap(self.inner.make_error())
     }
 }
 
@@ -394,6 +403,7 @@ impl<W: io::Write> MaskingWriter<W> {
         if self.line.is_empty() {
             return Ok(());
         }
+        let _writing = Writing::start();
         let max = self.max_line_bytes;
         let mut cut = None;
         if self.is_json {
@@ -1510,19 +1520,36 @@ mod tests {
         assert_eq!(strip("lone \x1b escape"), "lone \x1b escape");
     }
 
+    /// A key after `::` ends a path when one colon follows it, and is a key when
+    /// `=` does.
     #[test]
-    fn a_text_writer_masks_key_colon_value() {
-        let buf = Arc::new(Mutex::new(Vec::new()));
-        {
-            let mut writer = writer(&buf, &["password", "auth"], false);
-            io::Write::write_all(&mut writer, b"INFO app: retry password: hunter2 later\n")
-                .unwrap();
+    fn a_text_writer_masks_a_key_with_colons() {
+        for (line, want) in [
+            (
+                "INFO app: retry password: hunter2 later\n",
+                "INFO app: retry password: [CREDENTIAL_FIELD_REDACTED] later\n",
+            ),
+            (
+                "retry password::hunter2\n",
+                "retry password::[CREDENTIAL_FIELD_REDACTED]\n",
+            ),
+            (
+                "profile::db::password: hunter2\n",
+                "profile::db::password: hunter2\n",
+            ),
+            (
+                "profile::db::password=hunter2\n",
+                "profile::db::password=[CREDENTIAL_FIELD_REDACTED]\n",
+            ),
+        ] {
+            let buf = Arc::new(Mutex::new(Vec::new()));
+            {
+                let mut writer = writer(&buf, &["password", "auth"], false);
+                io::Write::write_all(&mut writer, line.as_bytes()).unwrap();
+            }
+            let guard = buf.lock().unwrap();
+            assert_eq!(String::from_utf8_lossy(&guard), want);
         }
-        let guard = buf.lock().unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&guard),
-            "INFO app: retry password: [CREDENTIAL_FIELD_REDACTED] later\n"
-        );
     }
 
     /// Each `logger.scrub` option against a line it changes the result of:

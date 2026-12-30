@@ -1,40 +1,105 @@
 // Project:   scalo
-// File:      src/transport/otlp/files.rs
-// Purpose:   The credential files an OTLP client is built from, read again on a change
+// File:      src/transport/credential_files.rs
+// Purpose:   The credential files a client is built from, read again on a change
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tokio::time::Instant;
 
+use super::error::{TransportError, TransportResult};
+use crate::sensitive::SensitiveString;
+
+/// A header whose value is read from a file: a token that a secret store
+/// rewrites.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HeaderFile {
+    /// The file. White space round its content is left out.
+    pub path: PathBuf,
+    /// Text put before the content, such as `"Bearer "`.
+    pub prefix: String,
+}
+
+/// The values of `files` as `read` finds them now, by header name.
+///
+/// # Errors
+///
+/// `TransportError::Config` for a file that `read` fails on, or that holds no
+/// text.
+pub(crate) fn read_headers(
+    transport: &str,
+    files: &BTreeMap<String, HeaderFile>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> TransportResult<Vec<(String, SensitiveString)>> {
+    let headers = files.iter().map(|(name, HeaderFile { path, prefix })| {
+        let refuse = |why: &str| {
+            TransportError::Config(format!(
+                "{transport}: header {name:?} from {}: {why}",
+                path.display()
+            ))
+        };
+        let text = read(path)
+            .map(zeroize::Zeroizing::new)
+            .map_err(|e| refuse(&e.to_string()))?;
+        if text.trim().is_empty() {
+            return Err(refuse("the file is empty"));
+        }
+        let value = SensitiveString::from(format!("{prefix}{}", text.trim()));
+        Ok((name.clone(), value))
+    });
+    headers.collect()
+}
+
+/// Refuse a header that is named twice, in whatever case.
+///
+/// # Errors
+///
+/// `TransportError::Config` naming it.
+pub(crate) fn refuse_twice<'a>(
+    transport: &str,
+    mut names: impl Iterator<Item = &'a str>,
+) -> TransportResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    match names.find(|name| !seen.insert(name.to_ascii_lowercase())) {
+        Some(twice) => Err(TransportError::Config(format!(
+            "{transport}: header {twice:?} is set twice in headers and header_files"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// When the files behind a client are read for a change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Check {
+pub(crate) enum Check {
     /// Once an interval, at a send.
     Due,
-    /// Now, because the collector turned the credential down.
+    /// Now, because the destination turned the credential down.
     Now,
 }
 
 /// Reads a header file.
-pub(super) type HeaderReader = Arc<dyn Fn(&Path) -> std::io::Result<String> + Send + Sync>;
+pub(crate) type HeaderReader = Arc<dyn Fn(&Path) -> std::io::Result<String> + Send + Sync>;
 
 /// A file to watch, and the app's own reader for it if it has one. That one can
 /// refuse a file, or give another text, with not a byte of it changed.
 #[derive(Clone)]
-pub(super) struct Watched {
+pub(crate) struct Watched {
     path: PathBuf,
     read: Option<HeaderReader>,
 }
 
 impl Watched {
-    pub(super) fn with(path: PathBuf, read: HeaderReader) -> Self {
+    #[cfg(feature = "transport-otlp")]
+    pub(crate) fn with(path: PathBuf, read: HeaderReader) -> Self {
         let read = Some(read);
         Self { path, read }
     }
@@ -65,7 +130,8 @@ impl std::fmt::Debug for Watched {
 /// a send or a request, so a rotated Kubernetes secret is seen and nothing runs
 /// in between.
 #[derive(Debug)]
-pub(super) struct Files {
+pub(crate) struct Files {
+    transport: &'static str,
     watched: Vec<Watched>,
     /// 0 reads them on [`Check::Now`] alone.
     interval: Duration,
@@ -87,13 +153,14 @@ struct Seen {
 impl Files {
     /// The longest a send or a request waits for a check. One on a mount that
     /// hangs goes on without it.
-    pub(super) const LONGEST_WAIT: Duration = Duration::from_secs(5);
+    pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
     /// The files as they are now. Call it before the client is built from
     /// them, so a change during the build is seen by the next check.
-    pub(super) fn new(watched: Vec<Watched>, interval: Duration) -> Self {
+    pub(crate) fn new(transport: &'static str, watched: Vec<Watched>, interval: Duration) -> Self {
         let digest = Some(digest(&watched));
         Self {
+            transport,
             watched,
             interval,
             seen: Arc::new(tokio::sync::Mutex::new(Seen {
@@ -109,29 +176,31 @@ impl Files {
     ///
     /// A failed rebuild leaves the client as it was, is logged once for each
     /// change, and is tried again at every check. A caller that goes away, or has
-    /// waited [`LONGEST_WAIT`](Self::LONGEST_WAIT), doesn't stop a check.
-    pub(super) async fn check(
+    /// waited `wait` or [`LONGEST_WAIT`](Self::LONGEST_WAIT), doesn't stop a check
+    /// that has begun.
+    pub(crate) async fn check(
         &self,
         when: Check,
+        wait: Duration,
         rebuild: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) -> bool {
         if self.watched.is_empty() {
             return false;
         }
         let checked = self.check_files(when, rebuild);
-        tokio::time::timeout(Self::LONGEST_WAIT, checked)
+        tokio::time::timeout(wait.min(Self::LONGEST_WAIT), checked)
             .await
             .unwrap_or(false)
     }
 
     /// The digest of the files that last failed to build a client.
-    #[cfg(test)]
-    pub(super) async fn seen_failure(&self) -> Option<[u8; 32]> {
+    #[cfg(all(test, feature = "transport-otlp"))]
+    pub(crate) async fn seen_failure(&self) -> Option<[u8; 32]> {
         self.seen.lock().await.failed
     }
 
     /// Whether a check is running, one given up on included.
-    pub(super) fn is_checking(&self) -> bool {
+    pub(crate) fn is_checking(&self) -> bool {
         self.seen.try_lock().is_err()
     }
 
@@ -153,7 +222,7 @@ impl Files {
         if when == Check::Due && !is_due {
             return false;
         }
-        let files = self.watched.clone();
+        let (transport, files) = (self.transport, self.watched.clone());
         let job = move || {
             let now = digest(&files);
             seen.checked = Instant::now();
@@ -166,7 +235,7 @@ impl Files {
                     // It may be built from either, when they changed under it.
                     seen.digest = (digest(&files) == now).then_some(now);
                     seen.failed = None;
-                    tracing::info!("OTLP credential files changed and were read again");
+                    tracing::info!(transport, "credential files changed and were read again");
                     true
                 }
                 Err(error) => {
@@ -174,8 +243,9 @@ impl Files {
                     seen.digest = None;
                     if seen.failed != Some(now) {
                         tracing::warn!(
+                            transport,
                             error,
-                            "OTLP credential files changed but can't be used; the last ones stay in use"
+                            "credential files changed but can't be used; the last ones stay in use"
                         );
                     }
                     seen.failed = Some(now);
@@ -212,7 +282,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
         tokio::fs::write(&path, "first").await.unwrap();
-        let files = Files::new(vec![path.clone().into()], Duration::ZERO);
+        let files = Files::new("test", vec![path.clone().into()], Duration::ZERO);
         let built = Arc::new(Mutex::new("first".to_string()));
 
         tokio::fs::write(&path, "second").await.unwrap();
@@ -221,7 +291,7 @@ mod tests {
             *into.lock().unwrap() = std::fs::read_to_string(&from).unwrap();
             std::fs::write(&from, "first").map_err(|e| e.to_string())
         };
-        assert!(files.check(Check::Now, rebuild).await);
+        assert!(files.check(Check::Now, Files::LONGEST_WAIT, rebuild).await);
         assert_eq!(*built.lock().unwrap(), "second");
 
         for is_new in [true, false] {
@@ -230,7 +300,10 @@ mod tests {
                 *into.lock().unwrap() = std::fs::read_to_string(&from).unwrap();
                 Ok(())
             };
-            assert_eq!(files.check(Check::Now, rebuild).await, is_new);
+            assert_eq!(
+                files.check(Check::Now, Files::LONGEST_WAIT, rebuild).await,
+                is_new
+            );
             assert_eq!(*built.lock().unwrap(), "first");
         }
     }

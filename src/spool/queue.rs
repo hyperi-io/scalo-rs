@@ -47,9 +47,13 @@ pub struct Spool {
     decoders: Decoders,
     /// Where the front record starts, once a peek has decoded it.
     peeked: Option<yaque::QueueState>,
+    /// What `peek` returned has gone, so nothing is popped until the next peek.
+    is_front_lost: bool,
     /// Where the front record starts and how many of them, once a
     /// [`peek_many`](Self::peek_many) has decoded them.
     peeked_many: Option<(yaque::QueueState, usize)>,
+    /// When each item the last peek returned was written, in Unix milliseconds.
+    peeked_ms: Vec<u64>,
     full: FullDisk,
     metrics: StoreMetrics,
     /// The open queue's shared half, for the timed sync.
@@ -150,7 +154,9 @@ impl Spool {
             packed: Vec::new(),
             decoders: Decoders::default(),
             peeked: None,
+            is_front_lost: false,
             peeked_many: None,
+            peeked_ms: Vec::new(),
             full,
             metrics,
             cell,
@@ -482,7 +488,9 @@ impl Spool {
     /// to the next record. Under `Hold` it returns `Corrupted` and the record
     /// stays.
     pub async fn peek(&mut self) -> Result<Option<Vec<u8>>> {
+        self.is_front_lost = false;
         self.peeked = None;
+        self.peeked_ms.clear();
         let mut out = Vec::new();
         loop {
             let Some(written) = self.read_front()? else {
@@ -490,6 +498,8 @@ impl Spool {
             };
             match self.decode_front(&mut out) {
                 Ok(()) => {
+                    let taken = live(&mut self.queue)?.receiver.taken();
+                    self.peeked_ms.push(spool_codec::written_ms(&taken[0]));
                     self.finish(false);
                     self.peeked = self.front();
                     return Ok(Some(out));
@@ -513,11 +523,14 @@ impl Spool {
     ///
     /// Returns an error if an I/O error occurs, and under the `Hold` policy
     /// for an item [`peek`](Self::peek) could not return, which stays.
-    /// [`SpoolError::Queue`], with nothing removed, when the segment file of the
-    /// item `peek` returned has gone since.
+    /// [`SpoolError::Queue`], with nothing removed until the next peek, when the
+    /// item `peek` returned is no longer in front, such as after its segment file
+    /// has gone.
     pub async fn pop(&mut self) -> Result<()> {
-        let peeked = self.peeked.take();
-        let is_peeked = peeked.is_some() && peeked == self.front();
+        let is_peeked = self.peeked.is_some();
+        if self.is_front_lost || (is_peeked && self.peeked != self.front()) {
+            return Err(changed());
+        }
         if self.holds() && !is_peeked {
             return self.pop_front_into(&mut Vec::new()).await.map(|_| ());
         }
@@ -527,8 +540,10 @@ impl Spool {
         // and nothing is then in front.
         if is_peeked && (live(&mut self.queue)?.receiver.take_changed() || front.is_none()) {
             self.finish(false);
+            self.is_front_lost = true;
             return Err(changed());
         }
+        self.peeked = None;
         if let Some(written) = front {
             self.finish(true);
             self.taken(written);
@@ -547,6 +562,7 @@ impl Spool {
     /// other that can't be returned.
     pub async fn peek_many(&mut self, max_items: usize, max_bytes: u64) -> Result<Vec<Vec<u8>>> {
         self.peeked_many = None;
+        self.peeked_ms.clear();
         if max_items == 0 {
             return Ok(Vec::new());
         }
@@ -581,12 +597,28 @@ impl Spool {
                 }
                 decoded += item.len() as u64;
                 items.push(item);
+                self.peeked_ms.push(spool_codec::written_ms(raw));
             }
             self.finish(false);
             read.map_err(SpoolError::Io)?;
         }
         self.peeked_many = self.front().map(|front| (front, items.len()));
         Ok(items)
+    }
+
+    /// When the front item was written, in Unix milliseconds. `None` with none,
+    /// or when it can't be read.
+    #[cfg(feature = "transport")]
+    pub(crate) fn front_ms(&mut self) -> Option<u64> {
+        let queue = self.queue.as_mut()?;
+        let written = spool_codec::front_written_ms(&mut queue.receiver);
+        (written > 0).then_some(written)
+    }
+
+    /// When each item the last peek returned was written, in Unix milliseconds.
+    #[cfg(feature = "transport")]
+    pub(crate) fn peeked_ms(&self) -> &[u64] {
+        &self.peeked_ms
     }
 
     /// Remove the first `items` of what the last
@@ -599,6 +631,7 @@ impl Spool {
     /// once the front has moved. An I/O error leaves the rest in the queue, and so
     /// does a segment file of theirs that has gone, or come back, since.
     pub async fn pop_many(&mut self, items: usize) -> Result<()> {
+        self.peeked = None;
         let peeked = self.peeked_many.take();
         let peeked =
             peeked.filter(|(front, count)| Some(*front) == self.front() && items <= *count);
@@ -658,6 +691,7 @@ impl Spool {
     /// the next record. Under `Hold` it returns `Corrupted` and the record
     /// stays.
     pub async fn pop_front_into(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        self.is_front_lost = false;
         self.peeked = None;
         loop {
             let Some(written) = self.read_front()? else {
@@ -874,6 +908,9 @@ impl Spool {
     ///
     /// Returns an error if an I/O error occurs.
     pub fn clear(&mut self) -> Result<()> {
+        self.is_front_lost = false;
+        self.peeked = None;
+        self.peeked_many = None;
         loop {
             let queue = live(&mut self.queue)?;
             // Bounded reads, so a large backlog is never in memory at once.

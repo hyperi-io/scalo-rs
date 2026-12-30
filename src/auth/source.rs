@@ -943,8 +943,11 @@ fn exchange_client(template: &HttpClient, retry_post: bool) -> Result<HttpClient
 pub fn exchange_deadline(http: &HttpClient) -> Duration {
     let config = http.config();
     let attempts = config.max_retries.saturating_add(1);
-    Duration::from_secs(config.timeout_secs).saturating_mul(attempts)
-        + Duration::from_millis(config.max_retry_interval_ms).saturating_mul(config.max_retries)
+    let retries =
+        Duration::from_millis(config.max_retry_interval_ms).saturating_mul(config.max_retries);
+    Duration::from_secs(config.timeout_secs)
+        .saturating_mul(attempts)
+        .saturating_add(retries)
 }
 
 /// A token endpoint carries the client secret in the form it is posted, so a
@@ -954,7 +957,7 @@ pub fn exchange_deadline(http: &HttpClient) -> Duration {
 /// # Errors
 ///
 /// [`AuthError::Endpoint`], naming the endpoint without its query or userinfo,
-/// when `url` does not parse or is neither https nor a loopback address.
+/// when `url` does not parse or is neither https nor http to loopback.
 pub fn require_secure_endpoint(url: &str) -> Result<(), AuthError> {
     crate::http_client::require_secure_url(url, false).map_err(|refusal| AuthError::Endpoint {
         url: endpoint_name(url),

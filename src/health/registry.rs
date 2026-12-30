@@ -20,6 +20,7 @@
 //!   (degraded is acceptable for readiness)
 //! - Empty registry is considered healthy (vacuously true)
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -56,6 +57,17 @@ struct HealthEntry {
     name: String,
     check: HealthCheck,
 }
+
+/// What readiness last found.
+#[derive(Default)]
+struct Failing {
+    /// Which read it was. Two can overlap, and the later one stands.
+    read: u64,
+    names: BTreeSet<String>,
+}
+
+/// Source of [`Failing::read`].
+static NEXT_READ: AtomicU64 = AtomicU64::new(1);
 
 /// Source of [`HealthEntry::id`], unique for the process.
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -101,6 +113,7 @@ pub struct HealthRegistry {
     components: Mutex<Vec<HealthEntry>>,
     /// Names whose `Unhealthy` is reported but never fails readiness.
     report_only: Mutex<Vec<String>>,
+    failing: Mutex<Failing>,
 }
 
 /// Global singleton instance.
@@ -112,6 +125,7 @@ impl HealthRegistry {
         Self {
             components: Mutex::new(Vec::new()),
             report_only: Mutex::new(Vec::new()),
+            failing: Mutex::default(),
         }
     }
 
@@ -220,16 +234,56 @@ impl HealthRegistry {
     /// components are acceptable -- the service can still serve requests,
     /// just with reduced capability.
     ///
-    /// Returns `true` if the registry is empty (vacuously true).
+    /// Returns `true` if the registry is empty (vacuously true). Logs a warning
+    /// for each component that has begun to fail it since the last call, and a
+    /// line for each that is back.
     #[must_use]
     pub fn is_ready() -> bool {
+        // Before the list is read, or an older list could pass for a newer one.
+        let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         let report_only = Self::global()
             .report_only
             .lock()
             .map_or_default(|names| names.clone());
-        Self::components()
+        let components = Self::components();
+        let names: BTreeSet<String> = components
             .iter()
-            .all(|(name, status)| *status != HealthStatus::Unhealthy || report_only.contains(name))
+            .filter(|(name, status)| {
+                *status == HealthStatus::Unhealthy && !report_only.contains(name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let is_ready = names.is_empty();
+        Self::log_changes(&components, Failing { read, names });
+        is_ready
+    }
+
+    /// Log what changed since readiness was last read, with no lock held.
+    fn log_changes(components: &[(String, HealthStatus)], now: Failing) {
+        let Ok(mut last) = Self::global().failing.lock() else {
+            return;
+        };
+        if now.read < last.read {
+            return;
+        }
+        last.read = now.read;
+        if last.names == now.names {
+            return;
+        }
+        let failing = now.names.clone();
+        let before = std::mem::replace(&mut last.names, now.names);
+        drop(last);
+        for component in failing.difference(&before) {
+            tracing::warn!(component = %component, "not ready: a component is unhealthy");
+        }
+        for component in before.difference(&failing) {
+            // One that left the registry, or fails for the report alone, didn't recover.
+            let mut statuses = components.iter().filter(|(name, _)| name == component);
+            let is_down = |(_, status): &(String, HealthStatus)| *status == HealthStatus::Unhealthy;
+            if statuses.clone().next().is_some() && !statuses.any(is_down) {
+                tracing::info!(component = %component, "a component that failed readiness is back");
+            }
+        }
     }
 
     /// Report the components named in `names` without letting them fail
@@ -306,6 +360,9 @@ impl HealthRegistry {
         }
         if let Ok(mut report_only) = registry.report_only.lock() {
             report_only.clear();
+        }
+        if let Ok(mut failing) = registry.failing.lock() {
+            failing.names.clear();
         }
     }
 }
@@ -441,6 +498,81 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert_eq!(names, ["permanent"]);
+    }
+
+    /// Each component that fails readiness is named once when it begins to, never
+    /// again until it's back, and one that left isn't said to be back.
+    #[cfg(feature = "logger")]
+    #[test]
+    fn a_component_that_fails_readiness_is_named_once_each_way() {
+        let _guard = serial_test_guard();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let lines = Arc::clone(&lines);
+                move || Lines(Arc::clone(&lines))
+            })
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let is_up = Arc::new(AtomicU8::new(0));
+        let database = Arc::clone(&is_up);
+        HealthRegistry::register("database", move || match database.load(Ordering::Relaxed) {
+            0 => HealthStatus::Unhealthy,
+            // It goes down as one read ends, and a later read says so first.
+            2 => {
+                database.store(0, Ordering::Relaxed);
+                assert!(!HealthRegistry::is_ready());
+                HealthStatus::Healthy
+            }
+            _ => HealthStatus::Degraded,
+        });
+        HealthRegistry::register("mirror", || HealthStatus::Unhealthy);
+        HealthRegistry::set_report_only(["mirror"]);
+        let queue = HealthRegistry::register_scoped("queue", || HealthStatus::Unhealthy);
+        let read = |is_ready: bool| {
+            for _ in 0..3 {
+                assert_eq!(HealthRegistry::is_ready(), is_ready);
+            }
+            String::from_utf8(std::mem::take(&mut *lines.lock().unwrap())).unwrap()
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let began = read(false);
+            assert_eq!(began.matches(" WARN ").count(), 2, "{began}");
+            assert_eq!(began.lines().count(), 2, "{began}");
+            assert!(began.contains("component=database"), "{began}");
+            assert!(began.contains("component=queue"), "{began}");
+            drop(queue);
+            assert_eq!(read(false), "", "one that left says nothing");
+            is_up.store(1, Ordering::Relaxed);
+            let back = read(true);
+            assert_eq!(back.lines().count(), 1, "{back}");
+            assert!(back.contains(" INFO "), "{back}");
+            assert!(back.contains("component=database"), "{back}");
+            is_up.store(2, Ordering::Relaxed);
+            assert!(HealthRegistry::is_ready(), "as it was when asked");
+            let began = read(false);
+            assert_eq!(began.matches(" WARN ").count(), 1, "{began}");
+            assert_eq!(began.lines().count(), 1, "{began}");
+            HealthRegistry::set_report_only(["mirror", "database"]);
+            assert_eq!(read(true), "", "down still, for the report alone");
+        });
+    }
+
+    /// Collects what a subscriber writes.
+    #[cfg(feature = "logger")]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    #[cfg(feature = "logger")]
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

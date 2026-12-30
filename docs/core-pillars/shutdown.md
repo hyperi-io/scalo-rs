@@ -160,12 +160,12 @@ The tables list the public items and the one environment variable.
 | --- | --- |
 | `shutdown::install_signal_handler() -> CancellationToken` | Installs the signal handler, returns the global token |
 | `shutdown::token() -> CancellationToken` | Clone the global token |
-| `shutdown::trigger()` | Cancel the global token if it exists, idempotent |
+| `shutdown::trigger()` | Cancel the global token, idempotent |
 | `shutdown::is_shutdown() -> bool` | Check cancellation state without awaiting |
 | `CancellationToken::cancelled().await` | The await point every module loop uses |
 | `CancellationToken::child_token()` | Scoped cancellation not affecting the parent |
 
-`install_signal_handler` installs the SIGTERM/SIGINT handler (Ctrl+C, console close and system shutdown on Windows) and spawns the wait task. It bounds the drain at `shutdown.drain_deadline_secs` and a second signal. `token()` creates the global token lazily if no handler is installed. `trigger()` cancels only a token that `token()` or `install_signal_handler()` has already created. Before either it does nothing. It is for tests, integration drivers or an internal watchdog.
+`install_signal_handler` installs the SIGTERM/SIGINT handler (Ctrl+C, console close and system shutdown on Windows) and spawns the wait task. It bounds the drain at `shutdown.drain_deadline_secs` and a second signal. `token()` creates the global token lazily if no handler is installed. `trigger()` cancels it too, and one called before either is kept, so what takes the token later finds it cancelled. It starts no drain deadline. It is for tests, integration drivers or an internal watchdog.
 
 | Var | Effect |
 | --- | --- |
@@ -177,8 +177,7 @@ The tables list the public items and the one environment variable.
 
 The global token is process-wide. Tests verifying shutdown behaviour construct a
 fresh `CancellationToken::new()` and drive it locally rather than touching the
-global -- see `trigger_cancels_token` and
-`cancelled_future_resolves_after_cancel` in [`src/shutdown.rs`](../../src/shutdown.rs).
+global -- see `cancelled_future_resolves_after_cancel` in [`src/shutdown.rs`](../../src/shutdown.rs).
 A test that cancels the global token starts no drain deadline, so it cannot
 exit the test process. The deadline and the second signal are tested on a
 real process in [`tests/drain_deadline.rs`](../../tests/drain_deadline.rs).

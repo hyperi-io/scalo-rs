@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use rustix::fs::{FallocateFlags, fallocate, fstatvfs};
+use rustix::fs::{FallocateFlags, StatVfs, fallocate, fstatvfs, statvfs};
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
@@ -58,7 +58,7 @@ const KEPT_LISTS: u64 = 48;
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Stop {
     #[error("the disk has no room for the next file")]
-    NoRoom,
+    NoRoom(ErrorKind),
     #[error("`max_kept_bytes` is full of files not yet copied to `pickup_path`")]
     NotPickedUp,
     #[error(transparent)]
@@ -69,11 +69,19 @@ pub(super) enum Stop {
 
 impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
-        match error.kind() {
-            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoRoom,
-            _ => Self::Disk(error),
+        if is_full(&error) {
+            Self::NoRoom(error.kind())
+        } else {
+            Self::Disk(error)
         }
     }
+}
+
+fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,9 +96,16 @@ struct State {
 /// A file in `outbox/`.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
-    /// Its data and its manifest.
-    bytes: u64,
+    /// The bytes of its data and of its manifest.
+    data: u64,
+    manifest: u64,
     time_ms: i64,
+}
+
+impl Kept {
+    fn bytes(&self) -> u64 {
+        self.data + self.manifest
+    }
 }
 
 pub(super) struct Settings {
@@ -99,6 +114,7 @@ pub(super) struct Settings {
     pub(super) max_unpacked_bytes: u64,
     pub(super) keep: Duration,
     pub(super) max_kept_bytes: Option<u64>,
+    pub(super) drop_sent_when_full: bool,
 }
 
 pub(super) struct Outbox {
@@ -239,9 +255,13 @@ impl Outbox {
                 (Some(data), Some(manifest)) => {
                     let time = data.modified()?.duration_since(UNIX_EPOCH);
                     let time_ms = time.map_or(0, |t| i64::try_from(t.as_millis()).unwrap_or(0));
-                    let bytes = data.len() + manifest.len();
-                    held += bytes;
-                    kept.insert(number, Kept { bytes, time_ms });
+                    let file = Kept {
+                        data: data.len(),
+                        manifest: manifest.len(),
+                        time_ms,
+                    };
+                    held += file.bytes();
+                    kept.insert(number, file);
                 }
                 // Its manifest went first.
                 (Some(_), None) => {
@@ -303,14 +323,14 @@ impl Outbox {
     /// Whether a disk or a limit that stopped a block would take one now.
     pub(super) fn takes_a_block(&mut self) -> Result<(), Stop> {
         self.make_room()?;
-        Ok(self.reserve()?)
+        Ok(self.reserve_or_drop()?)
     }
 
     /// Finish the last file and remove old ones. They go before it too, or a disk
     /// they fill has no room to give it its number.
     fn make_room(&mut self) -> Result<(), Stop> {
         self.prune()?;
-        self.finish()?;
+        self.with_room(0, Self::finish)?;
         self.prune()?;
         if self.is_over() {
             return Err(Stop::NotPickedUp);
@@ -387,7 +407,7 @@ impl Outbox {
                 format!("signed files: numbers go up to {HIGHEST}, so start a new directory");
             return Err(TransportError::Config(what).into());
         }
-        self.reserve()?;
+        self.reserve_or_drop()?;
         let paths = [Part::Data, Part::Manifest].map(|part| {
             let name = self.name(number, part).to_string();
             self.dir(STAGED).join(name)
@@ -436,8 +456,12 @@ impl Outbox {
             last_sha384: Some(body.sha384),
             ..self.state.clone()
         };
-        let bytes = body.bytes + sealed.len() as u64;
-        Ok(((state, Kept { bytes, time_ms }), taken))
+        let kept = Kept {
+            data: body.bytes,
+            manifest: sealed.len() as u64,
+            time_ms,
+        };
+        Ok(((state, kept), taken))
     }
 
     /// Fill the file at `path`, the reserve until now, and sync it.
@@ -487,7 +511,7 @@ impl Outbox {
         save(&self.settings.root, &state)?;
         step()?;
         self.publish(state.last)?;
-        self.held += kept.bytes;
+        self.held += kept.bytes();
         self.kept.insert(state.last, kept);
         self.state = state;
         self.unfinished = None;
@@ -518,9 +542,7 @@ impl Outbox {
     /// Hold disk space for the largest file, so what else writes to the disk
     /// can't take it. A filesystem that can't hold space gets an empty file.
     fn reserve(&self) -> io::Result<()> {
-        let unpacked = self.settings.max_unpacked_bytes;
-        // What zstd adds to bytes it can't shrink, and its frame.
-        let bytes = unpacked + unpacked / 128 + 64 * 1024;
+        let bytes = self.largest_file();
         let mut options = OpenOptions::new();
         options.write(true).create(true).truncate(false);
         let file = options.open(self.settings.root.join(RESERVE))?;
@@ -532,39 +554,148 @@ impl Outbox {
         hold_space(&file, bytes)
     }
 
+    /// With what zstd adds to bytes it can't shrink, and its frame.
+    const fn largest_file(&self) -> u64 {
+        let unpacked = self.settings.max_unpacked_bytes;
+        unpacked + unpacked / 128 + 64 * 1024
+    }
+
+    fn reserve_or_drop(&mut self) -> io::Result<()> {
+        self.with_room(self.largest_file(), |this| this.reserve())
+    }
+
+    /// Do `work`, which writes up to `bytes`. With `drop_sent_when_full`, a full
+    /// disk loses its oldest files copied for pickup until the work is done.
+    pub(super) fn with_room(
+        &mut self,
+        bytes: u64,
+        work: impl Fn(&mut Self) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let mut freed = 0;
+        loop {
+            match work(self) {
+                Err(e) if is_full(&e) && self.drop_for(bytes, e.kind(), &mut freed)? => {}
+                done => return done,
+            }
+        }
+    }
+
+    /// With `drop_sent_when_full`, remove files copied for pickup to make room for
+    /// `bytes`. `why` is what stopped the write, and `freed` what the tries before
+    /// it freed. False when none went.
+    fn drop_for(&mut self, bytes: u64, why: ErrorKind, freed: &mut u64) -> io::Result<bool> {
+        if !self.settings.drop_sent_when_full {
+            return Ok(false);
+        }
+        let files = self.to_drop(bytes, why, *freed);
+        let mut gone = Vec::new();
+        let mut dropped = Ok(());
+        for (number, bytes) in files {
+            dropped = self.drop_file(number);
+            if dropped.is_err() {
+                break;
+            }
+            *freed = freed.saturating_add(bytes);
+            gone.push(number);
+        }
+        self.note_early(&gone, "the disk is full");
+        dropped.map(|()| !gone.is_empty())
+    }
+
+    /// The oldest files copied for pickup and the room each takes, as many as it
+    /// takes for `bytes` to fit in whole blocks of the disk. None where all of them,
+    /// with what is `freed`, are too few.
+    fn to_drop(&self, bytes: u64, why: ErrorKind, freed: u64) -> Vec<(u64, u64)> {
+        let disk = statvfs(&self.settings.root).ok();
+        let block = disk.as_ref().map_or(1, |disk| disk.f_frsize.max(1));
+        let in_blocks = |len: u64| len.checked_next_multiple_of(block).unwrap_or(u64::MAX);
+        let needed = in_blocks(bytes.max(1));
+        // What a disk has free says nothing of a quota.
+        let free = disk
+            .filter(|_| why != ErrorKind::QuotaExceeded)
+            .and_then(|disk| free_bytes(&disk));
+        let mut room = free.unwrap_or(freed);
+        let mut files = Vec::new();
+        let picked_up = self.picked_up.load(Ordering::Acquire);
+        for (&number, kept) in self.kept.range(..=picked_up) {
+            let bytes = in_blocks(kept.data) + in_blocks(kept.manifest);
+            files.push((number, bytes));
+            room = room.saturating_add(bytes);
+            if room >= needed {
+                // One at a time where nothing says how much is free.
+                files.truncate(free.map_or(1, |_| files.len()));
+                return files;
+            }
+        }
+        Vec::new()
+    }
+
+    fn oldest_picked_up(&self) -> Option<u64> {
+        let (&number, _) = self.kept.first_key_value()?;
+        (number <= self.picked_up.load(Ordering::Acquire)).then_some(number)
+    }
+
+    fn drop_file(&mut self, number: u64) -> io::Result<()> {
+        // The manifest first: data alone is a file nobody uses.
+        for part in [Part::Manifest, Part::Data] {
+            let name = self.name(number, part).to_string();
+            remove(&self.dir(OUTBOX).join(name))?;
+        }
+        if let Some(kept) = self.kept.remove(&number) {
+            self.held -= kept.bytes();
+        }
+        Ok(())
+    }
+
+    /// The files `numbers`, oldest first, went before `keep_hours`.
+    fn note_early(&self, numbers: &[u64], why: &str) {
+        let (Some(first), Some(last)) = (numbers.first(), numbers.last()) else {
+            return;
+        };
+        let files = numbers.len();
+        metrics::counter!("signed_files_dropped_early_total").increment(files as u64);
+        tracing::warn!(
+            site = %self.state.site,
+            files,
+            first,
+            last,
+            why,
+            "signed files: files went before keep_hours"
+        );
+    }
+
     /// Remove files past their time, then the oldest over `max_kept_bytes`. One
     /// not copied for pickup stays.
     pub(super) fn prune(&mut self) -> io::Result<()> {
         self.follow_clock()?;
-        let picked_up = self.picked_up.load(Ordering::Acquire);
         let keep_ms = i64::try_from(self.settings.keep.as_millis()).unwrap_or(i64::MAX);
         let before = epoch_millis().saturating_sub(keep_ms);
-        while let Some((&number, &kept)) = self.kept.first_key_value() {
-            let is_old = kept.time_ms < before;
-            if number > picked_up || !(is_old || self.is_over()) {
+        while let Some(number) = self.oldest_picked_up() {
+            let is_old = self.kept.get(&number).is_some_and(|k| k.time_ms < before);
+            if !(is_old || self.is_over()) {
                 break;
             }
-            // The manifest first: data alone is a file nobody uses.
-            for part in [Part::Manifest, Part::Data] {
-                let name = self.name(number, part).to_string();
-                remove(&self.dir(OUTBOX).join(name))?;
-            }
-            self.kept.remove(&number);
-            self.held -= kept.bytes;
+            self.drop_file(number)?;
             if !is_old {
-                metrics::counter!("signed_files_dropped_early_total").increment(1);
-                tracing::warn!(
-                    site = %self.state.site,
-                    number,
-                    "signed files: over max_kept_bytes, so a file went before keep_hours"
-                );
+                self.note_early(&[number], "over max_kept_bytes");
             }
         }
         Ok(())
     }
 
-    /// Sign and write the next list.
+    /// Sign and write the next list. It takes room as a file does.
     pub(super) fn list(&mut self) -> Result<(), Stop> {
+        let (mut bytes, mut freed) = (0, 0);
+        loop {
+            match self.write_list(&mut bytes) {
+                Err(Stop::NoRoom(why)) if self.drop_for(bytes, why, &mut freed)? => {}
+                written => return written,
+            }
+        }
+    }
+
+    /// Sets `bytes` to the list's size once that is known.
+    fn write_list(&mut self, bytes: &mut u64) -> Result<(), Stop> {
         self.finish()?;
         let state = State {
             lists: self.state.lists + 1,
@@ -591,6 +722,7 @@ impl Outbox {
         let name = self.name(count, Part::List).to_string();
         let staged = staged.join(&name);
         let sealed = list.seal(&self.key)?;
+        *bytes = sealed.len() as u64;
         let publish = || {
             write_synced(&staged, &sealed)?;
             step()?;
@@ -724,12 +856,22 @@ pub(super) fn step() -> io::Result<()> {
 #[cfg(test)]
 pub(super) use steps::step;
 
+/// What a user can still write. Some mounts name no size at all.
+fn free_bytes(disk: &StatVfs) -> Option<u64> {
+    (disk.f_blocks > 0).then(|| disk.f_bavail.saturating_mul(disk.f_frsize))
+}
+
 /// Have `bytes` of space for the empty `file` before they come, on a disk that
 /// can. After an error it holds none.
 pub(super) fn hold_space(file: &File, bytes: u64) -> io::Result<()> {
     if bytes == 0 {
         return Ok(());
     }
+    // Asked before the probe takes a block, and before the hold, since one that
+    // fails can fill the disk until it's undone.
+    let disk = fstatvfs(file).ok();
+    let free = disk.and_then(|disk| free_bytes(&disk));
+    let is_short = free.is_some_and(|free| free < bytes);
     let hold = |bytes| fallocate(file, FallocateFlags::empty(), 0, bytes);
     // The first two are one number on Linux and not on macOS.
     let cannot_hold = [Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS];
@@ -738,10 +880,6 @@ pub(super) fn hold_space(file: &File, bytes: u64) -> io::Result<()> {
         return Ok(());
     }
     probe?;
-    // Asked first, because a hold that fails can fill the disk until it's undone.
-    // Some mounts name no size at all.
-    let is_short = fstatvfs(file)
-        .is_ok_and(|disk| disk.f_blocks > 0 && disk.f_bavail.saturating_mul(disk.f_frsize) < bytes);
     let result = if is_short {
         Err(Errno::NOSPC)
     } else {

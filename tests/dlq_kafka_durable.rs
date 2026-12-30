@@ -708,6 +708,48 @@ async fn cascade_lands_what_the_broker_refuses_for_its_size_in_the_file() {
     assert_eq!(read_reasons_async(&bootstrap, topic).await, ["kafka"]);
 }
 
+/// Kafka holds the start of a payload its producer can't take whole once the
+/// file backend is down, and a confirmed write says `Ok`. With no cap it fails,
+/// so the caller keeps the record.
+#[tokio::test]
+async fn a_confirmed_write_keeps_a_cut_copy_only_where_a_cap_lets_it() {
+    if !require_docker() {
+        return;
+    }
+    let bootstrap = shared_broker().await;
+    let mut kafka = kafka_config(&bootstrap);
+    kafka.sizing.producer.message_max_bytes = Some(200_000);
+    for mode in [DlqMode::Cascade, DlqMode::FanOut] {
+        for (cap, on_kafka) in [(None, 1), (Some(usize::MAX), 0)] {
+            let topic = common::unique("dlq.cut");
+            create_warm_topic(&bootstrap, &topic).await;
+            let warmed = read_reasons_async(&bootstrap, &topic).await.len();
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = DlqConfig {
+                max_payload_bytes: cap,
+                ..long_ack_wait(dlq_config(mode, &topic, Some(dir.path())))
+            };
+            let dlq = spawn_dlq(&config, &kafka);
+            dlq.write_confirmed(vec![oversize_entry("whole")])
+                .await
+                .expect("the file backend holds it whole");
+            assert_eq!(file_reasons(dir.path()), ["whole"], "{mode:?}, {cap:?}");
+            let before = read_reasons_async(&bootstrap, &topic).await.len();
+            assert_eq!(before, warmed + on_kafka, "{mode:?}, {cap:?}");
+
+            break_file_backend(dir.path());
+            let written = dlq.write_confirmed(vec![oversize_entry("cut")]).await;
+            assert_eq!(
+                written.is_ok(),
+                cap.is_none(),
+                "{mode:?}, {cap:?}: {written:?}"
+            );
+            let after = read_reasons_async(&bootstrap, &topic).await.len();
+            assert_eq!(after, before + on_kafka, "{mode:?}, {cap:?}");
+        }
+    }
+}
+
 /// The offset `group` last committed on partition 0 of `topic`.
 #[cfg(all(feature = "worker-batch", feature = "metrics"))]
 async fn committed(bootstrap: &str, group: &str, topic: &str) -> Option<i64> {

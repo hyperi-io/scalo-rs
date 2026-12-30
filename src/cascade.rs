@@ -33,6 +33,7 @@ pub fn runtime_keys() -> &'static [&'static str] {
         "logger",
         "memory",
         "metrics",
+        "open_files",
         "otel_tracing",
         "parse",
         "scaling",
@@ -124,12 +125,15 @@ pub fn check_runtime_sections() -> Vec<CascadeError> {
         || section::<crate::sink_stack::SinkStackConfig>("sink_stack").map(drop),
         #[cfg(feature = "shutdown")]
         || crate::shutdown::ShutdownConfig::from_cascade().map(drop),
+        #[cfg(feature = "cli-service")]
+        || crate::cli::OpenFilesConfig::from_cascade().map(drop),
     ];
     checks.iter().filter_map(|check| check().err()).collect()
 }
 
 #[cfg(all(
     test,
+    feature = "cli-service",
     feature = "shutdown",
     feature = "config",
     feature = "http",
@@ -164,6 +168,7 @@ expression: nope
 worker_pool: nope
 sink_stack: nope
 shutdown: nope
+open_files: nope
 ";
 
     /// Every `from_cascade()` refuses its section when it does not parse,
@@ -180,7 +185,7 @@ shutdown: nope
         })
         .unwrap();
 
-        let refused: [(&str, bool); 13] = [
+        let refused: [(&str, bool); 14] = [
             (
                 "http_client",
                 crate::http_client::HttpClientConfig::from_cascade().is_err(),
@@ -233,6 +238,10 @@ shutdown: nope
                 "shutdown",
                 crate::shutdown::ShutdownConfig::from_cascade().is_err(),
             ),
+            (
+                "open_files",
+                crate::cli::OpenFilesConfig::from_cascade().is_err(),
+            ),
         ];
         let swallowed: Vec<&str> = refused
             .iter()
@@ -253,6 +262,7 @@ shutdown: nope
                 "logger",
                 "memory",
                 "metrics",
+                "open_files",
                 "otel_tracing",
                 "scaling",
                 "self_regulation",

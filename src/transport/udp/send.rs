@@ -132,7 +132,7 @@ struct Job {
     /// How many records are in it.
     count: u64,
     sent: OwnedMutexGuard<Sent>,
-    done: oneshot::Sender<io::Result<()>>,
+    done: oneshot::Sender<SendResult>,
 }
 
 impl UdpTransport {
@@ -213,7 +213,7 @@ impl UdpTransport {
             Some(encode())
         };
         let Some((Some(packets), sent)) = made else {
-            return self.misfit("a message doesn't fit its packets");
+            return misfit(&self.address, "a message doesn't fit its packets");
         };
         let (done, answer) = oneshot::channel();
         let job = Job {
@@ -226,21 +226,10 @@ impl UdpTransport {
             Self::count_send_error();
             return SendResult::Fatal(TransportError::Closed);
         }
-        match answer.await {
-            Ok(Ok(())) => SendResult::Ok,
-            Ok(Err(error)) => {
-                if is_too_long(&error) {
-                    return self.misfit("datagram_bytes is over what the path takes");
-                }
-                tracing::warn!(address = %self.address, error = %error, "one-way UDP can't send");
-                Self::count_backpressured();
-                SendResult::Backpressured
-            }
-            Err(_) => {
-                Self::count_send_error();
-                SendResult::Fatal(TransportError::Closed)
-            }
-        }
+        answer.await.unwrap_or_else(|_| {
+            Self::count_send_error();
+            SendResult::Fatal(TransportError::Closed)
+        })
     }
 
     /// Send one message of a block, with `bytes` of payload, and count it. `Some`
@@ -259,15 +248,22 @@ impl UdpTransport {
         }
         outcome.add(result)
     }
+}
 
-    fn misfit(&self, what: &str) -> SendResult {
-        Self::count_send_error();
-        tracing::error!(address = %self.address, datagram_bytes = self.datagram, "one-way UDP: {what}");
-        SendResult::Fatal(TransportError::Config(format!(
-            "udp {}: {what}",
-            self.address
-        )))
+fn misfit(address: &str, what: &str) -> SendResult {
+    UdpTransport::count_send_error();
+    tracing::error!(address, "one-way UDP: {what}");
+    SendResult::Fatal(TransportError::Config(format!("udp {address}: {what}")))
+}
+
+/// Count and log a message the socket didn't take whole.
+fn not_sent(address: &str, error: &io::Error) -> SendResult {
+    if is_too_long(error) {
+        return misfit(address, "datagram_bytes is over what the path takes");
     }
+    tracing::warn!(address, error = %error, "one-way UDP can't send");
+    UdpTransport::count_backpressured();
+    SendResult::Backpressured
 }
 
 impl Packets {
@@ -543,7 +539,11 @@ impl Task {
             self.wait_to_send(number, waiting);
         }
         drop(sent);
-        // A caller that went away has no use for the answer.
+        // Counted here, since a caller that went away counts nothing.
+        let result = result.map_or_else(
+            |error| not_sent(&self.setup.address, &error),
+            |()| SendResult::Ok,
+        );
         let _ = job.done.send(result);
     }
 
@@ -855,7 +855,7 @@ mod tests {
         .unwrap();
         let capture = Capture::default();
         let recording = metrics::set_default_local_recorder(&capture);
-        std::assert_matches!(sender.misfit("too long"), SendResult::Fatal(_));
+        std::assert_matches!(misfit(&sender.address, "too long"), SendResult::Fatal(_));
         assert_eq!(counted(&capture), (1, 0));
         // No task takes the message.
         let link = Link {
@@ -866,6 +866,29 @@ mod tests {
         let sent = sender.send_message(&link, vec![b"a".to_vec()]).await;
         std::assert_matches!(sent, SendResult::Fatal(TransportError::Closed));
         assert_eq!(counted(&capture), (2, 0));
+        // The caller of one that fails gives up while it waits for its turn.
+        let mut task = Task::new(
+            Setup {
+                address: "255.255.255.255:9".into(),
+                ..sender.setup.clone()
+            },
+            mpsc::channel(1).1,
+            CancellationToken::new(),
+        );
+        task.pace.next = Instant::now() + Duration::from_millis(50);
+        let (done, answer) = oneshot::channel();
+        let job = Job {
+            packets: Packets {
+                size: 100,
+                data: vec![0; 100],
+                repair: Vec::new(),
+            },
+            count: 1,
+            sent: Arc::clone(&sender.sent).lock_owned().await,
+            done,
+        };
+        tokio::join!(biased; task.take(job), async { drop(answer) });
+        assert_eq!(counted(&capture), (2, 1));
         drop(recording);
     }
 

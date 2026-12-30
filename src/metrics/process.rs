@@ -81,6 +81,11 @@ impl ProcessMetrics {
             "Number of open file descriptors"
         );
         metrics::describe_gauge!(
+            "process_max_fds",
+            Unit::Count,
+            "Most file descriptors the process may open"
+        );
+        metrics::describe_gauge!(
             "process_start_time_seconds",
             Unit::Seconds,
             "Start time of the process since unix epoch in seconds"
@@ -129,6 +134,10 @@ impl ProcessMetrics {
             {
                 if let Ok(fds) = count_open_fds() {
                     metrics::gauge!("process_open_fds").set(fds as f64);
+                }
+                let limits = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+                if let Some(most) = limits.current {
+                    metrics::gauge!("process_max_fds").set(most as f64);
                 }
             }
 
@@ -230,7 +239,8 @@ mod tests {
         );
         if cfg!(target_os = "linux") {
             assert!(
-                has("process_open_fds", MetricKind::Gauge, Unit::Count),
+                has("process_open_fds", MetricKind::Gauge, Unit::Count)
+                    && has("process_max_fds", MetricKind::Gauge, Unit::Count),
                 "{found:?}"
             );
         }

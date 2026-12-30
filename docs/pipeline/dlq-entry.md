@@ -38,7 +38,7 @@ A file and an HTTP backend keep every payload whole. Kafka takes no entry over i
 | Kafka alone | The cut entry |
 | Kafka with a file or HTTP backend, in any mode | The whole entry in the other backend, and the cut one in Kafka if the broker takes it |
 
-In a cascade the whole entry goes to the next backend first. Once that holds it, a cut one the broker never acks is no loss and isn't handed on. When no other backend takes the entry, the cut one in Kafka is all that is kept. The write succeeds with a WARN if Kafka takes it, and fails if not.
+In a cascade the whole entry goes to the next backend first. Once that holds it, a cut one the broker never acks is no loss and isn't handed on. When no other backend takes the entry, the cut one in Kafka is all that is kept. The write succeeds with a WARN if Kafka takes it, `write_confirmed` included, and fails if not. A caller that holds its source until the whole record is safe sets `max_payload_bytes: null`: the write then fails while the other backend is down, and the caller tries again. That needs the other backend to have started: with Kafka alone a record too large for it is refused for good, so alert on `dlq_backend_start_failures_total`.
 
 A number in `max_payload_bytes` cuts a longer payload to that length on every backend instead, and `null` cuts none. A cut entry has `"truncated": true` and `"original_bytes"`, its length before the cut. Each cut counts in `dlq_payload_truncated_total`, so an entry cut again for a retry counts again.
 

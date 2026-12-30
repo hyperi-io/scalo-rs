@@ -11,7 +11,8 @@ Linux is scalo's core platform: the DFE services run there, and every feature do
 | Spool lock | an OS lock on the directory and its lock files, dropped with a dead process | the same | an OS lock on the lock files |
 | Spool directory mode | `0700` | `0700` | the folder's ACL |
 | `disk_aware` free space | `statvfs` | `statvfs` | `GetDiskFreeSpaceExW` |
-| Process metrics | CPU, memory, start time, `process_open_fds` | CPU, memory, start time | CPU, memory, start time, `process_open_handles` |
+| Open-file limit at start | soft raised to hard, up to 1,048,576 | the same | - |
+| Process metrics | CPU, memory, start time, `process_open_fds` and `_max_fds` | CPU, memory, start time | CPU, memory, start time, `process_open_handles` |
 | Container metrics | cgroup v1 and v2 | - | - |
 | `version_check` instance id | the Kubernetes CA, `/etc/machine-id` or a stored id | a stored id | a stored id |
 | `RuntimePaths::run_dir` | `XDG_RUNTIME_DIR`, else the temp dir | the temp dir | the temp dir |
