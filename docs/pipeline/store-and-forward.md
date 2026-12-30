@@ -41,7 +41,7 @@ The sender's answer for a block decides where its records go:
 | nothing, because the sender can't take the record | goes to a `corrupt-*` folder too |
 | nothing, because its own filter picks a record for a dead-letter queue | stays and holds the queue |
 
-Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records before a rejected one are stored first, in order. Those behind it follow once it's set aside and wait while it holds the queue. If all of them are taken in smaller blocks, the block was too large. Later blocks are kept to the largest that went.
+Any other `Reject` holds the queue because a wrong credential or a bad proxy can look like one. The records before a rejected one are stored first, in order. Those behind it follow once it's set aside and wait while it holds the queue. If all of them are taken in smaller blocks, the block was too large. Later blocks are kept to half the size that was too large, or to the largest that went if that's more.
 
 After ten `RetryAfter`, `Backpressured`, `Fatal` or missing answers in a row, in any mix, a block goes again in halves. A sender that posts each record by itself stores those before a rejected one at every try, and this ends that. Once the whole block is stored, the next has its old size, unless slow answers or a size limit made it smaller.
 
