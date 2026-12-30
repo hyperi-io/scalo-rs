@@ -536,9 +536,10 @@ impl Dlq {
     /// disabled DLQ counts the entries in `dropped` and returns `Ok`, as
     /// `send` does.
     ///
-    /// With `max_payload_bytes` unset, `Ok` can mean that Kafka has only the
-    /// start of a payload too large for it, where no other backend took the
-    /// whole. Set it to `null` to get the error instead.
+    /// A payload Kafka takes only the start of has to be whole in another backend,
+    /// so the write fails while none can take it, before any of `entries` is
+    /// written to Kafka. `Ok` means the start alone in one case: an HTTP backend
+    /// is the one beside Kafka, and it answers 413 to the entry by itself.
     ///
     /// # Errors
     ///
@@ -996,6 +997,14 @@ fn count_fallthrough(fell: Fallthrough, to: &'static str, count: usize) {
     .increment(count as u64);
 }
 
+/// No backend but Kafka, which takes only the start of these, has room for
+/// `count` entries now.
+fn no_whole_copy(count: usize, cause: &DlqError) -> DlqError {
+    DlqError::AllBackendsFailed(format!(
+        "{count} entries are too large for Kafka and no other backend took them: {cause}"
+    ))
+}
+
 /// Drain task -- owns the backends and implements cascade / fan-out
 /// dispatch. Lives inside the actor task spawned by `BackgroundSink`.
 struct DlqDrain {
@@ -1095,17 +1104,70 @@ impl DlqDrain {
         }
     }
 
-    /// Each entry goes to the first backend that takes it. What the broker
-    /// refused or never acked since the last write then goes on to the
-    /// backends after Kafka.
-    async fn write_cascade(&mut self, batch: Vec<DlqEntry>) -> Result<(), DrainError> {
-        let first = self.backends.first();
-        let (over, fit): (Vec<DlqEntry>, Vec<DlqEntry>) = batch
-            .into_iter()
-            .partition(|entry| first.is_some_and(|first| first.cuts(entry)));
-        let (mut lost, mut last_err) = self.cascade(0, &fit, None).await;
+    /// Keep each of `over`, which the first backend takes only the start of, whole
+    /// in another one, and queue the starts beside them. An entry the only other
+    /// backend finds too large by itself is kept as its start.
+    async fn keep_whole(&mut self, over: &[DlqEntry]) -> Result<(), DlqError> {
+        #[cfg(feature = "dlq-http")]
+        if let [first, DlqBackend::Http(http)] = self.backends.as_mut_slice() {
+            let (refused, sent) = http.send_passing_over(over).await;
+            let left = over.len().saturating_sub(http.sent_before_failure());
+            sent.map_err(|e| no_whole_copy(left, &e))?;
+            if refused.is_empty() {
+                first.send_copies(over);
+                return Ok(());
+            }
+            warn!(
+                backend = first.name(),
+                count = refused.len(),
+                "the DLQ endpoint takes no dead letter this large; this backend keeps the start of each"
+            );
+            for entry in over.chunks(1) {
+                if refused.contains(&entry[0]) {
+                    first.send_batch(entry).await?;
+                } else {
+                    first.send_copies(entry);
+                }
+            }
+            return Ok(());
+        }
+        let mut left = over.len();
+        let mut last_err = None;
+        if self.mode == DlqMode::FanOut {
+            for backend in self.backends.iter_mut().skip(1) {
+                match backend.send_batch(over).await {
+                    Ok(()) => left = 0,
+                    Err(e) => {
+                        warn!(backend = backend.name(), error = %e, "DLQ backend failed in fan-out");
+                        last_err = Some(e);
+                    }
+                }
+            }
+        } else {
+            (left, last_err) = self.cascade(1, over, None).await;
+        }
+        match last_err {
+            Some(e) if left > 0 => Err(no_whole_copy(left, &e)),
+            _ => {
+                if let Some(first) = self.backends.first() {
+                    first.send_copies(over);
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Each entry goes to the first backend that takes it, those `over` what the
+    /// first one takes whole to the others first. What the broker refused or never
+    /// acked since the last write then goes on to the backends after Kafka.
+    async fn write_cascade(
+        &mut self,
+        fit: &[DlqEntry],
+        over: &[DlqEntry],
+    ) -> Result<(), DrainError> {
+        let (mut lost, mut last_err) = self.cascade(0, fit, None).await;
         if !over.is_empty() {
-            let (left, err) = self.write_over(&over).await;
+            let (left, err) = self.write_over(over).await;
             lost += left;
             last_err = last_err.or(err);
         }
@@ -1231,7 +1293,7 @@ impl SinkDrain<Queued> for DlqDrain {
             return Ok(());
         }
         // The room comes back once the write is over.
-        let (batch, _room): (Vec<DlqEntry>, Vec<_>) =
+        let (mut batch, _room): (Vec<DlqEntry>, Vec<_>) =
             batch.into_iter().map(|q| (q.entry, q.room)).unzip();
         // The actor discards an unconfirmed batch that fails.
         #[cfg(feature = "dlq-http")]
@@ -1246,11 +1308,26 @@ impl SinkDrain<Queued> for DlqDrain {
             let unsent = batch.len().saturating_sub(http.sent_before_failure());
             return self.settle_http_alone(refused, sent, unsent);
         }
-        match self.mode {
-            DlqMode::Cascade | DlqMode::FileOnly | DlqMode::KafkaOnly => {
-                self.write_cascade(batch).await
+        let is_fan_out = self.mode == DlqMode::FanOut;
+        let mut over = Vec::new();
+        // An unconfirmed fan-out gives each backend the batch as it is.
+        if let Some(first) = self.backends.first()
+            && (self.confirming || !is_fan_out)
+        {
+            over.extend(batch.extract_if(.., |entry| first.cuts(entry)));
+        }
+        if self.confirming && !over.is_empty() {
+            let kept = self.keep_whole(&over).await;
+            kept.map_err(|e| DrainError::Backend(Box::new(e)))?;
+            if batch.is_empty() {
+                return Ok(());
             }
-            DlqMode::FanOut => self.write_fan_out(&batch).await,
+            over.clear();
+        }
+        if is_fan_out {
+            self.write_fan_out(&batch).await
+        } else {
+            self.write_cascade(&batch, &over).await
         }
     }
 
@@ -2399,6 +2476,66 @@ mod tests {
                 assert_eq!(written.is_ok(), held, "{status}: {written:?}");
                 let (_, body) = request.await.expect("one request");
                 assert!(body.len() > 600_000, "{status}: {} bytes", body.len());
+            }
+        }
+
+        /// With no broker to hold a start, a confirmed write of large entries is
+        /// `Ok` only once another backend has each of them whole.
+        #[tokio::test]
+        async fn a_confirmed_write_needs_each_large_entry_whole_somewhere() {
+            const FITS: usize = 600_000;
+            const TOO_LARGE: usize = 900_000;
+            let large = |len| DlqEntry::new("svc", "err", vec![b'x'; len]);
+            // Whether a file backend that takes nothing is there too, what is written, and
+            // whether it is held.
+            let cases = [
+                (DlqMode::KafkaOnly, false, vec![FITS, FITS], true),
+                (DlqMode::KafkaOnly, false, vec![TOO_LARGE], false),
+                (DlqMode::KafkaOnly, false, vec![TOO_LARGE, FITS], false),
+                (DlqMode::FanOut, false, vec![TOO_LARGE, FITS], false),
+                (DlqMode::Cascade, true, vec![FITS], true),
+                (DlqMode::FanOut, true, vec![FITS], true),
+                (DlqMode::Cascade, true, vec![TOO_LARGE], false),
+                (DlqMode::FanOut, true, vec![TOO_LARGE], false),
+            ];
+            for (mode, has_file, sizes, is_held) in cases {
+                let case = format!("{mode:?} file={has_file} {sizes:?}");
+                let (endpoint, received, _) = crate::dlq::http::limited(700_000).await;
+                let dir = tempfile::tempdir().expect("tempdir");
+                let mut config = DlqConfig {
+                    mode,
+                    max_payload_bytes: None,
+                    http: crate::dlq::HttpDlqConfig {
+                        enabled: true,
+                        endpoint,
+                        ..crate::dlq::HttpDlqConfig::default()
+                    },
+                    ..kafka_only(300)
+                };
+                config.file.enabled = has_file;
+                config.file.path = dir.path().to_path_buf();
+                let dlq = Dlq::spawn(
+                    &config,
+                    "svc",
+                    Some(&unreachable_broker()),
+                    CancellationToken::new(),
+                )
+                .expect("spawn");
+                if has_file {
+                    std::fs::remove_dir_all(dir.path().join("svc")).expect("take the folder away");
+                }
+                let entries = sizes.iter().map(|len| large(*len)).collect();
+                let written = dlq.write_confirmed(entries).await;
+                assert_eq!(written.is_ok(), is_held, "{case}: {written:?}");
+                assert_eq!(dlq.dropped(), 0, "{case}: the caller has them");
+                let fit = sizes.iter().filter(|len| **len == FITS).count();
+                let body = received.lock().expect("the bodies").clone();
+                let lines = body.split(|b| *b == b'\n').filter(|line| line.len() > FITS);
+                assert_eq!(lines.count(), fit, "{case}: whole at the endpoint");
+                if has_file && !is_held {
+                    let error = written.expect_err("not held").to_string();
+                    assert!(error.contains("too large for Kafka"), "{case}: {error}");
+                }
             }
         }
 

@@ -708,45 +708,166 @@ async fn cascade_lands_what_the_broker_refuses_for_its_size_in_the_file() {
     assert_eq!(read_reasons_async(&bootstrap, topic).await, ["kafka"]);
 }
 
-/// Kafka holds the start of a payload its producer can't take whole once the
-/// file backend is down, and a confirmed write says `Ok`. With no cap it fails,
-/// so the caller keeps the record.
+/// The entries a DLQ topic got since `before` of them, by reason, and whether each
+/// was cut. A cut one has to be the start of [`oversize_entry`]'s payload.
+async fn landed(bootstrap: &str, topic: &str, before: usize) -> Vec<(String, bool)> {
+    let (bootstrap, topic) = (bootstrap.to_string(), topic.to_string());
+    let entries = tokio::task::spawn_blocking(move || read_entries(&bootstrap, &topic));
+    let entries = entries.await.expect("verify task");
+    let mut landed: Vec<_> = entries[before..]
+        .iter()
+        .map(|entry| {
+            let entry: DlqEntry = serde_json::from_value(entry.clone()).expect("a DLQ entry");
+            let whole = oversize_entry("").payload;
+            let is_start = !entry.payload.is_empty() && whole.starts_with(&entry.payload);
+            assert!(!entry.truncated || is_start, "{} is no start", entry.reason);
+            (entry.reason, entry.truncated)
+        })
+        .collect();
+    landed.sort_unstable();
+    landed
+}
+
+/// A confirmed write with a payload Kafka takes only the start of fails while the
+/// file backend is down, and gives Kafka none of the batch. An unconfirmed one
+/// keeps the start. Once the file is back, a second try lands each entry once.
 #[tokio::test]
-async fn a_confirmed_write_keeps_a_cut_copy_only_where_a_cap_lets_it() {
+async fn a_confirmed_write_waits_for_a_whole_copy() {
     if !require_docker() {
         return;
     }
     let bootstrap = shared_broker().await;
     let mut kafka = kafka_config(&bootstrap);
     kafka.sizing.producer.message_max_bytes = Some(200_000);
-    for mode in [DlqMode::Cascade, DlqMode::FanOut] {
-        for (cap, on_kafka) in [(None, 1), (Some(usize::MAX), 0)] {
-            let topic = scalo_testkit::unique("dlq.cut");
-            create_warm_topic(&bootstrap, &topic).await;
-            let warmed = read_reasons_async(&bootstrap, &topic).await.len();
-            let dir = tempfile::tempdir().expect("tempdir");
-            let config = DlqConfig {
-                max_payload_bytes: cap,
-                ..long_ack_wait(dlq_config(mode, &topic, Some(dir.path())))
-            };
-            let dlq = spawn_dlq(&config, &kafka);
-            dlq.write_confirmed(vec![oversize_entry("whole")])
-                .await
-                .expect("the file backend holds it whole");
-            assert_eq!(file_reasons(dir.path()), ["whole"], "{mode:?}, {cap:?}");
-            let before = read_reasons_async(&bootstrap, &topic).await.len();
-            assert_eq!(before, warmed + on_kafka, "{mode:?}, {cap:?}");
+    let small = |cut| ("small".to_string(), cut);
+    let large = |cut| ("large".to_string(), cut);
+    for (mode, in_file) in [
+        (DlqMode::Cascade, &["large"][..]),
+        (DlqMode::FanOut, &["large", "small"]),
+    ] {
+        let topic = scalo_testkit::unique("dlq.whole");
+        create_warm_topic(&bootstrap, &topic).await;
+        let warmed = read_reasons_async(&bootstrap, &topic).await.len();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = long_ack_wait(dlq_config(mode, &topic, Some(dir.path())));
+        let dlq = spawn_dlq(&config, &kafka);
+        dlq.write_confirmed(vec![entry("first")])
+            .await
+            .expect("both backends work");
+        break_file_backend(dir.path());
+        let before = read_reasons_async(&bootstrap, &topic).await.len();
+        assert_eq!(before, warmed + 1, "{mode:?}");
 
-            break_file_backend(dir.path());
-            let written = dlq.write_confirmed(vec![oversize_entry("cut")]).await;
-            assert_eq!(
-                written.is_ok(),
-                cap.is_none(),
-                "{mode:?}, {cap:?}: {written:?}"
-            );
-            let after = read_reasons_async(&bootstrap, &topic).await.len();
-            assert_eq!(after, before + on_kafka, "{mode:?}, {cap:?}");
+        let batch = || vec![entry("small"), oversize_entry("large")];
+        for _ in 0..2 {
+            let written = dlq.write_confirmed(batch()).await;
+            std::assert_matches!(written, Err(DlqError::File(_)), "{mode:?}");
         }
+        let got = landed(&bootstrap, &topic, before).await;
+        assert_eq!(got, [], "{mode:?}: no part of a failed write");
+
+        std::fs::remove_file(dir.path().join("svc")).expect("take the file away");
+        std::fs::create_dir(dir.path().join("svc")).expect("put the folder back");
+        // The file writer opens its file again after a wait.
+        let kept = async {
+            while dlq.write_confirmed(batch()).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let kept = tokio::time::timeout(Duration::from_secs(30), kept).await;
+        kept.expect("the file holds it whole");
+        let got = landed(&bootstrap, &topic, before).await;
+        assert_eq!(got, [large(true), small(false)], "{mode:?}");
+        let mut reasons = file_reasons(dir.path());
+        reasons.sort_unstable();
+        assert_eq!(reasons, in_file, "{mode:?}");
+        let entries = common::dlq_file_lines(dir.path(), "svc");
+        let mut entries = entries
+            .iter()
+            .map(|line| serde_json::from_str::<DlqEntry>(line).expect("a DLQ entry"));
+        let kept = entries.find(|entry| entry.reason == "large");
+        let whole = oversize_entry("").payload;
+        assert!(
+            kept.expect("in the file").payload == whole,
+            "{mode:?}: not whole"
+        );
+
+        break_file_backend(dir.path());
+        dlq.send_batch(batch()).await.expect("queued");
+        dlq.flush().await.expect("Kafka holds the start");
+        let got = landed(&bootstrap, &topic, before + 2).await;
+        assert_eq!(got, [large(true), small(false)], "{mode:?} unconfirmed");
+        assert_eq!(dlq.dropped(), 0, "{mode:?}");
+
+        let topic = scalo_testkit::unique("dlq.uncut");
+        create_warm_topic(&bootstrap, &topic).await;
+        let warmed = read_reasons_async(&bootstrap, &topic).await.len();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = long_ack_wait(dlq_config(mode, &topic, Some(dir.path())));
+        config.max_payload_bytes = Some(usize::MAX);
+        let dlq = spawn_dlq(&config, &kafka);
+        let written = dlq.write_confirmed(batch()).await;
+        written.expect("the file holds it whole");
+        let got = landed(&bootstrap, &topic, warmed).await;
+        assert_eq!(got, [small(false)], "{mode:?}: nothing is cut");
+    }
+}
+
+/// Where the one other backend is an endpoint that never takes an entry that
+/// large, a confirmed write keeps its start in Kafka. One that fails for another
+/// reason fails the write.
+#[cfg(feature = "dlq-http")]
+#[tokio::test]
+async fn an_entry_the_endpoint_never_takes_is_kept_as_its_start() {
+    use axum::http::StatusCode;
+    use std::sync::atomic::AtomicBool;
+
+    if !require_docker() {
+        return;
+    }
+    let bootstrap = shared_broker().await;
+    let mut kafka = kafka_config(&bootstrap);
+    kafka.sizing.producer.message_max_bytes = Some(200_000);
+    let is_up = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&is_up);
+    let answer = move |body: bytes::Bytes| {
+        let is_up = seen.load(Ordering::Acquire);
+        async move {
+            match body.len() {
+                _ if !is_up => StatusCode::SERVICE_UNAVAILABLE,
+                0..100_000 => StatusCode::OK,
+                _ => StatusCode::PAYLOAD_TOO_LARGE,
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a port");
+    let endpoint = format!("http://{}/dlq", listener.local_addr().expect("its address"));
+    let app = axum::Router::new()
+        .fallback(answer)
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    for mode in [DlqMode::Cascade, DlqMode::FanOut] {
+        let topic = scalo_testkit::unique("dlq.start");
+        create_warm_topic(&bootstrap, &topic).await;
+        let warmed = read_reasons_async(&bootstrap, &topic).await.len();
+        let mut config = long_ack_wait(dlq_config(mode, &topic, None));
+        config.http.enabled = true;
+        config.http.endpoint = endpoint.clone();
+        let dlq = spawn_dlq(&config, &kafka);
+        let batch = || vec![entry("small"), oversize_entry("large")];
+
+        is_up.store(false, Ordering::Release);
+        let written = dlq.write_confirmed(batch()).await;
+        std::assert_matches!(written, Err(DlqError::File(_)), "{mode:?}");
+        assert_eq!(landed(&bootstrap, &topic, warmed).await, [], "{mode:?}");
+
+        is_up.store(true, Ordering::Release);
+        dlq.write_confirmed(batch()).await.expect("Kafka holds it");
+        let got = landed(&bootstrap, &topic, warmed).await;
+        let want = [("large".to_string(), true), ("small".to_string(), false)];
+        assert_eq!(got, want, "{mode:?}");
     }
 }
 
