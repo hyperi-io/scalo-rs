@@ -56,7 +56,7 @@ impl std::fmt::Display for PipeToken {
 }
 
 /// Configuration for pipe transport.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PipeTransportConfig {
     /// Receive timeout in milliseconds (0 = block until data). Default: 100.
     #[serde(default = "default_recv_timeout_ms")]

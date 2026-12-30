@@ -215,7 +215,7 @@ pub use in_flight::{ByteHold, ByteSource, BytesKind, InFlight, InFlightBudget, N
 pub use link::LinkFault;
 pub use listener::{GUARDED_RECV_BUFFER_BYTES, Listening, bind_tcp, check_listen};
 pub use resolver::ConnectResolver;
-pub use routed::RoutedSender;
+pub use routed::{RetiredRoutes, RoutedSender};
 pub use traits::{
     CommitToken, FromCascade, HealthcheckConfig, RecvBatch, RecvLimits, Transport, TransportBase,
     TransportReceiver, TransportSender, boot_healthcheck,

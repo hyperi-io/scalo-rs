@@ -117,6 +117,23 @@ routes.insert("a".into(), AnySender::Memory(/* ... */));
 let sender = RoutedSender::new(routes, Some(default_sender));
 ```
 
+### Changing the routes
+
+`reload` takes the whole new set of route configs and returns a second `RoutedSender` with the routes it no longer uses. Swap it in where the first one is, drop the first, then close the retired routes:
+
+```rust,ignore
+let (next, retired) = sender.load().reload(routes, default).await?;
+drop(sender.swap(Arc::new(next)));          // an ArcSwap<RoutedSender>
+retired.close(Instant::now() + Duration::from_secs(30)).await?;
+```
+
+- A route whose config is unchanged keeps its sender, its connections and what it has in flight.
+- New and changed routes are built first. If one fails, the error comes back and the old sender carries on.
+- A changed route that listens or spools can't be built at the address or `spool_path` the old one still holds. Change that key too.
+- A sender reloads once. After that, reload the one that replaced it.
+- `close` waits for the sends still using a retired route, up to the deadline. Don't call `close` on the old sender, because the new one shares its senders.
+- A sender handed to `RoutedSender::new` has no config to compare, so a reload always retires it.
+
 ---
 
 The send forms beyond a plain `send` are in [routing-sends.md](routing-sends.md): named destinations with a separate wire key, fan-out to several destinations, and batches.
