@@ -115,7 +115,7 @@ test:
       features: *off_linux
       mode: clippy
   # A release runs the full tier: every real-broker and OpenBao test and the
-  # docker builds. tests/TESTING.md says which tests are which.
+  # docker builds. crates/scalo/tests/TESTING.md says which tests are which.
   full:
     required_for_release: true
 build:
@@ -147,10 +147,10 @@ release:
 bench:
   version: 1
   profile: bench
-  fixtures: benches/instr/fixtures
+  fixtures: crates/scalo-bench/benches/instr/fixtures
   sources:
     - kind: gungraun
-      package: scalo
+      package: scalo-bench
       target: instr
-      # The instr target's required-features, as Cargo.toml declares them.
+      # The instr target's required-features, as crates/scalo-bench/Cargo.toml declares them.
       features: [transport-memory, transport-grpc, compression, dlq, tiered-sink, sink-stack]

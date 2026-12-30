@@ -51,4 +51,4 @@ An error names the endpoint as scheme, host and path, never its query or userinf
 
 - [auth.md](auth.md) -- exchanges, placements and the response contract
 - [http-client.md](http-client.md) -- the retry loop and the `RequestSigner` hook
-- Source: [../../src/auth/](../../src/auth/)
+- Source: [../../crates/scalo/src/sub/auth/](../../crates/scalo/src/sub/auth/)

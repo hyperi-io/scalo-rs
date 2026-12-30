@@ -140,7 +140,7 @@ A gRPC sender's deadline shortens the hold, and `self_regulation.hop_depth` sets
 - `transport_message_too_large_total{transport="otlp"}` counts requests over a limit. Its `reason` is `body_bytes`, `entries` or `in_flight_bytes`.
 - A body cut off part way is answered to be sent again. One that ends cleanly with half a gRPC message in it is rejected.
 - JSON with a metric that has no data is rejected, and so is an exemplar with no value or a point with none, unless its flags say none was recorded. That is how `"asDouble": "NaN"` reads.
-- A body that nests more than 100 messages in protobuf, or past the [JSON limit](../../src/parse_guard.rs), is rejected.
+- A body that nests more than 100 messages in protobuf, or past the [JSON limit](../../crates/scalo/src/sub/parse_guard/mod.rs), is rejected.
 
 ---
 
@@ -150,4 +150,4 @@ A gRPC sender's deadline shortens the hold, and `self_regulation.hop_depth` sets
 - `tls` is the `ServerTlsConfig` every listener reads ([../api/tls.md](../api/tls.md)). A production listener off loopback without it fails the build, unless `allow_insecure_transport` is set.
 - An app that receives OTLP returns its address from `ServiceApp::otlp_listeners`, so it doesn't take in its own telemetry.
 
-Source: [../../src/transport/otlp/receive/](../../src/transport/otlp/receive/), [../../src/transport/in_flight.rs](../../src/transport/in_flight.rs).
+Source: [../../crates/scalo/src/sub/transport/otlp/receive/](../../crates/scalo/src/sub/transport/otlp/receive/), [../../crates/scalo/src/sub/transport/in_flight.rs](../../crates/scalo/src/sub/transport/in_flight.rs).

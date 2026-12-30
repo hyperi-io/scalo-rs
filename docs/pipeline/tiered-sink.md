@@ -95,7 +95,7 @@ stateDiagram-v2
 
 Hooks into the global `HealthRegistry` (when `health` feature is on) so `/readyz` reports the sink as Degraded (HalfOpen) or Unhealthy (Open). An open circuit fails `/readyz`, though the sink still takes records to disk. To keep a pod in its Service through the outage, name `circuit_breaker` under [`health.report_only`](../core-pillars/health.md#report-only-components).
 
-See [`../../src/tiered_sink/circuit.rs`](../../src/tiered_sink/circuit.rs).
+See [`../../crates/scalo/src/sub/tiered_sink/circuit.rs`](../../crates/scalo/src/sub/tiered_sink/circuit.rs).
 
 ---
 
@@ -215,14 +215,14 @@ Drop cancels the same token, so all three background tasks exit even if the cons
 - [../feature-flags.md](../feature-flags.md) -- `tiered-sink`
 - [../auto-wiring.md](../auto-wiring.md)
 - [../architecture.md](../architecture.md)
-- [`../../src/tiered_sink/mod.rs`](../../src/tiered_sink/mod.rs)
-- [`../../src/tiered_sink/tiered.rs`](../../src/tiered_sink/tiered.rs)
-- [`../../src/tiered_sink/circuit.rs`](../../src/tiered_sink/circuit.rs)
-- [`../../src/tiered_sink/error.rs`](../../src/tiered_sink/error.rs)
-- [`../../src/tiered_sink/drainer.rs`](../../src/tiered_sink/drainer.rs)
-- [`../../src/tiered_sink/acks.rs`](../../src/tiered_sink/acks.rs) -- pieces waiting on a sync or the drain
+- [`../../crates/scalo/src/sub/tiered_sink/mod.rs`](../../crates/scalo/src/sub/tiered_sink/mod.rs)
+- [`../../crates/scalo/src/sub/tiered_sink/tiered.rs`](../../crates/scalo/src/sub/tiered_sink/tiered.rs)
+- [`../../crates/scalo/src/sub/tiered_sink/circuit.rs`](../../crates/scalo/src/sub/tiered_sink/circuit.rs)
+- [`../../crates/scalo/src/sub/tiered_sink/error.rs`](../../crates/scalo/src/sub/tiered_sink/error.rs)
+- [`../../crates/scalo/src/sub/tiered_sink/drainer.rs`](../../crates/scalo/src/sub/tiered_sink/drainer.rs)
+- [`../../crates/scalo/src/sub/tiered_sink/acks.rs`](../../crates/scalo/src/sub/tiered_sink/acks.rs) -- pieces waiting on a sync or the drain
 - [../compression.md](../compression.md) -- the `compression` key and its codecs
-- [`../../src/tiered_sink/config.rs`](../../src/tiered_sink/config.rs)
+- [`../../crates/scalo/src/sub/tiered_sink/config.rs`](../../crates/scalo/src/sub/tiered_sink/config.rs)
 
 ---
 

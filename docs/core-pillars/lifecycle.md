@@ -131,4 +131,4 @@ edit.
 - [health.md](health.md) -- why `Degraded` is ready and `Unhealthy` is not
 - [config-reload.md](config-reload.md) -- the reloader and `ConfigWatch` the gate shares
 - [metrics-manifest.md](metrics-manifest.md) -- the manifest that lists `pipeline_idle` and `pipeline_ready`
-- Source: [`src/lifecycle/mod.rs`](../../src/lifecycle/mod.rs)
+- Source: [`crates/scalo/src/sub/lifecycle/mod.rs`](../../crates/scalo/src/sub/lifecycle/mod.rs)

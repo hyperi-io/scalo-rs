@@ -71,10 +71,11 @@ API. Check its own docs for what it supports.
 
 | Path | What it holds |
 | ------ | --------------- |
-| `src/<module>/` | One directory per module, gated by the feature of the same name |
+| `crates/scalo/` | The published crate. `src/sub/<module>/` holds one directory per module, gated by the feature of the same name |
+| `crates/scalo-testkit/` | Test helpers that need none of scalo, never published |
 | `docs/core-pillars/` | config, logging, metrics, health, tracing, shutdown, lifecycle |
 | `docs/pipeline/` | spool, DLQ, tiered sink, worker pool, batch engine, scaling |
-| `benches/` | Criterion benches -- config, logger, engine, strmatch, auth, loadgen |
+| `crates/scalo-bench/` | The benches, never published -- config, logger, engine, strmatch, auth, loadgen |
 | `docs/architecture.md` | Layering and the crate dependency graph |
 
 ### Commands that prove a change

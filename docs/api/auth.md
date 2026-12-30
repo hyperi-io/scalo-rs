@@ -275,4 +275,4 @@ Both headers land on one request and cost one exchange.
 - [http-client.md](http-client.md) -- the retry loop and the `RequestSigner` hook
 - [secrets.md](secrets.md) -- where a resolved secret comes from
 - [../feature-flags.md](../feature-flags.md) -- `auth`
-- Source: [../../src/auth/](../../src/auth/)
+- Source: [../../crates/scalo/src/sub/auth/](../../crates/scalo/src/sub/auth/)

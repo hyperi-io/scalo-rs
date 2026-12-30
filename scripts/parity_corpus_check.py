@@ -23,49 +23,49 @@ import sys
 
 # Source paths and the corpus paths that mirror them, both matched by prefix.
 SHARED: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
-    (("src/rules/",), ("tests/fixtures/rules_corpus.json",)),
+    (("crates/scalo/src/sub/rules/",), ("crates/scalo/tests/fixtures/rules_corpus.json",)),
     (
-        ("src/expression/profile.rs", "src/transport/filter/classify.rs"),
-        ("tests/fixtures/cel_classifier_parity.json",),
+        ("crates/scalo/src/sub/expression/profile.rs", "crates/scalo/src/sub/transport/filter/classify.rs"),
+        ("crates/scalo/tests/fixtures/cel_classifier_parity.json",),
     ),
     (
         (
-            "src/deployment/contract.rs",
-            "src/deployment/contract_identity.rs",
-            "src/deployment/contract_schema.rs",
-            "src/deployment/capability.rs",
-            "src/deployment/native_deps.rs",
-            "src/deployment/keda.rs",
+            "crates/scalo/src/sub/deployment/contract.rs",
+            "crates/scalo/src/sub/deployment/contract_identity.rs",
+            "crates/scalo/src/sub/deployment/contract_schema.rs",
+            "crates/scalo/src/sub/deployment/capability.rs",
+            "crates/scalo/src/sub/deployment/native_deps.rs",
+            "crates/scalo/src/sub/deployment/keda.rs",
         ),
-        ("tests/fixtures/contract-parity/", "charts/scalo-service/schema/"),
+        ("crates/scalo/tests/fixtures/contract-parity/", "charts/scalo-service/schema/"),
     ),
     (
-        ("src/logger/masking.rs",),
+        ("crates/scalo/src/sub/logger/masking.rs",),
         (
-            "tests/fixtures/credential_masking_parity.json",
-            "tests/fixtures/json_log_fields_parity.json",
-            "tests/fixtures/json_log_line_cap.json",
+            "crates/scalo/tests/fixtures/credential_masking_parity.json",
+            "crates/scalo/tests/fixtures/json_log_fields_parity.json",
+            "crates/scalo/tests/fixtures/json_log_line_cap.json",
         ),
     ),
-    (("src/secrets/mod.rs",), ("tests/fixtures/secrets_cache_identity_parity.json",)),
-    (("src/secrets/crypto.rs",), ("tests/fixtures/secrets_cache_envelope.json",)),
+    (("crates/scalo/src/sub/secrets/mod.rs",), ("crates/scalo/tests/fixtures/secrets_cache_identity_parity.json",)),
+    (("crates/scalo/src/sub/secrets/crypto.rs",), ("crates/scalo/tests/fixtures/secrets_cache_envelope.json",)),
     (
-        ("src/config/mod.rs",),
+        ("crates/scalo/src/sub/config/mod.rs",),
         (
-            "tests/fixtures/env_typing_parity.json",
-            "tests/fixtures/env_layer_parity.json",
+            "crates/scalo/tests/fixtures/env_typing_parity.json",
+            "crates/scalo/tests/fixtures/env_layer_parity.json",
         ),
     ),
     (
-        ("src/logger/mod.rs",),
+        ("crates/scalo/src/sub/logger/mod.rs",),
         (
-            "tests/fixtures/json_log_line_parity.json",
-            "tests/fixtures/json_log_fields_parity.json",
+            "crates/scalo/tests/fixtures/json_log_line_parity.json",
+            "crates/scalo/tests/fixtures/json_log_fields_parity.json",
         ),
     ),
     (
-        ("src/secrets/vault.rs", "src/secrets/aws.rs", "src/secrets/error.rs"),
-        ("tests/fixtures/secrets_stale_parity.json",),
+        ("crates/scalo/src/sub/secrets/vault.rs", "crates/scalo/src/sub/secrets/aws.rs", "crates/scalo/src/sub/secrets/error.rs"),
+        ("crates/scalo/tests/fixtures/secrets_stale_parity.json",),
     ),
 )
 

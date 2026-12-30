@@ -1,0 +1,179 @@
+# Project:   scalo
+# File:      crates/scalo-bench/Cargo.toml
+# Purpose:   scalo's benches, never published
+# Language:  TOML
+#
+# License:   Apache-2.0
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "scalo-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+# Each turns on scalo's feature of the same name, and the ones here that it needs.
+[features]
+default = ["config", "logger"]
+auth = ["scalo/auth", "tls"]
+compression = ["scalo/compression"]
+concurrency = ["scalo/concurrency"]
+config = ["scalo/config"]
+dlq = ["scalo/dlq", "compression", "concurrency"]
+expression = ["scalo/expression"]
+http-server = ["scalo/http-server"]
+logger = ["scalo/logger"]
+memory = ["scalo/memory"]
+metrics = ["scalo/metrics", "concurrency", "logger"]
+rules = ["scalo/rules", "expression"]
+sink-stack = ["scalo/sink-stack", "memory", "transport"]
+tiered-sink = ["scalo/tiered-sink", "compression", "concurrency", "transport"]
+tls = ["scalo/tls"]
+transport = ["scalo/transport"]
+transport-grpc = ["scalo/transport-grpc", "tls", "transport"]
+transport-kafka = ["scalo/transport-kafka", "concurrency", "transport"]
+transport-memory = ["scalo/transport-memory", "transport"]
+transport-otlp = ["scalo/transport-otlp", "tls", "transport"]
+transport-test-support = ["scalo/transport-test-support", "memory", "transport"]
+worker = ["scalo/worker", "config", "metrics"]
+# Real brokers, which delivery_path reads back with a consumer of its own.
+testcontainers = ["scalo/testcontainers", "transport-kafka", "dep:rdkafka"]
+
+# Optional, since it needs librdkafka on the host. Linked as crates/scalo links it.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rdkafka = { workspace = true, features = ["dynamic-linking", "tokio"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rdkafka = { workspace = true, features = ["cmake-build", "ssl-vendored", "zstd", "libz", "tokio"], optional = true }
+
+[dev-dependencies]
+scalo.workspace = true
+bytes.workspace = true
+criterion = { version = ">=0.8.2, <0.9", features = ["html_reports"] }
+flate2.workspace = true
+libc.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+rayon.workspace = true
+rcgen = { workspace = true, features = ["aws_lc_rs"] }
+rustls.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+# Mergeable latency quantiles for delivery_path.
+sketches-ddsketch = ">=0.4.2, <0.5"
+sonic-rs.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+tokio-stream = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
+tonic.workspace = true
+zstd.workspace = true
+
+# Pins delivery_path to a CPU set and each otlp_wire process to one CPU, and reads otlp_wire's CPU clock.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rustix = { workspace = true, features = ["fs", "thread", "time"] }
+# The instr bench's arms, counted loop, teardown checks and Gungraun, which it re-exports.
+bench-harness = { git = "https://github.com/hyperi-io/bench-harness-rs", rev = "8dcd5f63d67975a5aae079e63bf6a4d4c174199c" }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "config_benchmark"
+harness = false
+required-features = ["config"]
+
+[[bench]]
+name = "logger_benchmark"
+harness = false
+required-features = ["logger"]
+
+[[bench]]
+name = "masking_benchmark"
+harness = false
+required-features = ["logger"]
+
+[[bench]]
+name = "topic_resolver_benchmark"
+harness = false
+required-features = ["transport-kafka"]
+
+[[bench]]
+name = "engine_benchmark"
+harness = false
+required-features = ["worker", "transport"]
+
+# docs/vector-baselining.md
+[[bench]]
+name = "baseline"
+harness = false
+required-features = ["transport"]
+
+[[bench]]
+name = "filter_benchmark"
+harness = false
+required-features = ["transport-memory"]
+
+[[bench]]
+name = "parse_guard"
+harness = false
+required-features = ["transport"]
+
+[[bench]]
+name = "concurrency_patterns"
+harness = false
+required-features = ["concurrency"]
+
+[[bench]]
+name = "contention"
+harness = false
+required-features = ["tiered-sink", "compression", "worker", "rules", "memory", "metrics", "transport"]
+
+# Gated by scripts/bench-gate.sh: no median over 5% slower than the saved baseline.
+[[bench]]
+name = "rules_benchmark"
+harness = false
+required-features = ["rules"]
+
+# The credential cache-hit path: a number for the record, not a CI gate.
+[[bench]]
+name = "auth_hit"
+harness = false
+required-features = ["auth"]
+
+# Delivery approaches on shaped senders, and with `testcontainers` + `transport-grpc` on real ones.
+[[bench]]
+name = "delivery_path"
+path = "benches/delivery_path/main.rs"
+harness = false
+required-features = ["transport-test-support"]
+
+[[bench]]
+name = "tiered_spill"
+path = "benches/tiered_spill/main.rs"
+harness = false
+required-features = ["tiered-sink", "metrics"]
+
+[[bench]]
+name = "tls_profiles"
+harness = false
+required-features = ["tls"]
+
+# OTLP against the native gRPC protocol: CPU and bytes at each end, a process each. Linux only.
+[[bench]]
+name = "otlp_wire"
+path = "benches/otlp_wire/main.rs"
+harness = false
+required-features = ["transport-grpc", "transport-otlp", "http-server"]
+
+# Instruction counts under Gungraun, Linux only: docs/performance.md.
+[[bench]]
+name = "instr"
+path = "benches/instr/main.rs"
+harness = false
+required-features = ["transport-memory", "transport-grpc", "compression", "dlq", "tiered-sink", "sink-stack"]

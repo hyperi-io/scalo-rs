@@ -29,12 +29,12 @@ The first line names the feature group that failed.
 
 ## Testing a build
 
-`examples/cpu_floor.rs` carries the check. Build it the way a release is built, then run it under `qemu-x86_64`:
+`crates/scalo/examples/cpu_floor.rs` carries the check. Build it the way a release is built, then run it under `qemu-x86_64`:
 
 ```sh
 env RUSTFLAGS="-C target-cpu=x86-64-v3 -C target-feature=+pclmulqdq" \
   CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-  cargo build --release --example cpu_floor
+  cargo build --release -p scalo --example cpu_floor
 qemu-x86_64 -cpu Westmere target/release/examples/cpu_floor   # refuses, exit 1
 qemu-x86_64 -cpu Haswell target/release/examples/cpu_floor    # cpu floor met
 ```

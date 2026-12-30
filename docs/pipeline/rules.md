@@ -100,7 +100,7 @@ A route filter table written with separate match types maps onto these:
 
 ### CEL Fast conditions
 
-A `when` grippo lowers runs over the record's JSON with no interpreter, `matches()` included when the profile sets `allow_regex`. One it refuses, such as `size()` or a comparison between two fields, compiles under the CEL Fast profile ([../../src/expression/profile.rs](../../src/expression/profile.rs)): the options' `profile`, or `expression.*` from the config cascade for `RuleSet::compile`. Either way each top-level name the condition reads comes from another top-level target's new value or from the record, as [Targets in order](#targets-in-order) says. `FieldSource::json` hands the record over, and a record that gives `None` matches no `when`. A condition that is not `true`, or fails to evaluate, does not match.
+A `when` grippo lowers runs over the record's JSON with no interpreter, `matches()` included when the profile sets `allow_regex`. One it refuses, such as `size()` or a comparison between two fields, compiles under the CEL Fast profile ([../../crates/scalo/src/sub/expression/profile.rs](../../crates/scalo/src/sub/expression/profile.rs)): the options' `profile`, or `expression.*` from the config cascade for `RuleSet::compile`. Either way each top-level name the condition reads comes from another top-level target's new value or from the record, as [Targets in order](#targets-in-order) says. `FieldSource::json` hands the record over, and a record that gives `None` matches no `when`. A condition that is not `true`, or fails to evaluate, does not match.
 
 The profile scanner reads the condition as cel's lexer does. A function name inside a string or bytes literal (quoted, triple-quoted or raw, with the `r`, `R`, `b`, `B`, `br`, `bR`, `Br` or `BR` prefix), a `//` comment or a backtick-quoted name is not a call, and whitespace or a comment between a name and its `(` still makes it one.
 
@@ -148,7 +148,7 @@ A location is such as `rules[2].match.value`, `targets[0]` or `lookups.aliases`.
 
 Warnings are reported once the set has no errors. Errors: a duplicate or malformed id, a row setting zero or several targets or one the set does not list, `match` beside `when`, a missing or stray operand, `regex` with the profile off, a pattern that does not compile, a lookup naming no table, an empty literal, a table over its bound, a CEL condition the profile rejects or that does not parse. Warnings: a row an earlier row of the same target always fires before, because the earlier row sets a literal and is unconditional, has the same test, or is a plain `exists` on the field the later row needs. `RuleSet::warnings()` keeps the warnings of a compiled set.
 
-`tests/fixtures/rules_corpus.json` pins findings, spans and outcomes, and is the parity fixture a scalo-py implementation is tested against.
+`crates/scalo/tests/fixtures/rules_corpus.json` pins findings, spans and outcomes, and is the parity fixture a scalo-py implementation is tested against.
 
 ---
 
@@ -235,11 +235,11 @@ List the section in the deployment contract's `hot_paths` ([Hot paths](../deploy
 
 ## Benchmarks
 
-`benches/rules_benchmark.rs` times evaluation over raw bytes: the first row, the twentieth row on one field, a two-target lookup and copy with and without the clamp, and a CEL condition. `scripts/bench-gate.sh` fails a change whose median for any of them is over 5% slower than a saved baseline:
+`crates/scalo-bench/benches/rules_benchmark.rs` times evaluation over raw bytes: the first row, the twentieth row on one field, a two-target lookup and copy with and without the clamp, and a CEL condition. `scripts/bench-gate.sh` fails a change whose median for any of them is over 5% slower than a saved baseline:
 
 ```bash
-git switch main       && cargo bench --features rules --bench rules_benchmark -- --save-baseline base
-git switch my-change  && cargo bench --features rules --bench rules_benchmark -- --baseline base
+git switch main       && cargo bench -p scalo-bench --features rules --bench rules_benchmark -- --save-baseline base
+git switch my-change  && cargo bench -p scalo-bench --features rules --bench rules_benchmark -- --baseline base
 scripts/bench-gate.sh
 ```
 
@@ -251,4 +251,4 @@ scripts/bench-gate.sh
 - [../transport/filter-engine.md](../transport/filter-engine.md) -- drop and DLQ filters on a transport
 - [../core-pillars/config-reload.md](../core-pillars/config-reload.md#hot-reload) -- `ConfigReloader` and `SharedConfig`
 - [../feature-flags.md](../feature-flags.md) -- `rules`, `expression`, `config-reload`
-- Source: [../../src/rules/mod.rs](../../src/rules/mod.rs)
+- Source: [../../crates/scalo/src/sub/rules/mod.rs](../../crates/scalo/src/sub/rules/mod.rs)

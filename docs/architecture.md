@@ -130,7 +130,7 @@ Two modules change how calls cross layer 3: `transport::filter` runs inside ever
 Some feature edges aren't visible from the layer names:
 
 - `worker-batch` depends on `worker-pool`, which depends on `metrics` and `config`.
-- `tiered-sink` doesn't enable `spool`. It runs its own queue from `src/yaque` through the crate-private `spool_codec` it shares with `spool`.
+- `tiered-sink` doesn't enable `spool`. It runs its own queue from `crates/scalo/src/sub/yaque` through the crate-private `spool_codec` it shares with `spool`.
 - `dlq` needs `concurrency` for the `BackgroundSink` actor that drains queued entries.
 - `transport-trace` and `transport-otlp` are the transport features that pull in OpenTelemetry. `transport-trace` takes the `opentelemetry` API crate alone, and `transport-otlp` the SDK and protos too.
 - `cli-service` pulls `cli`, `health`, `metrics`, `memory`, `scaling`, `shutdown`, `governor` and `lifecycle`, because the ServiceRuntime wires all of them. It pulls no transport, `sink-stack` or `worker-pool`, and an app that moves data declares the ones it uses.

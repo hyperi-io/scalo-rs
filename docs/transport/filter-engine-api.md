@@ -58,16 +58,16 @@ if !engine.has_inbound_filters() {
 
 Every transport backend builds the engine at construction time from its own config section's `filters_in` / `filters_out` plus the `transport.filter_tiers` gates, read through `TransportFilterTierConfig::from_cascade()`:
 
-- Kafka: [src/transport/kafka/mod.rs](../../src/transport/kafka/mod.rs)
-- gRPC: [src/transport/grpc/mod.rs](../../src/transport/grpc/mod.rs)
-- Memory: [src/transport/memory/mod.rs](../../src/transport/memory/mod.rs)
-- File: [src/transport/file.rs](../../src/transport/file.rs)
-- Pipe: [src/transport/pipe.rs](../../src/transport/pipe.rs)
-- HTTP: [src/transport/http.rs](../../src/transport/http.rs)
-- Syslog: [src/transport/syslog/mod.rs](../../src/transport/syslog/mod.rs)
-- OTLP: [src/transport/otlp/](../../src/transport/otlp/)
-- UDP: [src/transport/udp/](../../src/transport/udp/)
-- Signed files: [src/transport/signed_files/](../../src/transport/signed_files/)
+- Kafka: [crates/scalo/src/sub/transport/kafka/mod.rs](../../crates/scalo/src/sub/transport/kafka/mod.rs)
+- gRPC: [crates/scalo/src/sub/transport/grpc/mod.rs](../../crates/scalo/src/sub/transport/grpc/mod.rs)
+- Memory: [crates/scalo/src/sub/transport/memory/mod.rs](../../crates/scalo/src/sub/transport/memory/mod.rs)
+- File: [crates/scalo/src/sub/transport/file.rs](../../crates/scalo/src/sub/transport/file.rs)
+- Pipe: [crates/scalo/src/sub/transport/pipe.rs](../../crates/scalo/src/sub/transport/pipe.rs)
+- HTTP: [crates/scalo/src/sub/transport/http.rs](../../crates/scalo/src/sub/transport/http.rs)
+- Syslog: [crates/scalo/src/sub/transport/syslog/mod.rs](../../crates/scalo/src/sub/transport/syslog/mod.rs)
+- OTLP: [crates/scalo/src/sub/transport/otlp/](../../crates/scalo/src/sub/transport/otlp/)
+- UDP: [crates/scalo/src/sub/transport/udp/](../../crates/scalo/src/sub/transport/udp/)
+- Signed files: [crates/scalo/src/sub/transport/signed_files/](../../crates/scalo/src/sub/transport/signed_files/)
 
 `PipeTransport::new` returns the transport rather than a `Result`, so a rule that fails to compile cannot fail its constructor. The pipe starts unhealthy instead: `send` returns `SendResult::Fatal` and `recv` returns `TransportError::Config`, both carrying the compile error, until it is rebuilt with valid rules. `AnySender` and `AnyReceiver` fail construction on the same rule, as for every other backend.
 
@@ -78,5 +78,5 @@ The engine is a no-op when both filter vectors are empty -- there's no per-messa
 ## Tests and benchmarks
 
 - Unit tests in every file of the module (budget, classify, compiled, config, metrics, mod).
-- Integration tests in `tests/transport_filter.rs` -- round-trip, adversarial inputs, Unicode, 100-rule lists, MsgPack heuristic.
-- Benchmarks: `benches/filter_benchmark.rs` -- criterion groups covering the no-filter baseline, tier-1 `has`, `==`, `startsWith` and a dotted path, first-match-at-N, tier-2 compound, tier-3 regex.
+- Integration tests in `crates/scalo/tests/transport_filter.rs` -- round-trip, adversarial inputs, Unicode, 100-rule lists, MsgPack heuristic.
+- Benchmarks: `crates/scalo-bench/benches/filter_benchmark.rs` -- criterion groups covering the no-filter baseline, tier-1 `has`, `==`, `startsWith` and a dotted path, first-match-at-N, tier-2 compound, tier-3 regex.

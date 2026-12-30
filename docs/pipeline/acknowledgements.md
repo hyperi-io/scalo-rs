@@ -147,9 +147,9 @@ The release waits up to `sync_interval_ms` (500 ms) plus the flush. Declare the 
 - [batch-engine-run-loops.md](batch-engine-run-loops.md) -- the run loops
 - [dlq-delivery.md](dlq-delivery.md) -- the DLQ's `flush` barrier and confirmed writes
 - [../transport/README.md](../transport/README.md) -- `release` and the receive traits
-- [`../../src/worker/engine/pipeline.rs`](../../src/worker/engine/pipeline.rs)
-- [`../../src/transport/ack.rs`](../../src/transport/ack.rs)
-- [`../../src/transport/kafka/acks.rs`](../../src/transport/kafka/acks.rs)
+- [`../../crates/scalo/src/sub/worker/engine/pipeline.rs`](../../crates/scalo/src/sub/worker/engine/pipeline.rs)
+- [`../../crates/scalo/src/sub/transport/ack.rs`](../../crates/scalo/src/sub/transport/ack.rs)
+- [`../../crates/scalo/src/sub/transport/kafka/acks.rs`](../../crates/scalo/src/sub/transport/kafka/acks.rs)
 
 ---
 

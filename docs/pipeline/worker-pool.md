@@ -53,7 +53,7 @@ flowchart LR
 
 *Figure 1. L4 Detail -- Worker pool permits. A split releases its permit once its items are done.* Up: [L4 Detail -- Pipeline stages](README.md).
 
-See [`../../src/worker/pool.rs`](../../src/worker/pool.rs).
+See [`../../crates/scalo/src/sub/worker/pool.rs`](../../crates/scalo/src/sub/worker/pool.rs).
 
 ---
 
@@ -158,10 +158,10 @@ The methods of `AdaptiveWorkerPool`, with the notes on result order after the ta
 - [../auto-wiring.md](../auto-wiring.md)
 - [../feature-flags.md](../feature-flags.md) -- `worker-pool`
 - [../architecture.md](../architecture.md)
-- [`../../src/worker/pool.rs`](../../src/worker/pool.rs) -- `AdaptiveWorkerPool`, `Semaphore`
-- [`../../src/worker/scaler.rs`](../../src/worker/scaler.rs) -- `ScalingController`, watermark algorithm
-- [`../../src/worker/config.rs`](../../src/worker/config.rs) -- `WorkerPoolConfig`, validation
-- [`../../src/worker/metrics.rs`](../../src/worker/metrics.rs)
+- [`../../crates/scalo/src/sub/worker/pool.rs`](../../crates/scalo/src/sub/worker/pool.rs) -- `AdaptiveWorkerPool`, `Semaphore`
+- [`../../crates/scalo/src/sub/worker/scaler.rs`](../../crates/scalo/src/sub/worker/scaler.rs) -- `ScalingController`, watermark algorithm
+- [`../../crates/scalo/src/sub/worker/config.rs`](../../crates/scalo/src/sub/worker/config.rs) -- `WorkerPoolConfig`, validation
+- [`../../crates/scalo/src/sub/worker/metrics.rs`](../../crates/scalo/src/sub/worker/metrics.rs)
 
 These sections moved, and each heading below keeps its old anchor.
 

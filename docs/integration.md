@@ -7,7 +7,7 @@ and the details for each line live in the subsystem docs.
 For a small one to copy, [examples/greeter](../examples/greeter/README.md) is a whole HTTP service with a generated Dockerfile and a Kubernetes manifest.
 
 If you know what a `ServiceApp` is and just want the trait signature,
-jump to [cli/app.rs](../src/cli/app.rs).
+jump to [cli/app.rs](../crates/scalo/src/sub/cli/app.rs).
 
 ---
 

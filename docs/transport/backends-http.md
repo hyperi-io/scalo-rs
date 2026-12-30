@@ -44,7 +44,7 @@ transport:
 ## Receive credentials and path captures
 
 - `recv_auth` is `none` (default), `bearer` with a list of `tokens`, or `signed_request` with a `secret`. A token or secret must be at least 16 bytes and not the `***REDACTED***` placeholder, and a token printable ASCII or tabs with no space at an end, or the transport is rejected at construction. A rejected POST is answered 401, counted in `auth_failures_total{reason}` and logged as an `auth.failure` event, the first of each reason in 10 s. Only bearer mode sends `WWW-Authenticate`.
-- A bearer token, and a signed request's two headers and its timestamp window, are checked before the body is read or any budget is reserved. A signature needs the body, so a forged one costs the read. Checks compare in constant time (see [`http_server::inbound`](../../src/http_server/inbound.rs)).
+- A bearer token, and a signed request's two headers and its timestamp window, are checked before the body is read or any budget is reserved. A signature needs the body, so a forged one costs the read. Checks compare in constant time (see [`http_server::inbound`](../../crates/scalo/src/sub/http_server/inbound.rs)).
 - `signed_request` is an HMAC-SHA256 over `<timestamp>.<METHOD> <path>.<body>`, with the path as received (not percent-decoded, no query) and the body as sent. The tag is in `X-Signature` as 64 hex digits or as base64 (standard or URL-safe, padded or not), `sha256=` optional, and Unix seconds are in `X-Timestamp` within `tolerance_secs` (default 300) of now. Both header names are keys.
 - A signed request can be sent again until its timestamp leaves `tolerance_secs`, because no signature is remembered. A sink that must refuse a repeat needs the sender's idempotency key.
 - `recv_tls` puts the listener behind TLS, with the keys of the `tls` section of [`HttpServer`](../api/http-server.md). With `recv_auth` set and no `recv_tls`, startup logs a warning: either the credential crosses the network in clear, or TLS ends in front of the listener.
@@ -72,4 +72,4 @@ transport:
 
 ---
 
-Source: [../../src/transport/http.rs](../../src/transport/http.rs).
+Source: [../../crates/scalo/src/sub/transport/http.rs](../../crates/scalo/src/sub/transport/http.rs).

@@ -48,4 +48,4 @@ Under `latest` it starts at the log end, so a record of such a partition, left o
 
 ---
 
-Source: [../../src/transport/kafka/](../../src/transport/kafka/).
+Source: [../../crates/scalo/src/sub/transport/kafka/](../../crates/scalo/src/sub/transport/kafka/).

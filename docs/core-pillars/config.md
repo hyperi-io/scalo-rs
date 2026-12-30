@@ -79,7 +79,7 @@ A config file may be up to 16 MiB, 100,000 nodes and 32 levels deep. An error na
 
 `scalo::yaml::from_str_reporting` returns the keys the target type did not take and lints: indentation that is not a multiple of two, and plain leading-zero or `_`-separated numbers.
 
-An env var's text is typed by its own rule, shared with scalo-py: `true`, `false`, integers, dotted decimals, `[a, b]` lists and `{a=b}` tables are typed, and `True`, `yes`, `1e3`, `0x1F`, `inf` and dates stay text. [env_typing_parity.json](../../tests/fixtures/env_typing_parity.json) is the full table, and both suites run it.
+An env var's text is typed by its own rule, shared with scalo-py: `true`, `false`, integers, dotted decimals, `[a, b]` lists and `{a=b}` tables are typed, and `True`, `yes`, `1e3`, `0x1F`, `inf` and dates stay text. [env_typing_parity.json](../../crates/scalo/tests/fixtures/env_typing_parity.json) is the full table, and both suites run it.
 
 ---
 
@@ -170,7 +170,7 @@ let creds = format!("{}:{}",
     cfg.kafka.password.as_ref().unwrap().expose());
 ```
 
-See [sensitive.rs](../../src/config/sensitive.rs).
+See [sensitive.rs](../../crates/scalo/src/sub/config/sensitive.rs).
 
 ---
 
@@ -200,7 +200,7 @@ cfg.apply_flat_env("MY_APP");
 
 This reads `MY_APP_KAFKA_BROKERS` into `kafka.brokers`, so apps accept both
 flat (K8s) and nested (double-underscore) forms. `config::load_typed` and
-`flat_env::load_config` call it for you. See [flat_env.rs](../../src/config/flat_env.rs).
+`flat_env::load_config` call it for you. See [flat_env.rs](../../crates/scalo/src/sub/config/flat_env.rs).
 
 The sections scalo reads for itself (`metrics`, `memory`, `version_check` and the rest of the registry) have no flat bridge beyond the names their code reads, so `MY_APP_METRICS_ADDRESS` sets nothing. Once the service runtime has started, `flat_env::warn_single_underscore_env(prefix)` logs a WARN for each prefixed env var with one underscore after a registered section, unless a flat lookup read that name or it nests under a longer section. A `ServiceApp` gets it from `start_service`.
 
@@ -289,4 +289,4 @@ For tests mutating env vars, use the `temp-env` crate -- `std::env::set_var` is 
 - [auto-wiring.md](../auto-wiring.md) -- config in the singleton model
 - [integration.md](../integration.md) -- the `ServiceApp::load_config` recipe
 - [feature-flags.md](../feature-flags.md) -- the `config` and `config-reload` features
-- Source: [`src/config/mod.rs`](../../src/config/mod.rs), [`src/config/registry.rs`](../../src/config/registry.rs) and [`src/config/reloader.rs`](../../src/config/reloader.rs)
+- Source: [`crates/scalo/src/sub/config/mod.rs`](../../crates/scalo/src/sub/config/mod.rs), [`crates/scalo/src/sub/config/registry.rs`](../../crates/scalo/src/sub/config/registry.rs) and [`crates/scalo/src/sub/config/reloader.rs`](../../crates/scalo/src/sub/config/reloader.rs)

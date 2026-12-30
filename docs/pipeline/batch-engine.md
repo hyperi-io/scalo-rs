@@ -54,7 +54,7 @@ Each pre-route filter reads the field it names, and the first filter that matche
 
 Once a field is interned, every subsequent batch reuses the same `Arc<str>` -- the slow path runs at most once per unique field per interner. `ParsedMessage::field()` checks the extracted map first (interned fast path) before walking the full JSON tree.
 
-See [`../../src/worker/engine/intern.rs`](../../src/worker/engine/intern.rs).
+See [`../../crates/scalo/src/sub/worker/engine/intern.rs`](../../crates/scalo/src/sub/worker/engine/intern.rs).
 
 ---
 
@@ -167,12 +167,12 @@ The transform closure is `Fn(...) -> Result<O, E>` with `E: Send + From<String>`
 - [../feature-flags.md](../feature-flags.md) -- `worker-batch` (pulls `worker-pool`)
 - [../auto-wiring.md](../auto-wiring.md)
 - [../architecture.md](../architecture.md)
-- [`../../src/worker/engine/mod.rs`](../../src/worker/engine/mod.rs)
-- [`../../src/worker/engine/driver.rs`](../../src/worker/engine/driver.rs)
-- [`../../src/worker/engine/intern.rs`](../../src/worker/engine/intern.rs)
-- [`../../src/worker/engine/parse.rs`](../../src/worker/engine/parse.rs)
-- [`../../src/worker/engine/pre_route.rs`](../../src/worker/engine/pre_route.rs)
-- [`../../src/worker/engine/config.rs`](../../src/worker/engine/config.rs)
+- [`../../crates/scalo/src/sub/worker/engine/mod.rs`](../../crates/scalo/src/sub/worker/engine/mod.rs)
+- [`../../crates/scalo/src/sub/worker/engine/driver.rs`](../../crates/scalo/src/sub/worker/engine/driver.rs)
+- [`../../crates/scalo/src/sub/worker/engine/intern.rs`](../../crates/scalo/src/sub/worker/engine/intern.rs)
+- [`../../crates/scalo/src/sub/worker/engine/parse.rs`](../../crates/scalo/src/sub/worker/engine/parse.rs)
+- [`../../crates/scalo/src/sub/worker/engine/pre_route.rs`](../../crates/scalo/src/sub/worker/engine/pre_route.rs)
+- [`../../crates/scalo/src/sub/worker/engine/config.rs`](../../crates/scalo/src/sub/worker/engine/config.rs)
 
 ---
 

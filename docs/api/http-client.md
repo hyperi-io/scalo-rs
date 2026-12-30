@@ -204,4 +204,4 @@ The credential's placement comes from [auth.md](auth.md). A `RequestSigner`'s ho
 - [http-server.md](http-server.md) -- sibling for inbound HTTP
 - [../core-pillars/metrics.md](../core-pillars/metrics.md) -- the request metrics
 - [../feature-flags.md](../feature-flags.md) -- `http`
-- Source: [../../src/http_client/](../../src/http_client/)
+- Source: [../../crates/scalo/src/sub/http_client/](../../crates/scalo/src/sub/http_client/)

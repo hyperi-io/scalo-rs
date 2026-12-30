@@ -66,4 +66,4 @@ A status carrying a source error is the client's own connection failing, and is 
 
 ---
 
-Source: [../../src/transport/vector_compat/](../../src/transport/vector_compat/).
+Source: [../../crates/scalo/src/sub/transport/vector_compat/](../../crates/scalo/src/sub/transport/vector_compat/).

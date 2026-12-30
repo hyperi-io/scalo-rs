@@ -29,7 +29,7 @@ The table shows the default delay for each environment and how to override it.
 | K8s | 5 seconds | `PRESTOP_DELAY_SECS` |
 | Docker / bare metal | 0 (immediate cancel) | `PRESTOP_DELAY_SECS` |
 
-K8s is detected with [`env::runtime_context().is_kubernetes()`](../../src/env.rs).
+K8s is detected with [`env::runtime_context().is_kubernetes()`](../../crates/scalo/src/sub/env/mod.rs).
 
 Tune `PRESTOP_DELAY_SECS` via a K8s `Deployment` env entry to match the cluster's
 kube-proxy endpoint-sync latency. 5 seconds is the safe default.
@@ -177,10 +177,10 @@ The tables list the public items and the one environment variable.
 
 The global token is process-wide. Tests verifying shutdown behaviour construct a
 fresh `CancellationToken::new()` and drive it locally rather than touching the
-global -- see `cancelled_future_resolves_after_cancel` in [`src/shutdown.rs`](../../src/shutdown.rs).
+global -- see `cancelled_future_resolves_after_cancel` in [`crates/scalo/src/sub/shutdown/mod.rs`](../../crates/scalo/src/sub/shutdown/mod.rs).
 A test that cancels the global token starts no drain deadline, so it cannot
 exit the test process. The deadline and the second signal are tested on a
-real process in [`tests/drain_deadline.rs`](../../tests/drain_deadline.rs).
+real process in [`crates/scalo/tests/drain_deadline.rs`](../../crates/scalo/tests/drain_deadline.rs).
 
 `install_signal_handler` spawns a tokio task. A second call returns the same
 token but starts a second listener, which waits the pre-stop delay, counts the
@@ -194,4 +194,4 @@ eviction and logs again, so call it once at the top of `main`.
 - [metrics-manifest.md](metrics-manifest.md) -- the catalogue that lists `pod_eviction_received_total`
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- `ServiceRuntime` calls `install_signal_handler`
 - [../auto-wiring.md](../auto-wiring.md), [../feature-flags.md](../feature-flags.md)
-- Source: [`src/shutdown.rs`](../../src/shutdown.rs)
+- Source: [`crates/scalo/src/sub/shutdown/mod.rs`](../../crates/scalo/src/sub/shutdown/mod.rs)

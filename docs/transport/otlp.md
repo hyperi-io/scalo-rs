@@ -139,4 +139,4 @@ The rows of a resource share its text and attribute list, and the rows of a scop
 
 A row has no `ObservedTimestamp` and keeps `SeverityText` as sent. An app that departs from the exporter, such as a severity name derived from the number or hex for bytes, changes the row before it serialises it.
 
-Source: [../../src/transport/otlp/](../../src/transport/otlp/), [../../src/transport/connect_to.rs](../../src/transport/connect_to.rs).
+Source: [../../crates/scalo/src/sub/transport/otlp/](../../crates/scalo/src/sub/transport/otlp/), [../../crates/scalo/src/sub/transport/connect_to.rs](../../crates/scalo/src/sub/transport/connect_to.rs).

@@ -1,0 +1,22 @@
+# Project:   scalo
+# File:      crates/scalo-testkit/Cargo.toml
+# Purpose:   scalo's test helpers, never published
+# Language:  TOML
+#
+# License:   Apache-2.0
+# Copyright: (c) 2026 HYPERI PTY LIMITED
+
+[package]
+name = "scalo-testkit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

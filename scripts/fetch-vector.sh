@@ -14,7 +14,7 @@
 # Prints the absolute path to the vector binary on stdout (last line). Status
 # messages go to stderr.
 #
-# SAFE TO RUN CONCURRENTLY. Every test in tests/e2e/vector_compat.rs calls this:
+# SAFE TO RUN CONCURRENTLY. Every test in crates/scalo/tests/e2e/vector_compat.rs calls this:
 # the OnceLock that caches the result is per-PROCESS and nextest runs one process
 # per test, so N tests invoke it at once. Two things make that safe:
 #

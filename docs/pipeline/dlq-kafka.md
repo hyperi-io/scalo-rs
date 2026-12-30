@@ -32,4 +32,4 @@ Delivery failures are read at every write, at the barrier and at [shutdown](dlq-
 
 - [dlq.md](dlq.md) -- the backends, modes and configuration
 - [dlq-delivery.md](dlq-delivery.md) -- `flush()`, confirmed writes and shutdown
-- [`../../src/dlq/kafka.rs`](../../src/dlq/kafka.rs)
+- [`../../crates/scalo/src/sub/dlq/kafka.rs`](../../crates/scalo/src/sub/dlq/kafka.rs)

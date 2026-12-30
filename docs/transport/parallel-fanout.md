@@ -41,4 +41,4 @@ At-least-once holds. A retry after a partial failure re-sends to destinations th
 
 ## When it comes back
 
-It comes back for a deploy that routes one batch to 2 or more destinations and has p99 to gain. That touches `send_batch_fanout` and `send_fanout` in `src/transport/routed.rs` and adds `fanout` to the config schema. Then the bench re-runs with the paired interval on W1, W3, W5 and W6, closed and at half load.
+It comes back for a deploy that routes one batch to 2 or more destinations and has p99 to gain. That touches `send_batch_fanout` and `send_fanout` in `crates/scalo/src/sub/transport/routed.rs` and adds `fanout` to the config schema. Then the bench re-runs with the paired interval on W1, W3, W5 and W6, closed and at half load.

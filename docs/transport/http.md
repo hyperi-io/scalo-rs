@@ -130,7 +130,7 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 
 The gRPC and syslog transports' builders take the same resolver ([backends-grpc.md](backends-grpc.md#connect-resolver), [syslog-failures.md](syslog-failures.md#connect-resolver)).
 
-Source: [../../src/transport/http/send.rs](../../src/transport/http/send.rs), [../../src/transport/http/split.rs](../../src/transport/http/split.rs), [../../src/transport/resolver.rs](../../src/transport/resolver.rs).
+Source: [../../crates/scalo/src/sub/transport/http/send.rs](../../crates/scalo/src/sub/transport/http/send.rs), [../../crates/scalo/src/sub/transport/http/split.rs](../../crates/scalo/src/sub/transport/http/split.rs), [../../crates/scalo/src/sub/transport/resolver.rs](../../crates/scalo/src/sub/transport/resolver.rs).
 
 ---
 

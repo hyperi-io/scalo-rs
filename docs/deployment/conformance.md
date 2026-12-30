@@ -45,4 +45,4 @@ Each fault is keyed on the middle marker, so it lands at the same point however 
 
 After the fault the harness restarts one instance and waits until everything is acknowledged or 30 s pass (`Case::drain_within`). `Verdict::unacknowledged` counts what the source still holds at the end, which is not loss.
 
-`FaultSink`, `PullLog` and `PushSource` are public, so an app can build its own case from the same pieces. scalo's own run is `tests/integration/conformance.rs`: the engine pipeline builder over a pull source, and a hand-rolled `SourceAck` loop over a push source.
+`FaultSink`, `PullLog` and `PushSource` are public, so an app can build its own case from the same pieces. scalo's own run is `crates/scalo/tests/integration/conformance.rs`: the engine pipeline builder over a pull source, and a hand-rolled `SourceAck` loop over a push source.

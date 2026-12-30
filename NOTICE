@@ -14,22 +14,22 @@ This distribution vendors Protocol Buffer definitions from Vector
 licensed under the Mozilla Public License 2.0 (MPL-2.0, see
 https://www.mozilla.org/MPL/2.0/):
 
-    proto/vector/vector.proto
-    proto/vector/event.proto
+    crates/scalo/proto/vector/vector.proto
+    crates/scalo/proto/vector/event.proto
 
 It also carries the TLSRef server-side TLS guidelines, version 6.0
 (https://data.tlsref.org/guidelines/6.0.json, from
 https://github.com/tlsref/data), unmodified and licensed under MPL-2.0:
 
-    src/crypto/tlsref/guidelines-6.0.json
+    crates/scalo/src/sub/crypto/tlsref/guidelines-6.0.json
 
 These three files remain under MPL-2.0. All other files in this
 distribution, except the MIT-licensed test cases below, are under the
 Apache License 2.0.
 
 This distribution contains a modified copy of yaque 0.6.6
-(https://github.com/tokahuke/yaque), in src/yaque/, taken from its
-crates.io release. Its licence notice, verbatim:
+(https://github.com/tokahuke/yaque), in crates/scalo/src/sub/yaque/,
+taken from its crates.io release. Its licence notice, verbatim:
 
     Copyright 2020 Pedro Bittencourt Arruda
 
@@ -47,8 +47,8 @@ crates.io release. Its licence notice, verbatim:
 
 This distribution contains test cases from JSONTestSuite
 (https://github.com/nst/JSONTestSuite), in
-tests/fixtures/hostile/jsontestsuite/, unmodified and licensed under
-MIT. Their licence notice, verbatim:
+crates/scalo/tests/fixtures/hostile/jsontestsuite/, unmodified and
+licensed under MIT. Their licence notice, verbatim:
 
     MIT License
 

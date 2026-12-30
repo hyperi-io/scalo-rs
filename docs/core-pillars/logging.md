@@ -8,10 +8,10 @@ values at the write boundary -- both `password=secret123` and
 it explicitly if you must. JSON lines are enriched with `service` /
 `version` (from `SERVICE_NAME` / `SERVICE_VERSION` or `ServiceApp`) and K8s context
 (`pod_name`, `namespace`, `node_name`) from
-[`env::runtime_context`](../../src/env.rs). Those K8s fields are absent on bare
+[`env::runtime_context`](../../crates/scalo/src/sub/env/mod.rs). Those K8s fields are absent on bare
 metal. They are set on the line's bytes after its own members, which keep their order and spelling, and so does every value masking leaves alone.
 
-scalo-py prints the same JSON line: tracing's level names, the message in `fields.message`, then `target`, the source, the spans and the fields above. Control chars, C1 controls and U+2028/U+2029 are written as `\uXXXX` escapes, so no reader splits a line on them, and other text stays raw UTF-8. Both are tested against [`tests/fixtures/json_log_line_parity.json`](../../tests/fixtures/json_log_line_parity.json).
+scalo-py prints the same JSON line: tracing's level names, the message in `fields.message`, then `target`, the source, the spans and the fields above. Control chars, C1 controls and U+2028/U+2029 are written as `\uXXXX` escapes, so no reader splits a line on them, and other text stays raw UTF-8. Both are tested against [`crates/scalo/tests/fixtures/json_log_line_parity.json`](../../crates/scalo/tests/fixtures/json_log_line_parity.json).
 
 ---
 
@@ -112,7 +112,7 @@ These rules match scalo-py's logger.
 
 The format is the first selector that names `json` or `text` (`pretty` and `human` are aliases of `text`):
 
-1. `--log-format` on a [`CommonArgs`](../../src/cli/args.rs) CLI
+1. `--log-format` on a [`CommonArgs`](../../crates/scalo/src/sub/cli/args.rs) CLI
 2. `LOG_FORMAT`
 3. `logger.format` in config
 
@@ -139,7 +139,7 @@ So text piped to a file or another process has no ANSI escapes unless one of the
 ## Flood-control helpers
 
 Per-call-site rate limiting on lock-free atomics in
-[`logger/helpers.rs`](../../src/logger/helpers.rs).
+[`logger/helpers.rs`](../../crates/scalo/src/sub/logger/helpers.rs).
 
 ```rust
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -218,7 +218,7 @@ The table lists the public items of the logger module, with the detail behind th
 - `logger::is_credential_name(name, parent) -> bool` judges by the default list, and `parent` qualifies a bare `key` or `value`.
 - `logger::mask_url_userinfo(text, mask, keep_user) -> Cow<str>` masks with `keep_user: false` taking the whole `user:password`. `logger::url_passwords(text) -> Vec<&str>` returns what it masks, in order.
 - `logger::mask_sensitive_string(input, patterns) -> String` masks by the text rules in [masking.md](masking.md) and the fields in `patterns`.
-- `SecurityEvent` and `SecurityOutcome` are in [`logger/security.rs`](../../src/logger/security.rs).
+- `SecurityEvent` and `SecurityOutcome` are in [`logger/security.rs`](../../crates/scalo/src/sub/logger/security.rs).
 
 ---
 
@@ -236,4 +236,4 @@ The subscriber installs globally, once per process. Tests needing a fresh logger
 - [tracing.md](tracing.md) -- the spans and `#[instrument]` that feed OTel
 - [../auto-wiring.md](../auto-wiring.md) -- the singleton install pattern
 - [../feature-flags.md](../feature-flags.md) -- the `logger` feature
-- Source: [`src/logger/mod.rs`](../../src/logger/mod.rs), [`src/logger/helpers.rs`](../../src/logger/helpers.rs), [`src/logger/masking.rs`](../../src/logger/masking.rs) and grippo's [`scrub`](https://docs.rs/grippo/latest/grippo/scrub/) module
+- Source: [`crates/scalo/src/sub/logger/mod.rs`](../../crates/scalo/src/sub/logger/mod.rs), [`crates/scalo/src/sub/logger/helpers.rs`](../../crates/scalo/src/sub/logger/helpers.rs), [`crates/scalo/src/sub/logger/masking.rs`](../../crates/scalo/src/sub/logger/masking.rs) and grippo's [`scrub`](https://docs.rs/grippo/latest/grippo/scrub/) module

@@ -81,7 +81,7 @@ transport:
 - `commit()`: advances an internal `AtomicU64` sequence.
 - Acknowledgements: none to hold. `<key>.memory.acknowledgements` has no effect, and the factory warns once.
 
-Source: [../../src/transport/memory/](../../src/transport/memory/).
+Source: [../../crates/scalo/src/sub/transport/memory/](../../crates/scalo/src/sub/transport/memory/).
 
 ---
 
@@ -104,7 +104,7 @@ transport:
 - Delivery guarantee: `Written`, so a factory-built sender needs `delivery: flush`.
 - Acknowledgements: none to hold. `<key>.pipe.acknowledgements` has no effect, and the factory warns once.
 
-Source: [../../src/transport/pipe.rs](../../src/transport/pipe.rs).
+Source: [../../crates/scalo/src/sub/transport/pipe.rs](../../crates/scalo/src/sub/transport/pipe.rs).
 
 ---
 

@@ -2,7 +2,7 @@
 
 Disk-backed async FIFO queue. Crash-safe, persistent, with optional zstd compression and bounded size, for any pipeline that needs durable store-and-forward. `TieredSink` does not use `Spool`: it runs its own queue for disk spillover and shares the locks, quarantine, sync and full-disk handling in [spool-durability.md](spool-durability.md).
 
-The queue started as a copy of yaque (<https://github.com/tokahuke/yaque>, Apache-2.0), at the version the root [NOTICE](../../NOTICE) names. scalo copied it in as the private module `src/yaque` because upstream looked abandoned: no release and no commit to its default branch since 2023-11. scalo has since replaced its locks, its wake-up and its read path, and put a codec tag, a CRC32C, the write time, a record count and a decoded length in front of every entry. The spool format is named in `version/contents`, and each format reads the one before it ([Format and upgrades](spool-durability.md#format-and-upgrades)).
+The queue started as a copy of yaque (<https://github.com/tokahuke/yaque>, Apache-2.0), at the version the root [NOTICE](../../NOTICE) names. scalo copied it in as the private module `crates/scalo/src/sub/yaque` because upstream looked abandoned: no release and no commit to its default branch since 2023-11. scalo has since replaced its locks, its wake-up and its read path, and put a codec tag, a CRC32C, the write time, a record count and a decoded length in front of every entry. The spool format is named in `version/contents`, and each format reads the one before it ([Format and upgrades](spool-durability.md#format-and-upgrades)).
 
 For most workloads you want `TieredSink` (transport + spool + circuit breaker + drain). Reach for `Spool` directly only when you're building something `TieredSink` doesn't cover -- e.g. an out-of-band replay buffer, a checkpoint store, or a custom drainer.
 
@@ -187,12 +187,12 @@ Under `sync_on_push`, `push` syncs after it writes and before it returns, and a 
 - [dlq.md](dlq.md) -- where to send messages when spool is full
 - [../feature-flags.md](../feature-flags.md) -- `spool` (pulls `compression`)
 - [../architecture.md](../architecture.md)
-- [`../../src/spool/mod.rs`](../../src/spool/mod.rs)
-- [`../../src/spool/queue.rs`](../../src/spool/queue.rs) -- `Spool` over the queue, item count recovery
-- [`../../src/spool/config.rs`](../../src/spool/config.rs)
-- [`../../src/spool/error.rs`](../../src/spool/error.rs)
-- [`../../src/yaque/`](../../src/yaque/) -- the queue, derived from yaque
-- [`../../src/spool_codec.rs`](../../src/spool_codec.rs) -- open, quarantine, sync, full disk and metrics, shared with `TieredSink`
+- [`../../crates/scalo/src/sub/spool/mod.rs`](../../crates/scalo/src/sub/spool/mod.rs)
+- [`../../crates/scalo/src/sub/spool/queue.rs`](../../crates/scalo/src/sub/spool/queue.rs) -- `Spool` over the queue, item count recovery
+- [`../../crates/scalo/src/sub/spool/config.rs`](../../crates/scalo/src/sub/spool/config.rs)
+- [`../../crates/scalo/src/sub/spool/error.rs`](../../crates/scalo/src/sub/spool/error.rs)
+- [`../../crates/scalo/src/sub/yaque/`](../../crates/scalo/src/sub/yaque/) -- the queue, derived from yaque
+- [`../../crates/scalo/src/sub/spool_codec/mod.rs`](../../crates/scalo/src/sub/spool_codec/mod.rs) -- open, quarantine, sync, full disk and metrics, shared with `TieredSink`
 
 These sections moved, and each heading below keeps its old anchor.
 

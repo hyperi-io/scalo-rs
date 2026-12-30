@@ -218,7 +218,7 @@ The table lists the public health items and what each does.
 
 ## Testing
 
-The registry is process-global. A test in a consumer crate registers a component with `HealthRegistry::register_scoped`, so it unregisters when its `HealthRegistration` drops. scalo's own unit tests call the crate-private `HealthRegistry::reset()` under a serialised lock, because test order otherwise changes the registered set. For readiness-aggregation tests, register a callback reading an `AtomicU8` and flip it between states. See [`src/health/registry.rs`](../../src/health/registry.rs).
+The registry is process-global. A test in a consumer crate registers a component with `HealthRegistry::register_scoped`, so it unregisters when its `HealthRegistration` drops. scalo's own unit tests call the crate-private `HealthRegistry::reset()` under a serialised lock, because test order otherwise changes the registered set. For readiness-aggregation tests, register a callback reading an `AtomicU8` and flip it between states. See [`crates/scalo/src/sub/health/registry.rs`](../../crates/scalo/src/sub/health/registry.rs).
 
 ---
 
@@ -227,4 +227,4 @@ The registry is process-global. A test in a consumer crate registers a component
 - [metrics.md](metrics.md) -- `/readyz` is served by the metrics HTTP server
 - [shutdown.md](shutdown.md) -- the pre-stop delay before the token is cancelled
 - [../auto-wiring.md](../auto-wiring.md), [../feature-flags.md](../feature-flags.md) -- `health`
-- Source: [`src/health/mod.rs`](../../src/health/mod.rs), [`src/health/registry.rs`](../../src/health/registry.rs)
+- Source: [`crates/scalo/src/sub/health/mod.rs`](../../crates/scalo/src/sub/health/mod.rs), [`crates/scalo/src/sub/health/registry.rs`](../../crates/scalo/src/sub/health/registry.rs)

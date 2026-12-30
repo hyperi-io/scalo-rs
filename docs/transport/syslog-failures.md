@@ -37,7 +37,7 @@ RELP has no answer that means a message can never be taken: a receiver answers `
 
 The client opens a session with `relp_version=0` and `commands=syslog`, then sends each message as a `syslog` command with its own transaction number. Up to `relp_window` (default 128) go out before an answer is awaited. `close` sends the `close` command and waits a second for the answer. A `serverclose` from the receiver ends the session, and the next batch opens another.
 
-There is no maintained Rust RELP crate. The client is in `src/transport/syslog/relp.rs`.
+There is no maintained Rust RELP crate. The client is in `crates/scalo/src/sub/transport/syslog/relp.rs`.
 
 ---
 
@@ -51,4 +51,4 @@ There is no maintained Rust RELP crate. The client is in `src/transport/syslog/r
 - The connection is kept while the answer holds. When the answer changes, the next batch ends the old connection (a RELP session with `close`) and dials the new address. UDP binds a socket to the new address.
 - A `proxy` other than `none` fails the build, since the proxy looks the name up itself.
 
-Source: [../../src/transport/syslog/stream.rs](../../src/transport/syslog/stream.rs), [../../src/transport/resolver.rs](../../src/transport/resolver.rs).
+Source: [../../crates/scalo/src/sub/transport/syslog/stream.rs](../../crates/scalo/src/sub/transport/syslog/stream.rs), [../../crates/scalo/src/sub/transport/resolver.rs](../../crates/scalo/src/sub/transport/resolver.rs).

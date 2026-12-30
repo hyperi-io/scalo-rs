@@ -43,7 +43,7 @@ The manifest holds the series scalo writes as well as the app's. `MetricsManager
 describes the process, container, TLS, governor, secrets, HTTP client, Kafka,
 syslog, DLQ, worker pool and other library series when it is built, each under
 the feature of the code that writes it, so a build lists what it can serve.
-`src/metrics/catalogue.rs` has the entries. A test reads the source and fails on
+`crates/scalo/src/sub/metrics/catalogue.rs` has the entries. A test reads the source and fails on
 a series scalo writes that no manifest describes, and on a described one nothing
 writes.
 

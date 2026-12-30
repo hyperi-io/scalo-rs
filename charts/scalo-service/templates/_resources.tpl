@@ -6,7 +6,7 @@ limit.
 
 The memory profile requests its average and limits its highest sample plus 25 percent,
 because a bench window samples the peak, it never bounds it. The figure matches
-MEMORY_LIMIT_HEADROOM_PERCENT in src/deployment/memory_profile.rs. Helm reads the figures as
+MEMORY_LIMIT_HEADROOM_PERCENT in crates/scalo/src/sub/deployment/memory_profile.rs. Helm reads the figures as
 floats, so they go through int64 before toString, or 104857600 renders as 1.048576e+08.
 
 A request above the limit is refused by Kubernetes, so the limit rises to the request.

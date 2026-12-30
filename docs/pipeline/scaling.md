@@ -112,7 +112,7 @@ triggers:
 
 Use `metricType: Value`. `AverageValue` treats the metric as a total to share across the replicas, which a 0-100 score is not. The adapter decides what a failed lookup does, and holding the replica count is safer than scaling out on a missing value.
 
-See [`../../src/metrics/mod.rs`](../../src/metrics/mod.rs) for the endpoint mount.
+See [`../../crates/scalo/src/sub/metrics/mod.rs`](../../crates/scalo/src/sub/metrics/mod.rs) for the endpoint mount.
 
 ---
 
@@ -208,10 +208,10 @@ The methods and types of the scaling module, with the longer notes after the tab
 - [../feature-flags.md](../feature-flags.md) -- `scaling`
 - [../auto-wiring.md](../auto-wiring.md)
 - [../architecture.md](../architecture.md)
-- [`../../src/scaling/mod.rs`](../../src/scaling/mod.rs)
-- [`../../src/scaling/pressure.rs`](../../src/scaling/pressure.rs) -- calculator, gates, atomic component storage
-- [`../../src/scaling/config.rs`](../../src/scaling/config.rs)
-- [`../../src/scaling/rate_window.rs`](../../src/scaling/rate_window.rs)
+- [`../../crates/scalo/src/sub/scaling/mod.rs`](../../crates/scalo/src/sub/scaling/mod.rs)
+- [`../../crates/scalo/src/sub/scaling/pressure.rs`](../../crates/scalo/src/sub/scaling/pressure.rs) -- calculator, gates, atomic component storage
+- [`../../crates/scalo/src/sub/scaling/config.rs`](../../crates/scalo/src/sub/scaling/config.rs)
+- [`../../crates/scalo/src/sub/scaling/rate_window.rs`](../../crates/scalo/src/sub/scaling/rate_window.rs)
 
 These sections moved, and each heading below keeps its old anchor.
 

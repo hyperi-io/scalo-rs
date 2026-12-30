@@ -187,4 +187,4 @@ The HTTP transport's `recv_auth` uses the same checks, see [../transport/backend
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- automatic wiring
 - [../pipeline/scaling.md](../pipeline/scaling.md) -- `/scaling/pressure` endpoint
 
-Source: [../../src/http_server/](../../src/http_server/)
+Source: [../../crates/scalo/src/sub/http_server/](../../crates/scalo/src/sub/http_server/)

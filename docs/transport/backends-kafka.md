@@ -30,7 +30,7 @@ An app that holds a `KafkaConfig` layers the flat env names over the cascade wit
 
 ## Providers
 
-`provider` sets `security_protocol` and `sasl_mechanism` for a known platform, so neither is set by hand. The table matches scalo-py's ([providers.rs](../../src/transport/kafka/providers.rs)).
+`provider` sets `security_protocol` and `sasl_mechanism` for a known platform, so neither is set by hand. The table matches scalo-py's ([providers.rs](../../crates/scalo/src/sub/transport/kafka/providers.rs)).
 
 | `provider` | `security_protocol` | `sasl_mechanism` | In `contract::DEFAULT_ALLOWED` |
 | --- | --- | --- | --- |
@@ -75,4 +75,4 @@ When librdkafka rejects a key, a value or a combination of them, such as `enable
 
 ---
 
-Source: [../../src/transport/kafka/](../../src/transport/kafka/).
+Source: [../../crates/scalo/src/sub/transport/kafka/](../../crates/scalo/src/sub/transport/kafka/).

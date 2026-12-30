@@ -67,4 +67,4 @@ openbao:
 - [secrets.md](secrets.md) -- backends, credential specs and config
 - [secrets-runtime.md](secrets-runtime.md) -- caching, rotation events and health checks
 - [../tls-profiles.md](../tls-profiles.md) -- the `cnsa2` profile and its exceptions
-- Source: [../../src/secrets/](../../src/secrets/)
+- Source: [../../crates/scalo/src/sub/secrets/](../../crates/scalo/src/sub/secrets/)

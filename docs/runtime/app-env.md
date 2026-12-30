@@ -41,4 +41,4 @@ Setting any of the three variables, the `app_env` key or `ConfigOptions::app_env
 
 `is_helm()` is the other helper in `env.rs`. It returns true if `HELM_RELEASE_NAME` is set or `/etc/podinfo/labels` contains `helm.sh/chart` / `app.kubernetes.io/managed-by="Helm"`.
 
-Source: [../../src/env.rs](../../src/env.rs).
+Source: [../../crates/scalo/src/sub/env/mod.rs](../../crates/scalo/src/sub/env/mod.rs).

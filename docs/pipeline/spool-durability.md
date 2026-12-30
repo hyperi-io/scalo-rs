@@ -6,7 +6,7 @@ How a [spool](spool.md) survives a kill, a power loss, a damaged file and a full
 
 ## Durability and recovery
 
-- A successful `push().await` has written the record with one write, so it survives the process being killed (`tests/spool_crash.rs` kills a writer with SIGKILL and reads every acknowledged record back). The receiver reads only records the sender has finished writing.
+- A successful `push().await` has written the record with one write, so it survives the process being killed (`crates/scalo/tests/spool_crash.rs` kills a writer with SIGKILL and reads every acknowledged record back). The receiver reads only records the sender has finished writing.
 - A write that fails part way, on a full disk or an I/O error, is cut back to the last whole record before the error returns. A record a kill left torn at the end of the newest segment is cut off when the spool next opens, and a segment a kill left closed by its end marker is followed by a new one, so no record is ever written behind a torn one or a marker.
 - The timed sync runs every `sync_interval_ms` (500 ms, 0 turns it off): it flushes the open segment, the directory when a segment was created since the last sync, and saves the read position. A sync with nothing written since the last flushes nothing, which spares a laptop's battery and an SSD's writes. `sync().await` syncs at once, and `sync_on_push: true` on every push, at the cost of one disk sync each. `close().await` runs a last sync whatever `sync_interval_ms` is.
 - While syncs run and succeed, a power loss or a node crash loses at most about one interval of pushed records. With `sync_interval_ms: 0` nothing syncs unless the caller does, and after a failed sync (next bullet) the loss can reach back past that interval. A process kill loses none.
@@ -89,4 +89,4 @@ With the `metrics` feature, a spool reports `spool_queue_depth` and `spool_quara
 - [spool-hold.md](spool-hold.md) -- keep a record that can't be read until the caller sets it aside
 - [spool-compression.md](spool-compression.md) -- the codecs
 - [tiered-sink-spill.md](tiered-sink-spill.md) -- the same locks, sync and full-disk handling in the tiered sink
-- [`../../src/spool_codec.rs`](../../src/spool_codec.rs) -- open, quarantine, sync, full disk and metrics, shared with `TieredSink`
+- [`../../crates/scalo/src/sub/spool_codec/mod.rs`](../../crates/scalo/src/sub/spool_codec/mod.rs) -- open, quarantine, sync, full disk and metrics, shared with `TieredSink`

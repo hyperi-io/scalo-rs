@@ -252,4 +252,4 @@ The rows run through `BackgroundSink`, then `PeriodicWorker`, then `ActorHandle`
 - [../pipeline/dlq.md](../pipeline/dlq.md) -- `BackgroundSink` consumer
 - [../core-pillars/shutdown.md](../core-pillars/shutdown.md) -- `CancellationToken` discipline
 - [../feature-flags.md](../feature-flags.md) -- `concurrency`
-- Source: [../../src/concurrency/](../../src/concurrency/)
+- Source: [../../crates/scalo/src/sub/concurrency/](../../crates/scalo/src/sub/concurrency/)

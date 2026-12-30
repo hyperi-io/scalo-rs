@@ -21,10 +21,10 @@ How a batch gets from a caller to its destinations, and why. We benched four way
 
 ## Method
 
-The harness is `benches/delivery_path`. Each approach is one type behind one trait, picked by name. Each (approach, load, run) cell runs in a separate child process, so each cell's peak RSS and CPU stand alone.
+The harness is `crates/scalo-bench/benches/delivery_path`. Each approach is one type behind one trait, picked by name. Each (approach, load, run) cell runs in a separate child process, so each cell's peak RSS and CPU stand alone.
 
 ```text
-cargo bench --bench delivery_path --features transport-test-support -- \
+cargo bench -p scalo-bench --bench delivery_path --features transport-test-support -- \
     --approaches inline_sequential,per_record_futures --loads W1,W4 \
     --tier 1 --seconds 5 --runs 5 --control
 ```
@@ -39,7 +39,7 @@ cargo bench --bench delivery_path --features transport-test-support -- \
 
 ## Loads and the rule
 
-The loads live in `benches/delivery_path/loads.rs`.
+The loads live in `crates/scalo-bench/benches/delivery_path/loads.rs`.
 
 | Id | Pattern |
 | --- | --- |

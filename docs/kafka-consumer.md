@@ -52,7 +52,7 @@ A receiving transport joins `group`, which is `scalo-consumer` when unset. Topic
 
 A Kafka consumer group cannot have more ACTIVELY-consuming members than the topic has partitions -- extra members sit idle. So adding pods past the partition count does nothing for throughput, and the lag keeps growing while half the pods do nothing.
 
-scalo detects this when the app runs `spawn_partition_limited_tick`, and changes no topology. One check reads `members >= partitions && lag > 0` on a single observation, using this consumer's assigned lag, so it's a hint, not proof the extra members are idle. `KafkaTransport::check_partition_limited` (governor feature, `src/transport/kafka/mod.rs`) reads:
+scalo detects this when the app runs `spawn_partition_limited_tick`, and changes no topology. One check reads `members >= partitions && lag > 0` on a single observation, using this consumer's assigned lag, so it's a hint, not proof the extra members are idle. `KafkaTransport::check_partition_limited` (governor feature, `crates/scalo/src/sub/transport/kafka/mod.rs`) reads:
 
 - the member count scoped to THIS group (`fetch_group_list(Some(group_id))` -- not every group on a shared cluster), defaulting to 1 on a transient read,
 - the TOPIC's TOTAL partition count summed over subscribed topics (broker metadata, NOT this member's assigned slice),

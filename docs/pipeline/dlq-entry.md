@@ -50,4 +50,4 @@ The copied header shares the limit with the payload, whole or cut. A payload tha
 
 - [dlq.md](dlq.md) -- the backends and the `max_payload_bytes` key
 - [dlq-delivery.md](dlq-delivery.md) -- `cap`, `refusal` and `screen`
-- [`../../src/dlq/entry.rs`](../../src/dlq/entry.rs) -- `DlqEntry`, `DlqSource`
+- [`../../crates/scalo/src/sub/dlq/entry.rs`](../../crates/scalo/src/sub/dlq/entry.rs) -- `DlqEntry`, `DlqSource`

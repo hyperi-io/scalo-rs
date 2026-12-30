@@ -37,4 +37,4 @@ By itself a record that isn't JSON is stored as the framing sent it: with a newl
 - [http.md](http.md) -- the sender's other settings and its status answers
 - [otlp.md](otlp.md#a-counted-answer) -- the same setting on OTLP
 
-Source: [../../src/transport/stored_count.rs](../../src/transport/stored_count.rs), [../../src/transport/http/send.rs](../../src/transport/http/send.rs).
+Source: [../../crates/scalo/src/sub/transport/stored_count.rs](../../crates/scalo/src/sub/transport/stored_count.rs), [../../crates/scalo/src/sub/transport/http/send.rs](../../crates/scalo/src/sub/transport/http/send.rs).

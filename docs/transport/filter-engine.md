@@ -68,7 +68,7 @@ The gates sit under `transport.filter_tiers`, and the tier-3 gate implies tier 2
 - Tier 2 is what grippo refuses: `size()`, `int()`, a comparison between two fields, a ternary.
 - Tier 3 is `matches()` (regex), `exists()`, `filter()`, `map()`, `all()`, `exists_one()` (or `existsOne()`), `timestamp()` and `duration()`.
 
-Each tier costs more than the one before. `benches/filter_benchmark.rs` measures them.
+Each tier costs more than the one before. `crates/scalo-bench/benches/filter_benchmark.rs` measures them.
 
 Tier 1 runs grippo's lowered program over the raw JSON bytes, with no CEL interpreter. Its answer is cel's: `!=` on a missing field is an error, which `cel_on_error` decides, `has(name)` on a root field reads as presence, and `has(a.b)` with `a` absent reads false.
 
@@ -88,7 +88,7 @@ The scan reads literals, comments and backtick-quoted names with the same lexer 
 
 Only an expression grippo lowers whole runs outside the CEL engine. grippo names the first form it refuses, and that expression drops to tier 2 or 3, where the CEL interpreter validates it.
 
-See [src/transport/filter/classify.rs](../../src/transport/filter/classify.rs).
+See [crates/scalo/src/sub/transport/filter/classify.rs](../../crates/scalo/src/sub/transport/filter/classify.rs).
 
 ---
 

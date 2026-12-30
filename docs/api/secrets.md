@@ -203,4 +203,4 @@ The `openbao` block's options, its `auth.method` fields, the TLS rules for an `h
 - [../core-pillars/health.md](../core-pillars/health.md) -- wiring backend health into `/readyz`
 - [../auto-wiring.md](../auto-wiring.md) -- singleton model
 - [../feature-flags.md](../feature-flags.md) -- `secrets`, `secrets-vault`, `secrets-aws`, `secrets-all`
-- Source: [../../src/secrets/](../../src/secrets/)
+- Source: [../../crates/scalo/src/sub/secrets/](../../crates/scalo/src/sub/secrets/)

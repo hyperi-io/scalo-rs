@@ -68,4 +68,4 @@ A queue that won't open is an error, and none of it is moved aside. An unreadabl
 
 - [spool.md](spool.md) -- the queue, its layout and its API
 - [spool-durability.md](spool-durability.md#quarantine-and-damaged-records) -- the `quarantine` and `fail` policies
-- [`../../src/spool/kept.rs`](../../src/spool/kept.rs) -- the kept files
+- [`../../crates/scalo/src/sub/spool/kept.rs`](../../crates/scalo/src/sub/spool/kept.rs) -- the kept files
