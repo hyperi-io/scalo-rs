@@ -579,29 +579,30 @@ impl OtlpTransport {
         }
     }
 
-    /// Whether a success with these headers leaves any of `sent` records
-    /// unconfirmed.
+    /// Whether a success with this HTTP status and these headers leaves any of
+    /// `sent` records unconfirmed. OTLP has 200 alone as a success, and a gateway
+    /// can answer 202 before anything is stored.
     fn is_unconfirmed(
         &self,
         signal: Signal,
+        status: u16,
         answer: &reqwest::header::HeaderMap,
         sent: usize,
     ) -> bool {
         let Some(count) = &self.stored_count else {
             return false;
         };
-        if count.confirms(answer, sent) {
-            return false;
-        }
+        let fault = match status {
+            200 if count.confirms(answer, sent) => return false,
+            200 => LinkFault::Unconfirmed,
+            other => LinkFault::StatusNotStored(other),
+        };
         let said = answer
             .get(&count.stored)
             .map(|v| format!("{v:?} records stored of {sent}"));
-        self.unstored.of(signal).note(
-            LinkFault::Unconfirmed,
-            "otlp",
-            &self.endpoint,
-            said.as_deref(),
-        );
+        self.unstored
+            .of(signal)
+            .note(fault, "otlp", &self.endpoint, said.as_deref());
         true
     }
 
@@ -798,8 +799,8 @@ impl OtlpTransport {
         // mount still be giving it.
         if matches!(result, SendResult::Fatal(TransportError::Config(_)))
             && (self.refresh(Check::Now, deadline).await
-                || !Arc::ptr_eq(&wire, &self.wire.load())
-                || self.files.is_checking())
+                || self.files.is_checking()
+                || !Arc::ptr_eq(&wire, &self.wire.load()))
         {
             return SendResult::Backpressured.into();
         }
@@ -849,7 +850,7 @@ impl OtlpTransport {
                     Ok(response) => {
                         self.refusals.clear("otlp");
                         let headers = response.metadata().as_ref();
-                        if self.is_unconfirmed(signal, headers, counted.count()) {
+                        if self.is_unconfirmed(signal, 200, headers, counted.count()) {
                             return SendResult::Backpressured;
                         }
                         accepted(response.into_inner(), counted, is_partial)
@@ -981,7 +982,9 @@ impl OtlpTransport {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.contains("protobuf"));
-        if status.is_success() && self.is_unconfirmed(signal, response.headers(), counted.count()) {
+        if status.is_success()
+            && self.is_unconfirmed(signal, status.as_u16(), response.headers(), counted.count())
+        {
             return SendResult::Backpressured;
         }
         let body = crate::response_body::read_capped(response, MAX_RESPONSE_BYTES).await;

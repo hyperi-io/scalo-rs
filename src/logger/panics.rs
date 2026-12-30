@@ -23,7 +23,7 @@ use super::queue::{QueueWriter, ReportLayout, is_writing, now};
 const TARGET: &str = "panic";
 
 #[derive(serde::Serialize)]
-struct Line<'a> {
+struct Entry<'a> {
     timestamp: &'a str,
     level: &'static str,
     fields: Fields<'a>,
@@ -77,7 +77,7 @@ fn panic_line(info: &PanicHookInfo<'_>, layout: ReportLayout) -> String {
     let timestamp = &now();
     match layout {
         ReportLayout::Json => {
-            let line = Line {
+            let entry = Entry {
                 timestamp,
                 level: "ERROR",
                 fields: Fields {
@@ -89,7 +89,7 @@ fn panic_line(info: &PanicHookInfo<'_>, layout: ReportLayout) -> String {
                 filename,
                 line_number,
             };
-            serde_json::to_string(&line).unwrap_or_default() + "\n"
+            serde_json::to_string(&entry).unwrap_or_default() + "\n"
         }
         ReportLayout::Text => {
             let backtrace = backtrace.map_or_default(|trace| format!("\n{trace}"));
@@ -133,15 +133,15 @@ mod tests {
             .args(["--exact", "--nocapture", "--test-threads=1"])
             .arg("logger::panics::tests::a_panic_as_a_line_is_written_is_one_fixed_line")
             .env(CHILD, "1")
+            .env_remove("RUST_LOG")
+            .env_remove("LOG_LEVEL")
             .stdout(Stdio::null())
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&child.stderr);
         assert_eq!(stderr.lines().count(), 1, "{stderr}");
-        assert!(
-            stderr.starts_with("scalo::logger: a panic at src"),
-            "{stderr}"
-        );
+        let start = format!("scalo::logger: a panic at {}:", file!());
+        assert!(stderr.starts_with(&start), "{stderr}");
         assert!(!stderr.contains("hunter2"), "{stderr}");
     }
 }

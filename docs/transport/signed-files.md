@@ -54,12 +54,12 @@ Each block becomes one file, or several when it's over `max_unpacked_bytes`. Man
 | `max_record_bytes` | 16777216 | largest record as a line of the file |
 | `keep_hours` | 72 | how long a file stays in `outbox/` |
 | `max_kept_bytes` | - | most bytes of files in `outbox/`, the oldest going first |
-| `drop_sent_when_full` | false | whether a full disk loses files already picked up |
+| `drop_sent_when_full` | false | on a full disk, delete files copied to `pickup_path` |
 | `list_interval_ms` | 3600000 | how often it lists what it has sent |
 | `filters_out` | - | outbound filters |
 
 - A copy job reads `path/outbox/`, in any order and as often as you like, and removes nothing. For a tool that takes files away, set `pickup_path`.
-- The sender keeps a little over `max_unpacked_bytes` of the disk for the next file, where the filesystem can hold space. While the disk has no room to keep it, a send answers `RetryAfter`. With `drop_sent_when_full`, files already copied to `pickup_path` leave `outbox/` first, the oldest first, if they make enough room. The signed list has room made for it the same way. Where the filesystem can't hold space, none go for the next file.
+- The sender keeps a little over `max_unpacked_bytes` of the disk for the next file, where the filesystem can hold space. While the disk has no room to keep it, a send answers `RetryAfter`. With `drop_sent_when_full`, which needs `pickup_path`, files already copied to `pickup_path` leave `outbox/` first, the oldest first, if they make enough room. The signed list has room made for it the same way. Where the filesystem can't hold space, none go for the next file.
 - `max_kept_bytes` is checked before each send, so a block's own files can pass it. The signed lists don't count.
 - With `pickup_path` set, a file stays until it's copied there. While `max_kept_bytes` is full of files not copied yet, a send answers `RetryAfter` too.
 - A record whose line in the file is over `max_record_bytes` or `max_unpacked_bytes` is dead-lettered (`FilteredDlq`).
@@ -87,7 +87,7 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `filters_in` | - | inbound filters |
 
 - `state_path` needs room for a copy of each file being read. A file with no room for its copy waits for the copies in hand to go, and the files after it wait too. With none in hand it's passed over as `NoRoom`, the receiver is unhealthy until it fits, and the others are read.
-- Set `max_open_files` above the number of sites. Then each site always has a place, even while the app holds on to the others' files. A site takes half the places at most, rounded up, and past its first file it leaves one for each site that has none and one spare.
+- Set `max_open_files` above the number of sites. A site takes half the places at most, rounded up. Past its first file it leaves one for each other site with files waiting and none open, and one spare. So while the app holds on to files, sites already waiting and one that comes later have a place. With more busy sites than places, they take turns.
 - A key file can hold several keys and is read at the start. To replace a key, add the new one here and restart the reader before the sender uses it.
 - A record's line is JSON. A payload that isn't text takes a third more than its size, and text that isn't JSON on one line up to six times. One line over the reader's `max_record_bytes` makes the whole file `Invalid`, so never set the sender's above it.
 - A file that fails is tried again after a second and then up to 10 minutes apart (1 minute for `NoRoom`), or as soon as it changes.

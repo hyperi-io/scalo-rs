@@ -746,6 +746,128 @@ fn a_site_that_comes_late_finds_a_place() {
     }
 }
 
+/// A site with a file out leaves the places for others that arrive with its next,
+/// whether the reader knows their starts or not. Files that only have a site's
+/// name on them, and its lists, take none from it.
+#[test]
+fn a_place_is_kept_for_a_site_with_files_alone() {
+    let link_of = |sites: &[&'static str]| {
+        let link = Link::new(sites);
+        for site in sites {
+            let mut sender = link.sender(site);
+            for name in ["x", "y", "z"] {
+                sender.put(&block(name)).unwrap();
+            }
+            sender.list().unwrap();
+        }
+        link
+    };
+    let learn = |link: &Link, reader: &mut Reader, sites: [&str; 2]| {
+        for site in sites {
+            link.copy(site, |name| name.number == 1 && name.part != Part::List);
+        }
+        drain(reader);
+    };
+
+    for is_known in [false, true] {
+        let link = link_of(&["a", "b", "c", "d"]);
+        let mut reader = link.reader(LONG);
+        if is_known {
+            learn(&link, &mut reader, ["c", "d"]);
+        }
+        // `a` last, so `b` is asked before the two others.
+        let mut out = Vec::new();
+        for site in ["b", "a"] {
+            link.copy(site, |name| name.number == 1);
+            out.extend(look(&mut reader));
+        }
+        assert_eq!(out.len(), 2);
+        link.copy("b", |_| true);
+        for site in ["c", "d"] {
+            link.copy(site, |name| name.number == 2);
+        }
+        out.extend(look(&mut reader));
+        let mut sites: Vec<&str> = out.iter().map(|of| &*of.origin.0).collect();
+        sites.sort_unstable();
+        assert_eq!(sites, ["a", "b", "c", "d"], "{is_known}");
+    }
+
+    for (what, is_known, part) in [
+        ("rejected", false, Part::Manifest),
+        ("the list of a start it doesn't know", false, Part::List),
+        ("the list of one it knows", true, Part::List),
+    ] {
+        let link = link_of(&["a", "b", "c"]);
+        let mut reader = link.reader(LONG);
+        if is_known {
+            learn(&link, &mut reader, ["b", "c"]);
+        }
+        for site in ["b", "c"] {
+            link.copy(site, |name| name.number == 1 && name.part == part);
+            if part == Part::Manifest {
+                fs::write(link.arrived(site, 1, part), "nobody signed this").unwrap();
+                assert!(look(&mut reader).is_empty());
+            }
+        }
+        link.copy("a", |_| true);
+        assert_eq!(look(&mut reader).len(), 2, "half of the places: {what}");
+    }
+}
+
+/// A site the reader doesn't know has its first file read though another's names
+/// are always rejected and the known ones are busy, wherever its name sorts.
+#[test]
+fn a_new_site_does_not_wait_for_busy_or_rejected_ones() {
+    for (busy, new) in [(["a", "c"], "d"), (["a", "d"], "c"), (["c", "d"], "a")] {
+        let link = Link::new(&["a", "b", "c", "d"]);
+        for site in ["a", "b", "c", "d"] {
+            let mut sender = link.sender(site);
+            for number in 0..8 {
+                sender.put(&block(&number.to_string())).unwrap();
+            }
+        }
+        for site in busy {
+            link.copy(site, |_| true);
+        }
+        let mut reader = link.reader_with(LONG, LONG, 2);
+        let mut out = look(&mut reader);
+        link.copy("b", |name| name.number == 1);
+        fs::write(link.arrived("b", 1, Part::Manifest), "nobody signed this").unwrap();
+        link.copy(new, |_| true);
+        let mut seen = BTreeSet::new();
+        for _ in 0..4 {
+            finish(&mut reader, out.remove(0));
+            out.extend(look(&mut reader));
+            seen.extend(out.iter().map(|of| of.origin.0.clone()));
+        }
+        assert!(seen.contains(new), "{new} beside {busy:?}: {seen:?}");
+    }
+}
+
+/// With more busy sites than places, each gets a turn as places come free.
+#[test]
+fn a_busy_site_does_not_keep_the_last_one_waiting() {
+    let sites = ["a", "b", "c", "d", "e"];
+    let link = Link::new(&sites);
+    for site in sites {
+        let mut sender = link.sender(site);
+        for name in ["w", "x", "y", "z"] {
+            sender.put(&block(name)).unwrap();
+        }
+        link.copy(site, |_| true);
+    }
+    let mut reader = link.reader(LONG);
+    let mut out = look(&mut reader);
+    let mut seen: BTreeSet<String> = out.iter().map(|of| of.origin.0.clone()).collect();
+    assert_eq!(seen.len(), 4);
+    for _ in 0..2 {
+        finish(&mut reader, out.remove(0));
+        out.extend(look(&mut reader));
+        seen.extend(out.iter().map(|of| of.origin.0.clone()));
+    }
+    assert!(seen.iter().eq(&sites), "{seen:?}");
+}
+
 /// One site takes half of the places at most, and a start of its sender that
 /// follows another is read before anyone accepts it.
 #[test]
@@ -1015,7 +1137,8 @@ fn a_file_waits_for_the_room_of_those_in_hand() {
     room(u64::MAX);
     finish(&mut reader, given.remove(0));
     let given = look(&mut reader);
-    assert_eq!(sites(&given), ["b", "a", "c", "d"]);
+    // The site served last goes behind those that have had none.
+    assert_eq!(sites(&given), ["b", "c", "d", "a"]);
 }
 
 /// A receiver with a file that has no room is unhealthy until it fits or goes.

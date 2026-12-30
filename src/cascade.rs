@@ -133,6 +133,7 @@ pub fn check_runtime_sections() -> Vec<CascadeError> {
 
 #[cfg(all(
     test,
+    feature = "cli-service",
     feature = "shutdown",
     feature = "config",
     feature = "http",

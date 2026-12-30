@@ -559,24 +559,30 @@ fn a_full_disk_loses_files_picked_up_until_the_work_is_done() {
     use std::cell::Cell;
     use std::io::{Error, ErrorKind};
 
+    /// What one file takes on the disk, in its whole blocks.
+    const FILE: u64 = 1 << 32;
+
     // (the setting, the error, bytes to write, the last number copied, times the
     // work fails, whether it's done, the first file left of 3)
     let full = ErrorKind::StorageFull;
+    let quota = ErrorKind::QuotaExceeded;
     for (is_on, kind, bytes, copied, failures, is_done, first_left) in [
         (true, full, 0, 3, 2_u32, true, 3),
-        (true, ErrorKind::QuotaExceeded, 0, 3, 1, true, 2),
+        (true, quota, 0, 3, 1, true, 2),
         (true, full, 0, 3, 9, false, 4),
         (true, full, 0, 1, 2, false, 2),
         (true, full, u64::MAX, 3, 1, false, 1),
-        // Three files of a data and two manifest blocks. The disk's own room
-        // counts for nothing against a quota.
-        (true, ErrorKind::QuotaExceeded, 26_000, 3, 1, true, 2),
-        (true, ErrorKind::QuotaExceeded, 26_000, 2, 1, false, 1),
-        (true, ErrorKind::QuotaExceeded, 40_000, 3, 1, false, 1),
+        // The disk's own room counts for nothing against a quota, whose files go one
+        // at a time and none where all of them are too few.
+        (true, quota, 2 * FILE, 3, 1, true, 2),
+        (true, quota, 2 * FILE, 2, 2, true, 3),
+        (true, quota, 2 * FILE, 2, 3, false, 3),
+        (true, quota, 2 * FILE + 1, 2, 1, false, 1),
+        (true, quota, 3 * FILE + 1, 3, 1, false, 1),
         (true, ErrorKind::PermissionDenied, 0, 3, 1, false, 1),
         (false, full, 0, 3, 1, false, 1),
     ] {
-        let what = format!("{is_on} {kind} {bytes} {copied} {failures}");
+        let what = format!("{is_on} {kind} {bytes:#x} {copied} {failures}");
         let site = Site::new();
         let settings = Settings {
             drop_sent_when_full: is_on,
@@ -587,6 +593,21 @@ fn a_full_disk_loses_files_picked_up_until_the_work_is_done() {
         for name in ["a", "b", "c"] {
             outbox.put(&block(name)).unwrap();
         }
+        let block = rustix::fs::statvfs(site.dir.path())
+            .unwrap()
+            .f_frsize
+            .max(1);
+        let there = names(&site.path("files/outbox")).unwrap().into_iter();
+        let first = there.filter(|name| name.number <= bytes / FILE && name.part != Part::List);
+        let files: u64 = first
+            .map(|name| site.path("files/outbox").join(name.to_string()))
+            .map(|path| path.metadata().unwrap().len().next_multiple_of(block))
+            .sum();
+        let bytes = if bytes == u64::MAX {
+            bytes
+        } else {
+            files + bytes % FILE
+        };
         let left = Cell::new(failures);
         let done = outbox.with_room(bytes, |_| {
             let Some(less) = left.get().checked_sub(1) else {
@@ -742,18 +763,29 @@ fn a_copy_counts_before_its_mark_is_written() {
     fs::create_dir(&to).unwrap();
     let copied = Arc::new(AtomicU64::new(0));
     let mut outbox = site.open_with(site.settings(), &copied).unwrap();
-    outbox.put(&block("a")).unwrap();
+    for name in ["a", "b"] {
+        outbox.put(&block(name)).unwrap();
+    }
+    outbox.list().unwrap();
     let mut pickup = outbox.pickup(to.clone()).unwrap();
     // No file can take a folder's name.
     fs::create_dir(&mark).unwrap();
     pickup.run().unwrap_err();
-    assert_eq!(copied.load(Ordering::Relaxed), 1);
+    assert_eq!(site.newest_list(&to).count, 1, "nor the list");
+    assert_eq!(
+        copied.load(Ordering::Relaxed),
+        2,
+        "one doesn't stop the next"
+    );
+    outbox.put(&block("c")).unwrap();
+    pickup.run().unwrap_err();
+    assert_eq!(copied.load(Ordering::Relaxed), 3);
     fs::remove_dir(&mark).unwrap();
     pickup.run().unwrap();
     copied.store(0, Ordering::Relaxed);
     drop(pickup);
     outbox.pickup(to).unwrap();
-    assert_eq!(copied.load(Ordering::Relaxed), 1, "the mark says so too");
+    assert_eq!(copied.load(Ordering::Relaxed), 3, "the mark says so too");
 }
 
 /// Stopped at each step, the copies go on where they were, in order, and a file

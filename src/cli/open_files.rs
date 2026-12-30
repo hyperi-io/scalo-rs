@@ -38,6 +38,10 @@ impl OpenFilesConfig {
 
     /// Raise the limit when the section says so. A refusal is logged, and the
     /// service runs on with the limit it had.
+    #[cfg_attr(
+        not(unix),
+        expect(clippy::unused_self, reason = "there is no such limit to raise")
+    )]
     pub(crate) fn apply(&self) {
         #[cfg(unix)]
         if self.raise_limit {

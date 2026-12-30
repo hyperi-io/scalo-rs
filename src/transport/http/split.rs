@@ -117,13 +117,17 @@ fn array_parts(body: &[u8]) -> BodyParts<'_> {
 }
 
 /// An NDJSON body's lines, when there are two or more and the first is one
-/// whole JSON value, which a pretty-printed object's `{` line is not.
+/// whole JSON value, which a pretty-printed object's `{` line is not. None when
+/// every line is blank.
 fn ndjson_parts(body: &[u8]) -> BodyParts<'_> {
     let first = body
         .split(|&b| b == b'\n')
         .map(<[u8]>::trim_ascii)
         .find(|line| !line.is_empty());
-    if !first.is_some_and(|first| json_depth_within(first, MAX_PARSE_DEPTH) && parses(first)) {
+    let Some(first) = first else {
+        return BodyParts::Each(Vec::new());
+    };
+    if !(json_depth_within(first, MAX_PARSE_DEPTH) && parses(first)) {
         return BodyParts::Whole;
     }
     match Ndjson.decode(body, &LIMITS) {

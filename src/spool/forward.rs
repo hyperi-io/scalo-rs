@@ -20,6 +20,7 @@
 //! does fail it.
 
 use std::collections::VecDeque;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -69,6 +70,9 @@ const UNREADABLE: Duration = Duration::from_mins(1);
 
 /// Blocks stored in a row before the next is twice as large.
 const GROW_AFTER: u32 = 16;
+
+/// Tries in a row that hold a block before it goes on in halves.
+const HALVE_AFTER: u32 = 10;
 
 /// The most `max_block_bytes` can be, well under what one spool entry can.
 const LARGEST_BLOCK: u64 = 32 * 1024 * 1024;
@@ -211,7 +215,9 @@ pub struct StoreForward {
     room: Arc<Semaphore>,
     max_block_bytes: u64,
     disk: Arc<AtomicBool>,
-    progress: Arc<Mutex<Progress>>,
+    /// Asserted unwind-safe so the relay stays `UnwindSafe` as it was: each lock
+    /// writes plain numbers.
+    progress: AssertUnwindSafe<Arc<Mutex<Progress>>>,
     closing: CancellationToken,
     task: tokio::sync::Mutex<Option<JoinHandle<Result<(), SpoolError>>>>,
     #[cfg(feature = "health")]
@@ -322,6 +328,7 @@ impl StoreForward {
             sending: JoinSet::new(),
             retry_at: None,
             failures: 0,
+            holds: 0,
             is_link_up: true,
             check_at: Instant::now(),
         };
@@ -342,7 +349,7 @@ impl StoreForward {
             room: Arc::new(Semaphore::new(room)),
             max_block_bytes: config.max_block_bytes,
             disk,
-            progress,
+            progress: AssertUnwindSafe(progress),
             closing,
             task: tokio::sync::Mutex::new(Some(tokio::spawn(task.run()))),
             #[cfg(feature = "health")]
@@ -487,8 +494,9 @@ struct Search {
     left: usize,
     /// How many go next.
     next: usize,
-    /// The most bytes stored since it began.
-    fits: u64,
+    /// Half of the last block refused for its size, or the most bytes stored since.
+    /// `None` where none was refused.
+    fits: Option<u64>,
 }
 
 /// What the disk last did.
@@ -551,6 +559,8 @@ struct Task<S> {
     /// When a held block goes again.
     retry_at: Option<Instant>,
     failures: u32,
+    /// How often in a row the far end held a block.
+    holds: u32,
     is_link_up: bool,
     /// When a disk that takes no records is looked at next.
     check_at: Instant,
@@ -617,7 +627,8 @@ impl<S: Sender + 'static> Task<S> {
         if self.spool.is_empty() {
             self.written.clear();
         } else if self.written.is_empty() {
-            self.written.extend(self.spool.front_ms());
+            // One that can't be read is 0, so it's asked for once.
+            self.written.push_back(self.spool.front_ms().unwrap_or(0));
         }
         let age = {
             let mut progress = self.progress.lock();
@@ -897,6 +908,10 @@ impl<S: Sender + 'static> Task<S> {
             sent,
         } = block;
         let count = records.len();
+        self.holds = match sent {
+            Sent::Held(_) => self.holds.saturating_add(1),
+            Sent::Stored | Sent::Refused(_) => 0,
+        };
         match sent {
             Sent::Stored => {
                 let now = SystemTime::now();
@@ -914,13 +929,23 @@ impl<S: Sender + 'static> Task<S> {
                     self.note_slow(count, bytes, took);
                 }
                 self.wait(asked);
+                // A sender that posts each record by itself stores those before a
+                // refused one again at every try.
+                if count > 1 && self.holds >= HALVE_AFTER {
+                    self.search = Some(Search {
+                        left: count,
+                        next: count.div_ceil(2),
+                        fits: self.search.as_ref().and_then(|search| search.fits),
+                    });
+                }
             }
             Sent::Refused(_) if count > 1 => {
                 self.loaded.put_back(records);
                 self.search = Some(Search {
                     left: count,
                     next: count / 2,
-                    fits: self.search.as_ref().map_or(0, |search| search.fits),
+                    // Holds can make the next ones smaller than the limit does.
+                    fits: Some(bytes / 2),
                 });
             }
             Sent::Refused(None | Some(TransportError::MessageTooLarge { .. })) => {
@@ -934,7 +959,7 @@ impl<S: Sender + 'static> Task<S> {
                 self.search = Some(Search {
                     left: 1,
                     next: 1,
-                    fits: u64::MAX,
+                    fits: None,
                 });
                 self.note_link(false);
                 self.wait(None);
@@ -949,10 +974,10 @@ impl<S: Sender + 'static> Task<S> {
         if let Some(search) = &mut self.search {
             search.left = search.left.saturating_sub(count);
             search.next = (search.left / 2).max(1);
-            search.fits = search.fits.max(bytes);
+            search.fits = search.fits.map(|fits| fits.max(bytes));
             if search.left == 0 {
                 // Each record was taken, so they were too much at once.
-                self.block_bytes = self.block_bytes.min(search.fits);
+                self.block_bytes = self.block_bytes.min(search.fits.unwrap_or(u64::MAX));
                 self.streak = 0;
                 self.search = None;
             }

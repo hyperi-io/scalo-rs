@@ -59,6 +59,8 @@ fn child(test: &str, ending: &str) -> Command {
         .args(["--exact", test, "--nocapture", "--test-threads", "1"])
         .env(CHILD, ending)
         .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LOG")
+        .env_remove("LOG_LEVEL")
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     child
@@ -94,20 +96,25 @@ fn lines_queued_at_process_exit_reach_stderr() {
     assert_eq!(stderr.matches("queued line").count(), LINES, "{stderr}");
 }
 
+/// Also when the panic can't unwind, so the process aborts with no exit hook run.
 #[test]
 fn lines_queued_before_a_panic_come_before_its_message() {
-    if std::env::var(CHILD).as_deref() == Ok("panic") {
+    const TEST: &str = "lines_queued_before_a_panic_come_before_its_message";
+    if let Ok(ending) = std::env::var(CHILD) {
         log_lines(LogFormat::Text);
+        if ending == "abort" {
+            cannot_unwind();
+        }
         panic!("ending on a panic");
     }
-    let stderr = child_stderr(
-        "lines_queued_before_a_panic_come_before_its_message",
-        "panic",
-    );
-    assert_eq!(stderr.matches("queued line").count(), LINES, "{stderr}");
-    let last_line = stderr.rfind("queued line").expect("a logged line");
-    let message = stderr.find("ending on a panic").expect("the panic message");
-    assert!(last_line < message, "every line precedes the panic message");
+    for (ending, message) in [("panic", "ending on a panic"), ("abort", "no way out")] {
+        let stderr = child_stderr(TEST, ending);
+        let queued = stderr.matches("queued line").count();
+        assert_eq!(queued, LINES, "{ending}: {stderr}");
+        let last_line = stderr.rfind("queued line").expect("a logged line");
+        let message = stderr.find(message).expect("the panic message");
+        assert!(last_line < message, "{ending}: every line precedes it");
+    }
 }
 
 /// A value that panics as it is written.

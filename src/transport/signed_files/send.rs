@@ -205,7 +205,7 @@ impl SignedFileSender {
         };
         tracing::warn!(error = %stop, "signed files: a block could not be written");
         match stop {
-            Stop::NoRoom | Stop::NotPickedUp => SendResult::RetryAfter(NO_ROOM_WAIT),
+            Stop::NoRoom(_) | Stop::NotPickedUp => SendResult::RetryAfter(NO_ROOM_WAIT),
             Stop::Disk(_) => SendResult::Backpressured,
             Stop::Transport(e) if e.is_undeliverable() => SendResult::Reject(e),
             Stop::Transport(e) => SendResult::Fatal(e),

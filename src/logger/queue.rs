@@ -654,6 +654,36 @@ mod tests {
         }
     }
 
+    /// A writer that says whether its thread is [`Writing`].
+    struct Asks(Sender<bool>);
+
+    impl Write for Asks {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let _ = self.0.send(is_writing());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The writer thread, and one that masks a line, say so to the panic hook.
+    #[test]
+    fn a_thread_that_writes_a_line_says_so() {
+        let (tell, told) = mpsc::channel();
+        let queue = LineQueue::spawn(Asks(tell.clone()), QueueConfig::default()).unwrap();
+        queue.line().write_all(b"line\n").unwrap();
+        assert!(queue.flush(Duration::from_secs(5)));
+        assert_eq!(told.try_iter().collect::<Vec<bool>>(), [true], "the writer");
+
+        let masked = subscriber(move || Asks(tell.clone()), false);
+        tracing::subscriber::with_default(masked, || tracing::info!("line"));
+        let masking: Vec<bool> = told.try_iter().collect();
+        assert!(!masking.is_empty() && masking.iter().all(|is| *is));
+        assert!(!is_writing(), "not once it's done");
+    }
+
     /// A writer whose every write fails.
     struct Broken;
 

@@ -180,6 +180,8 @@ fn probe(settings: &str) -> (Option<u64>, Vec<Value>) {
         .env(PROBE_CONFIG, &path)
         .env("PRESTOP_DELAY_SECS", "0")
         .env_remove("RUST_BACKTRACE")
+        .env_remove("RUST_LOG")
+        .env_remove("LOG_LEVEL")
         .output()
         .expect("the test binary re-runs");
     let stdout = String::from_utf8_lossy(&ended.stdout);

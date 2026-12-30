@@ -84,11 +84,10 @@ impl Pickup {
         })
     }
 
-    /// Copy every file after the mark, then the newest list.
+    /// Copy every file after the mark, then the newest list. A mark that can't be
+    /// written stops neither: each file copied is one a full disk can lose.
     pub(super) fn run(&mut self) -> io::Result<()> {
-        if !self.is_marked {
-            self.mark()?;
-        }
+        let mut marked = if self.is_marked { Ok(()) } else { self.mark() };
         let last = self.last.load(Ordering::Acquire);
         let (files, newest_list) = look(last, || names(&self.outbox))?;
         for manifest in &files {
@@ -98,15 +97,14 @@ impl Pickup {
             };
             self.copy(&data)?;
             self.copy(manifest)?;
-            // Before the mark, so a disk too full for it can lose the file.
             self.last.store(manifest.number, Ordering::Release);
-            self.mark()?;
+            marked = self.mark();
         }
         if let Some(name) = newest_list.filter(|name| name.number > self.list) {
             self.copy(&name)?;
             self.list = name.number;
         }
-        Ok(())
+        marked
     }
 
     fn mark(&mut self) -> io::Result<()> {

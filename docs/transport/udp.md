@@ -98,7 +98,7 @@ Each record arrives as it was sent, key, headers and timestamp included, with it
 Every message has a number and says how many records came before it, so the receiver counts what never came:
 
 - `udp_messages_total{outcome}`: messages `received`, `repaired` (made with repair packets), `incomplete`, `lost`, `refused` (no room, or intake held) or `corrupt`.
-- `udp_records_lost_total`: records in messages that didn't arrive.
+- `udp_records_lost_total`: records in messages that didn't arrive. After a receiver restart, that has what the old process took from a sender still at message 64 or below.
 - `transport_dropped_total{transport="udp",reason}`: packets, by `kernel`, `ip_filter`, `version`, `crc`, `malformed`, `too_large`, `mismatch`, `repeat`, `late` or `sessions_full`.
 - `udp_sessions`: senders now.
 - `udp_sessions_ended_total{tail}`: senders that ended, `known` when a heartbeat had covered every message seen and `unknown` when more may have been sent.

@@ -192,11 +192,15 @@ fn file_headers(files: &BTreeMap<String, HeaderFile>) -> TransportResult<HeaderM
 }
 
 /// Headers the sender puts on a request, which one from a file would double.
-const SENDER_HEADERS: [&str; 4] = [
+const SENDER_HEADERS: [&str; 8] = [
+    "connection",
     "content-encoding",
     "content-length",
     "content-type",
+    "host",
     "traceparent",
+    "transfer-encoding",
+    "user-agent",
 ];
 
 /// `stored_count` compiled, once no header it or `header_files` names is set
@@ -520,6 +524,11 @@ impl Sender {
         })
     }
 
+    /// Whether only a counted answer ends a record.
+    pub(super) const fn counts(&self) -> bool {
+        self.count.is_some()
+    }
+
     /// Whether the proxy is refusing CONNECT, for the transport's readiness.
     pub(super) fn refusals(&self) -> Refusals {
         self.refusals.clone()
@@ -591,17 +600,34 @@ impl Sender {
         self.files.check(check, wait, rebuild).await
     }
 
-    /// Whether the next send may go with other headers than `sent`. Another send
-    /// may have put them in already, or a slow mount still be giving them.
-    async fn has_new_headers(&self, sent: &Arc<HeaderMap>, wait: Duration) -> bool {
-        self.refresh(Check::Now, wait).await
-            || !Arc::ptr_eq(sent, &self.file_headers.load())
-            || self.files.is_checking()
+    /// After a `status` that turns a credential down: whether the next send goes
+    /// with other headers than `sent`, which another send may have put in already,
+    /// and whether a slow mount may still be giving them.
+    async fn look_again(
+        &self,
+        status: StatusCode,
+        sent: &Arc<HeaderMap>,
+        wait: Duration,
+    ) -> (bool, bool) {
+        if !matches!(status.as_u16(), 401 | 403) {
+            return (false, false);
+        }
+        let has_changed = self.refresh(Check::Now, wait).await;
+        // One that ends after this question has its headers in by the next.
+        let is_checking = self.files.is_checking();
+        let is_other = !Arc::ptr_eq(sent, &self.file_headers.load());
+        (has_changed || is_other, is_checking)
     }
 
     /// What `status` and the headers with it say about a body of `records`.
     fn answer(&self, status: StatusCode, headers: &HeaderMap, records: usize) -> Answer {
         match (classify(status, &self.success), &self.count) {
+            // Accepted isn't stored, unless the config lists it.
+            (Answer::Delivered, Some(_))
+                if status == StatusCode::ACCEPTED && self.success.is_empty() =>
+            {
+                Answer::Unstored(LinkFault::StatusNotStored(status.as_u16()))
+            }
             (Answer::Delivered, Some(count)) if !count.confirms(headers, records) => {
                 Answer::Unstored(LinkFault::Unconfirmed)
             }
@@ -777,13 +803,14 @@ impl Sender {
                     reasons.push(format!("{shown} {fault}{hint}"));
                 }
                 Answer::Hold => {
-                    // The next send goes with the credential a secret store has written since.
-                    let is_credential =
-                        matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN);
                     let wait = deadline.saturating_duration_since(Instant::now()) / (left + 1);
-                    retry |= is_credential && self.has_new_headers(&file_headers, wait).await;
+                    let (is_renewed, is_checking) =
+                        self.look_again(status, &file_headers, wait).await;
+                    retry |= is_renewed || is_checking;
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP endpoint refused the request");
-                    faults.unstored(LinkFault::Misconfigured, &shown);
+                    if !is_renewed {
+                        faults.unstored(LinkFault::Misconfigured, &shown);
+                    }
                     HttpTransport::count_send_error();
                     reasons.push(format!("{shown}: HTTP {status}"));
                 }

@@ -6,6 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
@@ -26,8 +27,10 @@ struct FarEnd {
     is_up: AtomicBool,
     stored: Mutex<Vec<Bytes>>,
     tries: AtomicUsize,
-    /// How many it took.
-    blocks: AtomicUsize,
+    /// The size of each it took.
+    blocks: Mutex<Vec<usize>>,
+    /// What it says to the next of several records, before it looks at them.
+    says: Mutex<VecDeque<SendResult>>,
     /// Milliseconds each block takes.
     takes_ms: AtomicU64,
     /// Whether it's each record that takes them.
@@ -38,6 +41,8 @@ struct FarEnd {
     most: AtomicUsize,
     /// A record it has no permission for, which isn't a matter of size.
     forbids: Mutex<Option<Bytes>>,
+    /// Whether it takes a block's records one by one, up to the one it forbids.
+    takes_each: AtomicBool,
     /// Whether it says that it has a filter for [`DEAD`].
     says_it_filters: AtomicBool,
 }
@@ -55,12 +60,14 @@ impl FarEnd {
             is_up: AtomicBool::new(is_up),
             stored: Mutex::default(),
             tries: AtomicUsize::new(0),
-            blocks: AtomicUsize::new(0),
+            blocks: Mutex::default(),
+            says: Mutex::default(),
             takes_ms: AtomicU64::new(0),
             takes_ms_each: AtomicBool::new(false),
             gives_up_ms: AtomicU64::new(u64::MAX),
             most: AtomicUsize::new(usize::MAX),
             forbids: Mutex::default(),
+            takes_each: AtomicBool::new(false),
             says_it_filters: AtomicBool::new(false),
         })
     }
@@ -77,12 +84,21 @@ impl FarEnd {
         if !self.is_up.load(Ordering::Relaxed) {
             return SendResult::Backpressured;
         }
-        let too_large = |bytes: usize| {
-            SendResult::Reject(TransportError::MessageTooLarge {
-                bytes,
-                detail: "over the limit".into(),
-            })
-        };
+        if payloads.len() > 1
+            && let Some(said) = self.says.lock().pop_front()
+        {
+            return said;
+        }
+        if self.takes_each.load(Ordering::Relaxed) {
+            let forbids = self.forbids.lock().clone();
+            for payload in payloads {
+                if Some(&payload) == forbids.as_ref() {
+                    return SendResult::Backpressured;
+                }
+                self.stored.lock().push(payload);
+            }
+            return SendResult::Ok;
+        }
         if payloads.len() > self.most.load(Ordering::Relaxed) {
             return too_large(payloads.len() * LONGEST);
         }
@@ -97,10 +113,17 @@ impl FarEnd {
         {
             return SendResult::Reject(TransportError::Send("forbidden".into()));
         }
-        self.blocks.fetch_add(1, Ordering::Relaxed);
+        self.blocks.lock().push(payloads.len());
         self.stored.lock().extend(payloads);
         SendResult::Ok
     }
+}
+
+fn too_large(bytes: usize) -> SendResult {
+    SendResult::Reject(TransportError::MessageTooLarge {
+        bytes,
+        detail: "over the limit".into(),
+    })
 }
 
 async fn until(met: impl Fn() -> bool) {
@@ -189,6 +212,14 @@ fn quick(path: &Path) -> StoreForwardConfig {
         retry_ms: 5,
         max_retry_ms: 20,
         ..StoreForwardConfig::new(path)
+    }
+}
+
+/// [`quick`], where no stall of the host makes an answer a slow one.
+fn patient(path: &Path) -> StoreForwardConfig {
+    StoreForwardConfig {
+        send_timeout_ms: 3_600_000,
+        ..quick(path)
     }
 }
 
@@ -304,44 +335,127 @@ async fn the_age_is_that_of_the_block_in_front() {
     let recorder = DebuggingRecorder::new();
     let shown = recorder.snapshotter();
     let recording = ::metrics::set_default_local_recorder(&recorder);
+    let dir = tempdir().unwrap();
+    // Two blocks are due together and go one at a time, so the second waits.
+    let block = encode(&[record("old")]).len() as u64;
+    let config = StoreForwardConfig {
+        max_block_bytes: block,
+        ..quick(dir.path())
+    };
+    let far = FarEnd::new(true);
+    // An age is in whole milliseconds.
+    far.takes_ms.store(5, Ordering::Relaxed);
+    let relay =
+        StoreForward::open_gathering(&config, Arc::clone(&far), Gather::new(2 * block, HOUR));
+    let relay = relay.await.unwrap();
+    let old = Duration::from_millis(500);
+    relay.store(&[record("old")]).await.unwrap();
+    tokio::time::sleep(old).await;
+    assert!(relay.status().oldest_waiting >= Some(old));
+    assert_eq!(far.tries.load(Ordering::Relaxed), 0, "it waits for more");
+    let stored = Instant::now();
+    relay.store(&[record("new")]).await.unwrap();
+    assert_eq!(far.stored(1).await, ["old"]);
+    until(|| relay.status().waiting_blocks == 1).await;
+    let left = relay.status().oldest_waiting.unwrap();
+    // The two clocks can be a little apart.
+    let most = stored.elapsed() + Duration::from_millis(50);
+    assert!(left <= most, "{left:?} is over {most:?}");
+    // One snapshot, since each sets the gauges back to 0.
+    let shown = shown.snapshot().into_vec();
     let gauge = |name: &str| {
-        let shown = shown.snapshot().into_vec().into_iter();
-        let mut shown = shown.filter(|(key, ..)| key.key().name() == name);
+        let mut shown = shown.iter().filter(|(key, ..)| key.key().name() == name);
         match shown.next() {
             Some((.., DebugValue::Gauge(value))) => value.into_inner(),
             other => panic!("{name}: {other:?}"),
         }
     };
-    let dir = tempdir().unwrap();
-    // A send takes one block, and the one behind it then waits to be gathered.
-    let config = StoreForwardConfig {
-        max_block_bytes: encode(&[record("old")]).len() as u64,
-        ..quick(dir.path())
-    };
-    let mut spool = Spool::open(config.spool()).await.unwrap();
-    spool.push(&encode(&[record("old")])).await.unwrap();
-    spool.close().await.unwrap();
-    let old = Duration::from_millis(500);
-    tokio::time::sleep(old).await;
-
-    let far = FarEnd::new(false);
-    let relay = StoreForward::open_gathering(&config, Arc::clone(&far), Gather::new(1 << 20, HOUR));
-    let relay = relay.await.unwrap();
-    until(|| far.tries.load(Ordering::Relaxed) > 0).await;
-    assert!(gauge("store_forward_oldest_seconds") >= old.as_secs_f64());
-    let stored = Instant::now();
-    relay.store(&[record("new")]).await.unwrap();
-    assert!(relay.status().oldest_waiting >= Some(old));
-    far.takes_ms.store(300, Ordering::Relaxed);
-    far.is_up.store(true, Ordering::Relaxed);
-    until(|| relay.status().waiting_blocks == 1).await;
-    let left = relay.status().oldest_waiting.unwrap();
-    until(|| gauge("store_forward_last_stored_timestamp_seconds") > 1.7e9).await;
-    // The two clocks can be a little apart.
-    let most = stored.elapsed() + Duration::from_millis(50);
-    assert!(left <= most, "{left:?} is over {most:?}");
-    assert!(gauge("store_forward_oldest_seconds") <= most.as_secs_f64());
+    let oldest = gauge("store_forward_oldest_seconds");
+    assert!(oldest > 0.0 && oldest <= most.as_secs_f64(), "{oldest}");
+    assert!(gauge("store_forward_last_stored_timestamp_seconds") > 1.7e9);
     drop(recording);
+}
+
+/// A sender that posts each record by itself stores those before a refused one
+/// again at each try, so after some tries they go alone. The refused one stays,
+/// and those behind it arrive once it's taken.
+#[tokio::test]
+async fn a_refused_record_does_not_send_those_before_it_for_ever() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    far.takes_each.store(true, Ordering::Relaxed);
+    *far.forbids.lock() = Some("bad".into());
+    let relay = StoreForward::open(&patient(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let block = ["a", "b", "bad", "c", "d"].map(record);
+    relay.store(&block).await.unwrap();
+    let tries = HALVE_AFTER as usize + 20;
+    until(|| far.tries.load(Ordering::Relaxed) > tries).await;
+    let stored = far.stored.lock().clone();
+    for early in ["a", "b"] {
+        let times = stored.iter().filter(|payload| *payload == early).count();
+        assert_eq!(
+            times,
+            HALVE_AFTER as usize + 2,
+            "{early}: of 5, of 3, alone"
+        );
+    }
+    assert_eq!(stored.len(), 2 * (HALVE_AFTER as usize + 2), "no other");
+    assert_eq!(relay.status().waiting_blocks, 1, "a restart has the rest");
+    assert_eq!(set_aside(dir.path()).len(), 0);
+    *far.forbids.lock() = None;
+    let all = far.stored(stored.len() + 3).await;
+    assert_eq!(all[stored.len()..], ["bad", "c", "d"]);
+}
+
+/// After an outage long enough for single records, the blocks are as large as
+/// they were before it.
+#[tokio::test]
+async fn blocks_have_their_size_again_after_a_long_outage() {
+    for size in [32, 6] {
+        let dir = tempdir().unwrap();
+        let far = FarEnd::new(false);
+        let relay = StoreForward::open(&patient(dir.path()), Arc::clone(&far))
+            .await
+            .unwrap();
+        let block: Vec<Record> = (0..size).map(|n| record(&n.to_string())).collect();
+        relay.store(&block).await.unwrap();
+        let tries = HALVE_AFTER as usize + 20;
+        until(|| far.tries.load(Ordering::Relaxed) > tries).await;
+        far.is_up.store(true, Ordering::Relaxed);
+        far.stored(size).await;
+        assert_eq!(*far.blocks.lock(), [1, 1, size - 2]);
+    }
+}
+
+/// A far end's size limit is learned on either side of an outage, and the blocks
+/// aren't left as small as the outage made them.
+#[tokio::test]
+async fn a_size_limit_is_learned_through_an_outage() {
+    let holds = |more| {
+        let held = std::iter::repeat_with(|| SendResult::Backpressured);
+        held.take(HALVE_AFTER as usize + more)
+    };
+    let limit_first = std::iter::once(too_large(LONGEST)).chain(holds(2));
+    // (what it says first, the most records it takes, the blocks it takes, all tries)
+    for (says, most, blocks, tries) in [
+        (holds(0).collect(), 2, vec![2, 1, 1, 2, 2, 2, 2, 2, 2], 21),
+        (limit_first.collect(), 15, vec![1, 1, 8, 6], 17),
+    ] {
+        let dir = tempdir().unwrap();
+        let far = FarEnd::new(true);
+        far.most.store(most, Ordering::Relaxed);
+        *far.says.lock() = says;
+        let relay = StoreForward::open(&patient(dir.path()), Arc::clone(&far))
+            .await
+            .unwrap();
+        let block: Vec<Record> = (10..26).map(|n| record(&n.to_string())).collect();
+        relay.store(&block).await.unwrap();
+        far.stored(16).await;
+        assert_eq!(*far.blocks.lock(), blocks);
+        assert_eq!(far.tries.load(Ordering::Relaxed), tries);
+    }
 }
 
 /// A read gives the time each of its items was written.
@@ -504,6 +618,27 @@ async fn a_disk_that_fails_to_read_holds_the_queue_for_a_while() {
     }
 }
 
+/// Reads that fail aren't holds, so the first hold after them halves no block.
+#[tokio::test]
+async fn reads_that_fail_do_not_halve_a_block() {
+    use crate::yaque::fault;
+
+    let dir = tempdir().unwrap();
+    let config = patient(dir.path());
+    let mut spool = Spool::open(config.spool()).await.unwrap();
+    let block = ["a", "b", "c", "d"].map(record);
+    spool.push(&encode(&block)).await.unwrap();
+    spool.close().await.unwrap();
+    let far = FarEnd::new(true);
+    far.says.lock().push_back(SendResult::Backpressured);
+    let _relay = StoreForward::open(&config, Arc::clone(&far)).await.unwrap();
+    fault::fail_reads(true);
+    until(|| fault::failed_reads() > 2 * HALVE_AFTER).await;
+    fault::fail_reads(false);
+    far.stored(4).await;
+    assert_eq!(*far.blocks.lock(), [4]);
+}
+
 /// A damaged entry between good ones is set aside, and those behind it arrive.
 #[tokio::test]
 async fn a_damaged_entry_does_not_stop_the_queue() {
@@ -604,7 +739,7 @@ async fn a_gathered_block_goes_once_it_is_full() {
     until(|| far.tries.load(Ordering::Relaxed) > 1).await;
     far.is_up.store(true, Ordering::Relaxed);
     assert_eq!(far.stored(2).await, [one, two]);
-    assert_eq!(far.blocks.load(Ordering::Relaxed), 1);
+    assert_eq!(far.blocks.lock().len(), 1);
     tokio::time::sleep(rest).await;
     assert_eq!(far.stored.lock().len(), 2);
 }

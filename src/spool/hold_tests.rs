@@ -980,7 +980,9 @@ async fn a_pop_leaves_what_no_peek_returned() {
         // Reads into the next segment, so the first is opened again.
         assert_eq!(spool.peek_many(4, u64::MAX).await.unwrap().len(), 4);
         remove(&path.join("0.q"));
-        std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)), "{policy:?}");
+        for _ in 0..2 {
+            std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)), "{policy:?}");
+        }
         assert_eq!(spool.peek().await.unwrap(), Some(record(3)), "{policy:?}");
         // Setting the front aside passes the lost segment before the pop does.
         assert_eq!(spool.peek_many(4, u64::MAX).await.unwrap().len(), 4);
@@ -993,6 +995,9 @@ async fn a_pop_leaves_what_no_peek_returned() {
         spool.pop_many(1).await.unwrap();
         spool.pop().await.unwrap();
         assert_eq!(spool.peek().await.unwrap(), Some(record(8)), "{policy:?}");
+        // A clear takes what was peeked with it.
+        spool.clear().unwrap();
+        spool.pop().await.unwrap();
     }
     // With no record after it, there is nothing to leave.
     let dir = tempdir().unwrap();
@@ -1016,7 +1021,11 @@ async fn a_pop_leaves_what_no_peek_returned() {
     remove(&path.join("0.q"));
     flip(&path.join("1.q"), 0, 0x04);
     std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)));
-    assert_eq!(spool.peek().await.unwrap(), None);
+    // The new queue's first isn't what was peeked.
+    spool.push(&record(9)).await.unwrap();
+    std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)));
+    assert_eq!(spool.peek().await.unwrap(), Some(record(9)));
+    spool.pop().await.unwrap();
 }
 
 /// `pop` takes the record `peek` returned, under every policy.

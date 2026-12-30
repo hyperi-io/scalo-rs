@@ -176,7 +176,8 @@ impl Files {
     ///
     /// A failed rebuild leaves the client as it was, is logged once for each
     /// change, and is tried again at every check. A caller that goes away, or has
-    /// waited `wait` or [`LONGEST_WAIT`](Self::LONGEST_WAIT), doesn't stop a check.
+    /// waited `wait` or [`LONGEST_WAIT`](Self::LONGEST_WAIT), doesn't stop a check
+    /// that has begun.
     pub(crate) async fn check(
         &self,
         when: Check,

@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use scalo::spool::{Gather, StoreForward, StoreForwardConfig};
-use scalo::transport::signed_files::SITE_HEADER;
+use scalo::transport::signed_files::{SITE_HEADER, SignedFileGap, SignedFileState};
 use scalo::transport::{
     DeliveryStatus, PayloadFormat, Record, RecordMeta, SignedFileReceiver, SignedFileSender,
     SignedFilesConfig, SignedFilesListenConfig, TransportBase as _, TransportReceiver as _,
@@ -492,6 +492,10 @@ async fn records_outlive_kills_and_a_link_that_loses_files() {
     );
 }
 
+/// Room for the reader's state on the small disk, and too little for a copy.
+#[cfg(target_os = "linux")]
+const NO_COPY: usize = 8 * 1024;
+
 /// Fill the small disk `on` to all but `room` bytes.
 #[cfg(target_os = "linux")]
 fn fill(on: &Path, room: usize) {
@@ -500,6 +504,17 @@ fn fill(on: &Path, room: usize) {
     let bytes = filler.metadata().expect("its size").len();
     let left = bytes.saturating_sub(room as u64);
     filler.set_len(left).expect("leave some room");
+}
+
+/// The copies this process has open on the small disk `on`. They have no name.
+#[cfg(target_os = "linux")]
+fn copies(on: &Path) -> usize {
+    let on = fs::canonicalize(on).expect("the disk's own path");
+    let open = fs::read_dir("/proc/self/fd").expect("what is open");
+    let files = open.filter_map(|file| fs::read_link(file.ok()?.path()).ok());
+    files
+        .filter(|file| file.starts_with(&on) && file.to_string_lossy().ends_with(" (deleted)"))
+        .count()
 }
 
 /// A record that doesn't compress, of the number `number`.
@@ -556,36 +571,46 @@ async fn run_on_a_small_disk(dir: &Path) {
         numbers.iter().copied().eq(1..=last),
         "a file for each record"
     );
+    for name in names(&outbox).iter().filter(|name| number(name).is_some()) {
+        let len = outbox.join(name).metadata().expect("a file").len();
+        assert!(len > NO_COPY as u64, "{name}: {len}");
+    }
 
     let mut arrived = Vec::new();
     let state = disk.join("state");
-    let receiver = reader_of(dir, &outbox, &state).await;
-    let read = async |arrived: &mut Vec<Bytes>| {
+    let read = async |receiver: &SignedFileReceiver, arrived: &mut Vec<Bytes>| {
         let batch = receiver.recv(1).await.expect("records");
         let released = receiver.commit(&batch.commit_tokens).await;
         released.expect("released");
         arrived.extend(batch.records.into_iter().map(|record| record.payload));
     };
+    let receiver = reader_of(dir, &outbox, &state).await;
     until("the first record is here", 1, async || {
-        read(&mut arrived).await;
+        read(&receiver, &mut arrived).await;
         arrived.len()
     })
     .await;
-    // It can't copy the next file.
-    fill(&disk, 0);
-    until("the reader has no room", false, async || {
-        read(&mut arrived).await;
-        receiver.is_healthy()
+    // Closed while the disk fills, or a copy it has would make room for the next.
+    receiver.close().await.expect("the receiver closes");
+    until("its copies are gone", 0, async || copies(&disk)).await;
+    fill(&disk, NO_COPY);
+    let receiver = reader_of(dir, &outbox, &state).await;
+    until("the reader has no room", (true, false), async || {
+        read(&receiver, &mut arrived).await;
+        let gaps = receiver.gaps().await.expect("what is missing");
+        let is_short = |gap: &SignedFileGap| gap.state == SignedFileState::NoRoom;
+        (gaps.iter().any(is_short), receiver.is_healthy())
     })
     .await;
+    assert_eq!(arrived.len(), 1);
     for room in rooms.iter().cycle().take(4 * rooms.len()) {
         fill(&disk, *room);
-        read(&mut arrived).await;
+        read(&receiver, &mut arrived).await;
         fs::remove_file(&filler).expect("make room");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     until("every record is here", rooms.len(), async || {
-        read(&mut arrived).await;
+        read(&receiver, &mut arrived).await;
         arrived.len()
     })
     .await;
@@ -625,7 +650,14 @@ async fn run_out_of_room_with_files_picked_up(dir: &Path) {
     let mut config = config(dir, "in/files", "site.key");
     config.pickup_path = Some(pickup.clone());
     config.drop_sent_when_full = true;
+    // One due while the disk is full would lose a file for its own room.
+    config.list_interval_ms = 3_600_000;
     let sender = SignedFileSender::open(&config).await.expect("a sender");
+    let newest_list = || names(&outbox).into_iter().rfind(|name| is_list(name));
+    until("its first list is here", true, async || {
+        newest_list().is_some()
+    })
+    .await;
     let numbers = |dir: &Path| -> BTreeSet<u64> {
         let names = names(dir);
         names.iter().filter_map(|name| number(name)).collect()
@@ -680,7 +712,6 @@ async fn run_out_of_room_with_files_picked_up(dir: &Path) {
             .collect();
         assert_eq!(dropped, [DebugValue::Counter(first - 1)]);
     }
-    let newest_list = || names(&outbox).into_iter().rfind(|name| is_list(name));
     let before = newest_list();
     fill(&disk, 0);
     sender.close().await.expect("the sender closes");

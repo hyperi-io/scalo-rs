@@ -58,6 +58,17 @@ struct HealthEntry {
     check: HealthCheck,
 }
 
+/// What readiness last found.
+#[derive(Default)]
+struct Failing {
+    /// Which read it was. Two can overlap, and the later one stands.
+    read: u64,
+    names: BTreeSet<String>,
+}
+
+/// Source of [`Failing::read`].
+static NEXT_READ: AtomicU64 = AtomicU64::new(1);
+
 /// Source of [`HealthEntry::id`], unique for the process.
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -102,8 +113,7 @@ pub struct HealthRegistry {
     components: Mutex<Vec<HealthEntry>>,
     /// Names whose `Unhealthy` is reported but never fails readiness.
     report_only: Mutex<Vec<String>>,
-    /// Names that failed readiness when it was last read.
-    failing: Mutex<BTreeSet<String>>,
+    failing: Mutex<Failing>,
 }
 
 /// Global singleton instance.
@@ -115,7 +125,7 @@ impl HealthRegistry {
         Self {
             components: Mutex::new(Vec::new()),
             report_only: Mutex::new(Vec::new()),
-            failing: Mutex::new(BTreeSet::new()),
+            failing: Mutex::default(),
         }
     }
 
@@ -229,39 +239,48 @@ impl HealthRegistry {
     /// line for each that is back.
     #[must_use]
     pub fn is_ready() -> bool {
+        // Before the list is read, or an older list could pass for a newer one.
+        let read = NEXT_READ.fetch_add(1, Ordering::Relaxed);
         let report_only = Self::global()
             .report_only
             .lock()
             .map_or_default(|names| names.clone());
         let components = Self::components();
-        let failing: BTreeSet<String> = components
+        let names: BTreeSet<String> = components
             .iter()
             .filter(|(name, status)| {
                 *status == HealthStatus::Unhealthy && !report_only.contains(name)
             })
             .map(|(name, _)| name.clone())
             .collect();
-        let is_ready = failing.is_empty();
-        Self::log_changes(&components, failing);
+        let is_ready = names.is_empty();
+        Self::log_changes(&components, Failing { read, names });
         is_ready
     }
 
     /// Log what changed since readiness was last read, with no lock held.
-    fn log_changes(components: &[(String, HealthStatus)], failing: BTreeSet<String>) {
+    fn log_changes(components: &[(String, HealthStatus)], now: Failing) {
         let Ok(mut last) = Self::global().failing.lock() else {
             return;
         };
-        if *last == failing {
+        if now.read < last.read {
             return;
         }
-        let before = std::mem::replace(&mut *last, failing.clone());
+        last.read = now.read;
+        if last.names == now.names {
+            return;
+        }
+        let failing = now.names.clone();
+        let before = std::mem::replace(&mut last.names, now.names);
         drop(last);
         for component in failing.difference(&before) {
             tracing::warn!(component = %component, "not ready: a component is unhealthy");
         }
         for component in before.difference(&failing) {
-            // One that left the registry didn't recover.
-            if components.iter().any(|(name, _)| name == component) {
+            // One that left the registry, or fails for the report alone, didn't recover.
+            let mut statuses = components.iter().filter(|(name, _)| name == component);
+            let is_down = |(_, status): &(String, HealthStatus)| *status == HealthStatus::Unhealthy;
+            if statuses.clone().next().is_some() && !statuses.any(is_down) {
                 tracing::info!(component = %component, "a component that failed readiness is back");
             }
         }
@@ -343,7 +362,7 @@ impl HealthRegistry {
             report_only.clear();
         }
         if let Ok(mut failing) = registry.failing.lock() {
-            failing.clear();
+            failing.names.clear();
         }
     }
 }
@@ -500,6 +519,12 @@ mod tests {
         let database = Arc::clone(&is_up);
         HealthRegistry::register("database", move || match database.load(Ordering::Relaxed) {
             0 => HealthStatus::Unhealthy,
+            // It goes down as one read ends, and a later read says so first.
+            2 => {
+                database.store(0, Ordering::Relaxed);
+                assert!(!HealthRegistry::is_ready());
+                HealthStatus::Healthy
+            }
             _ => HealthStatus::Degraded,
         });
         HealthRegistry::register("mirror", || HealthStatus::Unhealthy);
@@ -524,6 +549,13 @@ mod tests {
             assert_eq!(back.lines().count(), 1, "{back}");
             assert!(back.contains(" INFO "), "{back}");
             assert!(back.contains("component=database"), "{back}");
+            is_up.store(2, Ordering::Relaxed);
+            assert!(HealthRegistry::is_ready(), "as it was when asked");
+            let began = read(false);
+            assert_eq!(began.matches(" WARN ").count(), 1, "{began}");
+            assert_eq!(began.lines().count(), 1, "{began}");
+            HealthRegistry::set_report_only(["mirror", "database"]);
+            assert_eq!(read(true), "", "down still, for the report alone");
         });
     }
 

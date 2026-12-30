@@ -207,6 +207,43 @@ mod tests {
         assert_eq!(readiness.answer(), ReadyAnswer::Ready);
     }
 
+    /// The app's check is named once when it begins to fail and once when it's
+    /// back, and not at all while the service starts.
+    #[cfg(feature = "logger")]
+    #[test]
+    fn a_failing_app_check_is_named_once_each_way() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Arc::new(log.reopen().unwrap()))
+            .with_ansi(false)
+            .without_time()
+            .finish();
+        let is_up = Arc::new(AtomicBool::new(false));
+        let readiness = state(ServicePhase::Starting, None);
+        let check = Arc::clone(&is_up);
+        readiness.set_check(Arc::new(move || check.load(Ordering::Relaxed)));
+        let mut before = 0;
+        let mut read = || {
+            for _ in 0..3 {
+                let _ = readiness.answer();
+            }
+            let text = std::fs::read_to_string(log.path()).unwrap();
+            let of_check = text.lines().filter(|line| line.contains("readiness check"));
+            let said: Vec<String> = of_check.skip(before).map(ToString::to_string).collect();
+            before += said.len();
+            said
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(read().is_empty(), "it isn't asked yet");
+            readiness.set_phase(ServicePhase::Running);
+            for (up, level) in [(false, "WARN"), (true, "INFO"), (false, "WARN")] {
+                is_up.store(up, Ordering::Relaxed);
+                let said = read();
+                assert!(said.len() == 1 && said[0].contains(level), "{said:?}");
+            }
+        });
+    }
+
     #[test]
     fn only_ready_is_a_200() {
         assert!(ReadyAnswer::Ready.wire().0);

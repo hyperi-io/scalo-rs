@@ -86,10 +86,11 @@ At process exit on Unix the logger waits up to 2 seconds for the queue to empty,
 
 ## Panics
 
-From `setup` on, a panic is one ERROR line in the log's own format with the target `panic`. It has the message, masked as any line is, the thread, the file and the line, and a backtrace when `RUST_BACKTRACE` asks for one. Rust's plain text doesn't show beside it, so a pipeline that reads JSON gets every panic and no secret from one.
+From `setup` on, a panic is one ERROR line in the log's own format with the target `panic`. It has the message, masked as any line is, the thread, the file and the line, and a backtrace when `RUST_BACKTRACE` asks for one. Rust's plain text doesn't show beside it. In text logs a backtrace, or a message with line breaks, takes several lines.
 
 - The line goes to the queue directly, so `RUST_LOG`, the throttle and the extra layers don't see it.
-- A panic that a task or thread ends on waits for nothing. One that ends the process first waits up to 2 seconds for the queue: any with `panic = "abort"`, one that can't unwind, and one of the main thread on Windows. Rust adds one plain line when it aborts on a panic that can't unwind.
+- It waits up to 10 ms for room in a full queue, as any ERROR line does, and is then dropped and counted.
+- One that ends the process also waits up to 2 seconds for the queue to empty: any with `panic = "abort"`, one that can't unwind, and one of the main thread on Windows. Rust adds one plain line when it aborts on a panic that can't unwind.
 - A panic while a log line is masked or queued is one plain line on stderr that says where.
 - It takes the place of the panic hook set before it, which no longer runs. Set a hook of your own after `setup` and call the one `std::panic::take_hook` returns.
 

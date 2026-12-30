@@ -77,7 +77,7 @@ pub const HTTP_ACCEPTS: Accepts = Accepts::new(
 
 #[cfg(feature = "http-server")]
 use super::ack::AckControl;
-use super::ack::{AcknowledgementsConfig, AcknowledgingReceiver};
+use super::ack::{AcknowledgementsConfig, AcknowledgingReceiver, SinkConfirmation};
 use super::core::{Lifecycle, Meter};
 use super::error::{TransportError, TransportResult};
 #[cfg(feature = "http-server")]
@@ -264,7 +264,8 @@ pub struct HttpTransportConfig {
     #[serde(default)]
     pub compression: Compression,
 
-    /// Statuses that mean the body is stored. Empty, the default, is any 2xx.
+    /// Statuses that mean the body is stored. Empty, the default, is any 2xx, or
+    /// any but 202 with `stored_count`.
     #[serde(default)]
     pub success_status: Vec<u16>,
 
@@ -620,6 +621,10 @@ pub struct HttpTransport {
     #[cfg(feature = "http-server")]
     recv_timeout_ms: u64,
 
+    /// A listener whose answers carry `stored_count`.
+    #[cfg(feature = "http-server")]
+    is_counted: bool,
+
     /// The `acknowledgements` section this transport was built with.
     acknowledgements: AcknowledgementsConfig,
 
@@ -843,13 +848,12 @@ impl HttpTransport {
         )?;
 
         #[cfg(feature = "http-server")]
+        let (armed, hold) = (options.armed, options.max_hold);
+        #[cfg(feature = "http-server")]
         let pending = config
             .listen
             .as_ref()
-            .map(|_| {
-                let max_hold = options.max_hold;
-                hold_registry(config, options.acknowledgements, options.armed, max_hold)
-            })
+            .map(|_| hold_registry(config, options.acknowledgements, armed, hold))
             .transpose()?;
 
         #[cfg(feature = "http-server")]
@@ -957,6 +961,8 @@ impl HttpTransport {
             lifecycle: Lifecycle::new::<Self>(move || !refusals.is_refused()),
             #[cfg(feature = "http-server")]
             recv_timeout_ms: config.recv_timeout_ms,
+            #[cfg(feature = "http-server")]
+            is_counted: config.listen.is_some() && config.stored_count.is_some(),
             acknowledgements: options.acknowledgements,
             #[cfg(feature = "http-server")]
             pending,
@@ -970,8 +976,16 @@ impl HttpTransport {
     ///
     /// `AnyReceiver::from_config` reads it from `<key>.http.acknowledgements`,
     /// and a section present with no `enabled` key turns it on.
+    ///
+    /// A listener with `stored_count` keeps them on, or it would answer with no
+    /// count and its senders would repeat their records for ever.
     #[must_use]
     pub fn with_acknowledgements(mut self, acknowledgements: AcknowledgementsConfig) -> Self {
+        #[cfg(feature = "http-server")]
+        if self.is_counted && !acknowledgements.enabled {
+            tracing::error!("HTTP listen: stored_count needs acknowledgements, so they stay on");
+            return self;
+        }
         self.acknowledgements = acknowledgements;
         #[cfg(feature = "http-server")]
         if let Some(pending) = &self.pending {
@@ -1024,6 +1038,12 @@ fn hold_registry(
     if max_hold.is_zero() {
         return Err(TransportError::Config(
             "max_hold_ms is 0, which answers every held request 503".into(),
+        ));
+    }
+    // It would never answer with a count, so the sender would send for ever.
+    if config.stored_count.is_some() && !acknowledgements.enabled {
+        return Err(TransportError::Config(
+            "HTTP listen: stored_count needs acknowledgements.enabled".into(),
         ));
     }
     Ok(PendingRegistry::new(HoldSettings {
@@ -1348,13 +1368,29 @@ async fn ingest(
         return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     };
 
+    let count = state.count.as_ref().and_then(|count| {
+        let mut sent = request.headers().get_all(&count.sent).iter();
+        let number = sent.next()?.to_str().ok();
+        let number = number.and_then(|number| number.trim().parse::<usize>().ok());
+        Some((count, number.filter(|_| sent.next().is_none())))
+    });
+    if let Some((count, None)) = &count {
+        let answer = format!("{} is not one number of records", count.sent);
+        return (axum::http::StatusCode::BAD_REQUEST, answer).into_response();
+    }
+    // An empty record is an empty body, which its sender can then set aside.
+    let empty = || match count {
+        Some((_, Some(sent))) if sent > 0 => miscounted(0, sent),
+        _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
+    };
+
     let declared = request
         .headers()
         .get(axum::http::header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     match declared {
-        Some(0) => return axum::http::StatusCode::BAD_REQUEST.into_response(),
+        Some(0) => return empty(),
         Some(n) if n > state.max_body_bytes => {
             return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
@@ -1365,15 +1401,6 @@ async fn ingest(
     let Some(mut in_flight) = state.in_flight.try_reserve(reserved) else {
         return budget_spent();
     };
-
-    let count = state.count.as_ref().and_then(|count| {
-        let sent = request.headers().get(&count.sent)?;
-        Some((count, sent.to_str().ok()?.trim().parse::<usize>().ok()))
-    });
-    if let Some((count, None)) = &count {
-        let answer = format!("{} is not a number of records", count.sent);
-        return (axum::http::StatusCode::BAD_REQUEST, answer).into_response();
-    }
 
     // Extract W3C traceparent from incoming HTTP headers for distributed tracing
     #[cfg(feature = "transport-trace")]
@@ -1409,7 +1436,7 @@ async fn ingest(
         return unauthorized(auth, addr, rejection);
     }
     if body.is_empty() {
-        return axum::http::StatusCode::BAD_REQUEST.into_response();
+        return empty();
     }
     // Keep exactly the bytes read. A short body returns the rest of its reservation.
     in_flight.shrink_to(body.len());
@@ -1434,7 +1461,7 @@ async fn ingest(
             Err(e) => return undecoded(e.kind()),
         };
         if decoded.is_empty() {
-            return axum::http::StatusCode::BAD_REQUEST.into_response();
+            return empty();
         }
         bytes::Bytes::from(decoded)
     };
@@ -1451,16 +1478,7 @@ async fn ingest(
         && sent != records
         && !matches!(parts, Split::TooMany(_))
     {
-        tracing::debug!(
-            sent,
-            read = records,
-            "HTTP body refused: its records don't add up"
-        );
-        let answer = format!(
-            "the body reads as {records} records, not the {sent} sent: send fewer per request, \
-             or use the receiver's framing"
-        );
-        return (axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response();
+        return miscounted(records, sent);
     }
     match queue(&state, in_flight, parts, body_len, addr, &captures) {
         // Only in memory, so no count goes with it.
@@ -1478,6 +1496,20 @@ async fn ingest(
         }
         Err(refused) => refused,
     }
+}
+
+/// Refuse a body of `read` records that says it has `sent`, so its sender halves
+/// it.
+#[cfg(feature = "http-server")]
+fn miscounted(read: usize, sent: usize) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
+    tracing::debug!(sent, read, "HTTP body refused: its records don't add up");
+    let answer = format!(
+        "the body reads as {read} records, not the {sent} sent: send fewer per request, or use \
+         the receiver's framing"
+    );
+    (axum::http::StatusCode::PAYLOAD_TOO_LARGE, answer).into_response()
 }
 
 /// Answer a held request from its outcome: 200 once every record was
@@ -1755,6 +1787,15 @@ impl Meter for HttpTransport {
 }
 
 impl TransportSender for HttpTransport {
+    /// `Remote` with `stored_count`, since a 2xx by itself can be a proxy's.
+    fn confirms_delivery(&self) -> SinkConfirmation {
+        if self.sender.as_ref().is_some_and(send::Sender::counts) {
+            SinkConfirmation::Remote
+        } else {
+            SinkConfirmation::None
+        }
+    }
+
     fn has_dead_letter_filter(&self) -> bool {
         self.filter_engine.has_dlq_filters_out()
     }

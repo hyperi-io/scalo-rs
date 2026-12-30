@@ -58,7 +58,7 @@ const KEPT_LISTS: u64 = 48;
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Stop {
     #[error("the disk has no room for the next file")]
-    NoRoom,
+    NoRoom(ErrorKind),
     #[error("`max_kept_bytes` is full of files not yet copied to `pickup_path`")]
     NotPickedUp,
     #[error(transparent)]
@@ -70,7 +70,7 @@ pub(super) enum Stop {
 impl From<io::Error> for Stop {
     fn from(error: io::Error) -> Self {
         if is_full(&error) {
-            Self::NoRoom
+            Self::NoRoom(error.kind())
         } else {
             Self::Disk(error)
         }
@@ -571,46 +571,63 @@ impl Outbox {
         bytes: u64,
         work: impl Fn(&mut Self) -> io::Result<()>,
     ) -> io::Result<()> {
+        let mut freed = 0;
         loop {
             match work(self) {
-                Err(e) if is_full(&e) && self.drop_for(bytes, e.kind())? => {}
+                Err(e) if is_full(&e) && self.drop_for(bytes, e.kind(), &mut freed)? => {}
                 done => return done,
             }
         }
     }
 
-    /// With `drop_sent_when_full`, remove the oldest file copied for pickup, where
-    /// all of them would make room for `bytes`. `why` is what stopped the write.
-    /// False when none went.
-    fn drop_for(&mut self, bytes: u64, why: ErrorKind) -> io::Result<bool> {
-        if !self.settings.drop_sent_when_full || !self.can_free(bytes, why) {
+    /// With `drop_sent_when_full`, remove files copied for pickup to make room for
+    /// `bytes`. `why` is what stopped the write, and `freed` what the tries before
+    /// it freed. False when none went.
+    fn drop_for(&mut self, bytes: u64, why: ErrorKind, freed: &mut u64) -> io::Result<bool> {
+        if !self.settings.drop_sent_when_full {
             return Ok(false);
         }
-        let Some(number) = self.oldest_picked_up() else {
-            return Ok(false);
-        };
-        self.drop_file(number, Some("the disk is full"))?;
-        Ok(true)
+        let files = self.to_drop(bytes, why, *freed);
+        let mut gone = Vec::new();
+        let mut dropped = Ok(());
+        for (number, bytes) in files {
+            dropped = self.drop_file(number);
+            if dropped.is_err() {
+                break;
+            }
+            *freed = freed.saturating_add(bytes);
+            gone.push(number);
+        }
+        self.note_early(&gone, "the disk is full");
+        dropped.map(|()| !gone.is_empty())
     }
 
-    /// Whether `bytes` would fit without the files copied for pickup, in whole
-    /// blocks of the disk.
-    fn can_free(&self, bytes: u64, why: ErrorKind) -> bool {
+    /// The oldest files copied for pickup and the room each takes, as many as it
+    /// takes for `bytes` to fit in whole blocks of the disk. None where all of them,
+    /// with what is `freed`, are too few.
+    fn to_drop(&self, bytes: u64, why: ErrorKind, freed: u64) -> Vec<(u64, u64)> {
         let disk = statvfs(&self.settings.root).ok();
         let block = disk.as_ref().map_or(1, |disk| disk.f_frsize.max(1));
         let in_blocks = |len: u64| len.checked_next_multiple_of(block).unwrap_or(u64::MAX);
-        let picked_up = self.picked_up.load(Ordering::Acquire);
-        let files = self.kept.range(..=picked_up);
-        let files: u64 = files
-            .map(|(_, kept)| in_blocks(kept.data) + in_blocks(kept.manifest))
-            .sum();
+        let needed = in_blocks(bytes.max(1));
         // What a disk has free says nothing of a quota.
-        let free = if why == ErrorKind::QuotaExceeded {
-            Some(0)
-        } else {
-            disk.and_then(|disk| free_bytes(&disk))
-        };
-        free.is_none_or(|free| free.saturating_add(files) >= in_blocks(bytes.max(1)))
+        let free = disk
+            .filter(|_| why != ErrorKind::QuotaExceeded)
+            .and_then(|disk| free_bytes(&disk));
+        let mut room = free.unwrap_or(freed);
+        let mut files = Vec::new();
+        let picked_up = self.picked_up.load(Ordering::Acquire);
+        for (&number, kept) in self.kept.range(..=picked_up) {
+            let bytes = in_blocks(kept.data) + in_blocks(kept.manifest);
+            files.push((number, bytes));
+            room = room.saturating_add(bytes);
+            if room >= needed {
+                // One at a time where nothing says how much is free.
+                files.truncate(free.map_or(1, |_| files.len()));
+                return files;
+            }
+        }
+        Vec::new()
     }
 
     fn oldest_picked_up(&self) -> Option<u64> {
@@ -618,8 +635,7 @@ impl Outbox {
         (number <= self.picked_up.load(Ordering::Acquire)).then_some(number)
     }
 
-    /// Remove a file. `early` is why it goes before `keep_hours`.
-    fn drop_file(&mut self, number: u64, early: Option<&str>) -> io::Result<()> {
+    fn drop_file(&mut self, number: u64) -> io::Result<()> {
         // The manifest first: data alone is a file nobody uses.
         for part in [Part::Manifest, Part::Data] {
             let name = self.name(number, part).to_string();
@@ -628,16 +644,24 @@ impl Outbox {
         if let Some(kept) = self.kept.remove(&number) {
             self.held -= kept.bytes();
         }
-        if let Some(why) = early {
-            metrics::counter!("signed_files_dropped_early_total").increment(1);
-            tracing::warn!(
-                site = %self.state.site,
-                number,
-                why,
-                "signed files: a file went before keep_hours"
-            );
-        }
         Ok(())
+    }
+
+    /// The files `numbers`, oldest first, went before `keep_hours`.
+    fn note_early(&self, numbers: &[u64], why: &str) {
+        let (Some(first), Some(last)) = (numbers.first(), numbers.last()) else {
+            return;
+        };
+        let files = numbers.len();
+        metrics::counter!("signed_files_dropped_early_total").increment(files as u64);
+        tracing::warn!(
+            site = %self.state.site,
+            files,
+            first,
+            last,
+            why,
+            "signed files: files went before keep_hours"
+        );
     }
 
     /// Remove files past their time, then the oldest over `max_kept_bytes`. One
@@ -651,22 +675,27 @@ impl Outbox {
             if !(is_old || self.is_over()) {
                 break;
             }
-            self.drop_file(number, (!is_old).then_some("over max_kept_bytes"))?;
+            self.drop_file(number)?;
+            if !is_old {
+                self.note_early(&[number], "over max_kept_bytes");
+            }
         }
         Ok(())
     }
 
     /// Sign and write the next list. It takes room as a file does.
     pub(super) fn list(&mut self) -> Result<(), Stop> {
+        let (mut bytes, mut freed) = (0, 0);
         loop {
-            match self.write_list() {
-                Err(Stop::NoRoom) if self.drop_for(0, ErrorKind::StorageFull)? => {}
+            match self.write_list(&mut bytes) {
+                Err(Stop::NoRoom(why)) if self.drop_for(bytes, why, &mut freed)? => {}
                 written => return written,
             }
         }
     }
 
-    fn write_list(&mut self) -> Result<(), Stop> {
+    /// Sets `bytes` to the list's size once that is known.
+    fn write_list(&mut self, bytes: &mut u64) -> Result<(), Stop> {
         self.finish()?;
         let state = State {
             lists: self.state.lists + 1,
@@ -693,6 +722,7 @@ impl Outbox {
         let name = self.name(count, Part::List).to_string();
         let staged = staged.join(&name);
         let sealed = list.seal(&self.key)?;
+        *bytes = sealed.len() as u64;
         let publish = || {
             write_synced(&staged, &sealed)?;
             step()?;

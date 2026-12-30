@@ -235,8 +235,10 @@ pub(super) struct Reader {
     starts: BTreeMap<Origin, Start>,
     /// What the last look at the folder found to read.
     queue: VecDeque<Name>,
-    /// The sites it found new files of.
+    /// The sites it found new files of, by their manifests.
     waiting: BTreeSet<String>,
+    /// The site of the last file given out, so the next look begins behind it.
+    last: Option<String>,
     /// The file the copies in hand are to make room for. It goes first in the next
     /// look, or smaller ones would keep taking what those free.
     room_for: Option<Name>,
@@ -288,6 +290,7 @@ impl Reader {
             starts,
             queue: VecDeque::new(),
             waiting: BTreeSet::new(),
+            last: None,
             room_for: None,
             short: BTreeSet::new(),
             tried: None,
@@ -333,7 +336,10 @@ impl Reader {
                 } else {
                     &mut unknown
                 };
-                waiting.insert(name.0.clone());
+                // Anyone can put a site's name on a file, so one rejected ends its wait.
+                if name.3 && !self.told.iter().any(|(of, _)| *of == name.0) {
+                    waiting.insert(name.0.clone());
+                }
                 keep_lowest(into, name, MOST_UNKNOWN);
                 continue;
             };
@@ -347,7 +353,9 @@ impl Reader {
                     done.add(file, start.seen);
                 } else {
                     new.add(file, start.failed);
-                    waiting.insert(name.site);
+                    if name.part == Part::Manifest {
+                        waiting.insert(name.site);
+                    }
                 }
             }
         }
@@ -369,19 +377,25 @@ impl Reader {
             }));
         }
         let unknown = unknown.into_iter().chain(unknown_before);
-        let unknown = unknown.take(MOST_UNKNOWN).enumerate();
+        // One site's rejected names mustn't put another's first file behind them.
+        let mut turns: BTreeMap<String, usize> = BTreeMap::new();
         queue.extend(
-            unknown.map(|(turn, (site, generation, number, is_manifest))| {
-                let name = Name {
-                    site,
-                    generation,
-                    number,
-                    part: part(is_manifest),
-                };
-                (turn, name)
-            }),
+            unknown
+                .take(MOST_UNKNOWN)
+                .map(|(site, generation, number, is_manifest)| {
+                    let next = turns.entry(site.clone()).or_default();
+                    let turn = std::mem::replace(next, *next + 1);
+                    let name = Name {
+                        site,
+                        generation,
+                        number,
+                        part: part(is_manifest),
+                    };
+                    (turn, name)
+                }),
         );
-        queue.sort_by_key(|(turn, _)| *turn);
+        let is_before = |site: &String| self.last.as_ref().is_some_and(|last| site <= last);
+        queue.sort_by_cached_key(|(turn, name)| (*turn, is_before(&name.site), name.site.clone()));
         self.queue = queue.into_iter().map(|(_, name)| name).collect();
         if let Some(first) = self.room_for.take()
             && let Some(at) = self.queue.iter().position(|name| *name == first)
@@ -529,6 +543,7 @@ impl Reader {
         if trouble.is_some_and(|trouble| trouble.state == SignedFileState::NoRoom) {
             start.trouble.remove(&file);
         }
+        self.last = Some(name.site.clone());
         Ok(Some(Checked {
             origin: origin.clone(),
             number,

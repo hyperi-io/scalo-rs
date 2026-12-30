@@ -47,6 +47,8 @@ pub struct Spool {
     decoders: Decoders,
     /// Where the front record starts, once a peek has decoded it.
     peeked: Option<yaque::QueueState>,
+    /// What `peek` returned has gone, so nothing is popped until the next peek.
+    is_front_lost: bool,
     /// Where the front record starts and how many of them, once a
     /// [`peek_many`](Self::peek_many) has decoded them.
     peeked_many: Option<(yaque::QueueState, usize)>,
@@ -152,6 +154,7 @@ impl Spool {
             packed: Vec::new(),
             decoders: Decoders::default(),
             peeked: None,
+            is_front_lost: false,
             peeked_many: None,
             peeked_ms: Vec::new(),
             full,
@@ -485,6 +488,7 @@ impl Spool {
     /// to the next record. Under `Hold` it returns `Corrupted` and the record
     /// stays.
     pub async fn peek(&mut self) -> Result<Option<Vec<u8>>> {
+        self.is_front_lost = false;
         self.peeked = None;
         self.peeked_ms.clear();
         let mut out = Vec::new();
@@ -519,12 +523,12 @@ impl Spool {
     ///
     /// Returns an error if an I/O error occurs, and under the `Hold` policy
     /// for an item [`peek`](Self::peek) could not return, which stays.
-    /// [`SpoolError::Queue`], with nothing removed, when the item `peek` returned
-    /// is no longer in front, such as after its segment file has gone.
+    /// [`SpoolError::Queue`], with nothing removed until the next peek, when the
+    /// item `peek` returned is no longer in front, such as after its segment file
+    /// has gone.
     pub async fn pop(&mut self) -> Result<()> {
-        let peeked = self.peeked.take();
-        let is_peeked = peeked.is_some();
-        if is_peeked && peeked != self.front() {
+        let is_peeked = self.peeked.is_some();
+        if self.is_front_lost || (is_peeked && self.peeked != self.front()) {
             return Err(changed());
         }
         if self.holds() && !is_peeked {
@@ -536,8 +540,10 @@ impl Spool {
         // and nothing is then in front.
         if is_peeked && (live(&mut self.queue)?.receiver.take_changed() || front.is_none()) {
             self.finish(false);
+            self.is_front_lost = true;
             return Err(changed());
         }
+        self.peeked = None;
         if let Some(written) = front {
             self.finish(true);
             self.taken(written);
@@ -685,6 +691,7 @@ impl Spool {
     /// the next record. Under `Hold` it returns `Corrupted` and the record
     /// stays.
     pub async fn pop_front_into(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+        self.is_front_lost = false;
         self.peeked = None;
         loop {
             let Some(written) = self.read_front()? else {
@@ -901,6 +908,9 @@ impl Spool {
     ///
     /// Returns an error if an I/O error occurs.
     pub fn clear(&mut self) -> Result<()> {
+        self.is_front_lost = false;
+        self.peeked = None;
+        self.peeked_many = None;
         loop {
             let queue = live(&mut self.queue)?;
             // Bounded reads, so a large backlog is never in memory at once.

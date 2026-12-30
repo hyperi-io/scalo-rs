@@ -455,7 +455,8 @@ async fn records_that_are_not_json_do_not_stop_a_relay_over_http() {
     let relay = StoreForward::open(&relay_config(&dir.path().join("relay")), Arc::new(sender))
         .await
         .expect("a queue");
-    let payloads = ["{\"a\":1}", "hello", "2", "not json", "[3]"];
+    // The receiver splits a body only where its first line is JSON.
+    let payloads = ["hello", "{\"a\":1}", "2", "not json", "[3]"];
     let records: Vec<Record> = payloads
         .iter()
         .map(|payload| Record {
@@ -473,15 +474,22 @@ async fn records_that_are_not_json_do_not_stop_a_relay_over_http() {
     let receiving = async {
         while came.len() < payloads.len() {
             let batch = receiver.recv(10).await.expect("records");
-            let released = receiver.commit(&batch.commit_tokens).await;
-            released.expect("released");
+            let released = receiver.release(&batch.commit_tokens, DeliveryStatus::Delivered);
+            released.await.expect("released");
             let texts = batch.records.iter().map(|record| &record.payload);
             came.extend(texts.map(|text| String::from_utf8_lossy(text).trim().to_string()));
         }
     };
-    let received = tokio::time::timeout(PATIENCE, receiving).await;
-    assert!(received.is_ok(), "{came:?} came");
+    let ended = tokio::time::timeout(PATIENCE, receiving).await;
+    assert!(ended.is_ok(), "{came:?} came");
     assert_eq!(came, payloads);
+    let confirmed = async {
+        while relay.status().waiting_blocks > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let ended = tokio::time::timeout(PATIENCE, confirmed).await;
+    assert!(ended.is_ok(), "the last answer has its count");
     assert_eq!(relay.status().set_aside, 0);
     relay.close().await.expect("the relay closes");
 }

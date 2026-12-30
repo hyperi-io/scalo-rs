@@ -1803,13 +1803,15 @@ async fn only_a_full_count_is_a_delivery() {
 
     const STORED: &str = "x-records-stored";
     let unconfirmed = Some(LinkFault::Unconfirmed);
+    let accepted = Some(LinkFault::StatusNotStored(202));
     let refused = Some(LinkFault::Refused);
     let misconfigured = Some(LinkFault::Misconfigured);
     let held = Got::Backpressured;
     // (status, counts answered, result without the setting, with it, its fault)
-    let rows: [(u16, &'static [&'static str], Got, Got, Option<LinkFault>); 15] = [
+    let rows: [(u16, &'static [&'static str], Got, Got, Option<LinkFault>); 16] = [
         (200, &["2"], Got::Ok, Got::Ok, None),
         (204, &[" 2 "], Got::Ok, Got::Ok, None),
+        (202, &["2"], Got::Ok, held.clone(), accepted),
         (200, &[], Got::Ok, held.clone(), unconfirmed),
         (200, &["1"], Got::Ok, held.clone(), unconfirmed),
         (200, &["3"], Got::Ok, held.clone(), unconfirmed),
@@ -1905,8 +1907,13 @@ async fn a_token_is_read_from_its_file_again() {
     let wanted = Arc::new(Mutex::new("Bearer first"));
     let is_wanted = Arc::clone(&wanted);
     let server = Server::start(move |request| {
-        let is_right = request.header("authorization") == Some(*is_wanted.lock().unwrap());
-        reply(if is_right { 200 } else { 401 }, &[])
+        let wanted = *is_wanted.lock().unwrap();
+        let status = match request.header("authorization") {
+            Some(sent) if sent == wanted => 200,
+            _ if wanted == "Bearer second" => 403,
+            _ => 401,
+        };
+        reply(status, &[])
     })
     .await;
     let config = |reload_interval_secs| HttpTransportConfig {
@@ -1927,8 +1934,11 @@ async fn a_token_is_read_from_its_file_again() {
     *wanted.lock().unwrap() = "Bearer second";
     assert_eq!(send().await, Got::Hold, "the file hasn't changed");
     tokio::fs::write(&path, "second").await.unwrap();
+    let misconfigured = Some(crate::transport::LinkFault::Misconfigured);
+    assert_eq!(on_refusal.link_fault(), misconfigured);
     assert_eq!(send().await, Got::Backpressured, "read for the next send");
     assert_eq!(send().await, Got::Ok);
+    assert_eq!(on_refusal.link_fault(), None);
     tokio::fs::remove_file(&path).await.unwrap();
     *wanted.lock().unwrap() = "Bearer third";
     assert_eq!(send().await, Got::Hold, "looked for and not there");
@@ -1957,7 +1967,7 @@ async fn sends_turned_down_together_all_go_again() {
     // Neither is answered before both are here.
     let both = std::sync::Barrier::new(2);
     let server = Server::start(move |_| {
-        both.wait();
+        tokio::task::block_in_place(|| both.wait());
         reply(401, &[])
     })
     .await;
@@ -1978,18 +1988,40 @@ async fn sends_turned_down_together_all_go_again() {
         (got(&one), got(&two)),
         (Got::Backpressured, Got::Backpressured)
     );
+    assert_eq!(sender.link_fault(), None, "a new token is no fault");
 }
 
-/// A token file that hangs leaves the next endpoint its share of the time.
+/// A token file that hangs leaves the next endpoint its share of the time. With
+/// no other endpoint the send goes again, since a new token may be on its way, and
+/// the fault says so while it hangs.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_slow_token_file_leaves_time_for_the_next_endpoint() {
+    let stores = Server::status(200).await;
+    let next = HttpEndpoint {
+        url: stores.url(),
+        auth: None,
+    };
+    let misconfigured = Some(crate::transport::LinkFault::Misconfigured);
+    for (failover, want, fault) in [
+        (vec![next], Got::Ok, None),
+        (Vec::new(), Got::Backpressured, misconfigured),
+    ] {
+        let (sent, shown) = send_with_a_slow_token(failover).await;
+        assert_eq!((got(&sent), shown), (want, fault), "{sent:?}");
+    }
+}
+
+#[cfg(unix)]
+async fn send_with_a_slow_token(
+    failover: Vec<HttpEndpoint>,
+) -> (SendResult, Option<crate::transport::LinkFault>) {
     use crate::transport::HeaderFile;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("token");
     tokio::fs::write(&path, "old").await.unwrap();
-    let (refuses, stores) = (Server::status(401).await, Server::status(200).await);
+    let refuses = Server::status(401).await;
     let file = HeaderFile {
         path: path.clone(),
         prefix: String::new(),
@@ -1997,10 +2029,7 @@ async fn a_slow_token_file_leaves_time_for_the_next_endpoint() {
     let sender = sender(&HttpTransportConfig {
         header_files: BTreeMap::from([("x-token".to_string(), file)]),
         reload_interval_secs: 0,
-        failover: vec![HttpEndpoint {
-            url: stores.url(),
-            auth: None,
-        }],
+        failover,
         ..HttpTransportConfig::sender(&refuses.url())
     })
     .await;
@@ -2016,8 +2045,12 @@ async fn a_slow_token_file_leaves_time_for_the_next_endpoint() {
     let next = dir.path().join("next");
     tokio::fs::write(&next, "new").await.unwrap();
     tokio::fs::rename(&next, &path).await.unwrap();
-    tokio::fs::write(&pipe, "new").await.unwrap();
-    assert_eq!(got(&sent), Got::Ok, "{sent:?}");
+    // Opened for both, so it doesn't wait where nothing reads.
+    let mut pipe_file = tokio::fs::OpenOptions::new();
+    let mut pipe_file = pipe_file.read(true).write(true).open(&pipe).await.unwrap();
+    pipe_file.write_all(b"new").await.unwrap();
+    pipe_file.flush().await.unwrap();
+    (sent, sender.link_fault())
 }
 
 /// A header set two ways, or one that would confirm a send by accident, fails
@@ -2093,6 +2126,13 @@ async fn a_header_set_twice_or_counted_fails_the_build() {
             },
         ),
         (
+            "the sender itself",
+            HttpTransportConfig {
+                header_files: file("User-Agent"),
+                ..base()
+            },
+        ),
+        (
             "a configured header too",
             HttpTransportConfig {
                 header_files: file("X-Stored"),
@@ -2119,6 +2159,13 @@ async fn a_header_set_twice_or_counted_fails_the_build() {
             "stored_header",
             HttpTransportConfig {
                 stored_count: count("Content-Length"),
+                ..base()
+            },
+        ),
+        (
+            "sent_header",
+            HttpTransportConfig {
+                stored_count: Some(StoredCount::new("traceparent", "x-stored")),
                 ..base()
             },
         ),
@@ -2152,8 +2199,10 @@ async fn a_header_set_twice_or_counted_fails_the_build() {
 async fn a_receiver_confirms_what_its_records_came_to() {
     use crate::transport::finalizer::DeliveryStatus;
     use crate::transport::traits::TransportReceiver as _;
-    use crate::transport::{AcknowledgementsConfig, LinkFault, StoredCount};
+    use crate::transport::{AcknowledgementsConfig, LinkFault, SinkConfirmation, StoredCount};
 
+    let uncounted = sender(&HttpTransportConfig::sender("http://127.0.0.1:9")).await;
+    assert_eq!(uncounted.confirms_delivery(), SinkConfirmation::None);
     let count = || Some(StoredCount::new("x-records-sent", "x-records-stored"));
     let in_a_second = Got::RetryAfter(Duration::from_secs(1));
     let unconfirmed = Some(LinkFault::Unconfirmed);
@@ -2175,12 +2224,19 @@ async fn a_receiver_confirms_what_its_records_came_to() {
             recv_timeout_ms: 10_000,
             ..HttpTransportConfig::default()
         };
+        let refused = build_error(&listening).await;
+        assert!(
+            refused.contains("needs acknowledgements.enabled"),
+            "{refused}"
+        );
         let receiver = HttpTransport::builder(&listening)
             .acknowledgements(AcknowledgementsConfig::new(true))
             .armed(armed)
             .start()
             .await
-            .unwrap();
+            .unwrap()
+            // It would answer with no count.
+            .with_acknowledgements(AcknowledgementsConfig::new(false));
         let url = format!("http://{}/ingest", receiver.local_addr().unwrap());
         let sending = HttpTransportConfig {
             stored_count: count(),
@@ -2188,6 +2244,7 @@ async fn a_receiver_confirms_what_its_records_came_to() {
             ..HttpTransportConfig::sender(&url)
         };
         let sender = sender(&sending).await;
+        assert_eq!(sender.confirms_delivery(), SinkConfirmation::Remote);
         let records = ["1", "2", "3"].map(|payload| record(None, payload));
         let receiving = async {
             let batch = receiver.recv(10).await.unwrap();
@@ -2216,7 +2273,16 @@ async fn a_body_that_reads_as_other_records_is_refused() {
         ("ndjson", "2", "hello\n{\"a\":1}\n", 413, None),
         ("ndjson", "3", "1\n\n2\n", 413, None),
         ("ndjson", "1", "1\n2\n", 413, None),
+        // An empty record by itself.
+        ("ndjson", "1", "\n", 413, None),
+        ("json", "1", "\u{feff} \n\n", 413, None),
+        ("ndjson", "0", "\n", 200, Some("0")),
         ("ndjson", "two", "1\n2\n", 400, None),
+        ("ndjson", "\u{e9}", "1\n", 400, None),
+        ("ndjson", "1, 1", "1\n", 400, None),
+        // An empty record by itself, which its sender can set aside.
+        ("single", "1", "", 413, None),
+        ("single", "0", "", 400, None),
         ("single", "2", "1\n2\n", 413, None),
         ("json_array", "2", "[1,{]", 413, None),
         ("json_array", "0", "[]", 200, Some("0")),
@@ -2235,8 +2301,11 @@ async fn a_body_that_reads_as_other_records_is_refused() {
             .await
             .unwrap();
         let url = format!("http://{}/ingest", receiver.local_addr().unwrap());
-        let request = reqwest::Client::new().post(&url).body(body);
-        let answer = request.header("x-records-sent", sent).send().await.unwrap();
+        let mut request = reqwest::Client::new().post(&url).body(body);
+        for sent in sent.split(", ") {
+            request = request.header("x-records-sent", sent.as_bytes());
+        }
+        let answer = request.send().await.unwrap();
         let got = answer.headers().get("x-records-stored");
         let got = got.map(|count| count.to_str().unwrap());
         assert_eq!(

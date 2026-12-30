@@ -113,7 +113,7 @@ After any other credential key, a value whose first word is an authentication sc
 
 ### Double-colon keys
 
-A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A key after `::` ends a path, such as the log target `app::auth:`, and is never read as a key. A path such as `aws_sdk_secretsmanager::client` is left in clear, since `secretsmanager` isn't a credential word. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
+A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A word after `::` with a single `:` behind it ends a path, such as the log target `app::auth:`, and isn't read as a key. A path such as `aws_sdk_secretsmanager::client` is left in clear, since `secretsmanager` isn't a credential word. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
 
 A Hiera-style key such as `profile::db::password: x` is left in clear, here and in scalo-py, because in text it reads exactly like a log target. The `=` form, `profile::db::password=x`, is masked.
 
