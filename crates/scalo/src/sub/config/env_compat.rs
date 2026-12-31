@@ -690,7 +690,11 @@ mod tests {
     fn test_which_name_used() {
         let _lock = ENV_LOCK.lock().unwrap();
         setup();
-        temp_env::with_var("TEST_WHICH_LEGACY", Some("value"), || {
+        let vars = [
+            ("TEST_WHICH_STANDARD", None),
+            ("TEST_WHICH_LEGACY", Some("value")),
+        ];
+        temp_env::with_vars(vars, || {
             let var = EnvVar::new("TEST_WHICH_STANDARD").with_legacy("TEST_WHICH_LEGACY");
             assert_eq!(var.which_name_used(), Some("TEST_WHICH_LEGACY"));
             // The name is the one `get` reads, which passes a value not UTF-8.

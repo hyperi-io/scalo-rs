@@ -1111,7 +1111,8 @@ impl DlqDrain {
         #[cfg(feature = "dlq-http")]
         if let [first, DlqBackend::Http(http)] = self.backends.as_mut_slice() {
             let (refused, sent) = http.send_passing_over(over).await;
-            let left = over.len().saturating_sub(http.sent_before_failure());
+            let taken = http.sent_before_failure().saturating_sub(refused.len());
+            let left = over.len().saturating_sub(taken);
             sent.map_err(|e| no_whole_copy(left, &e))?;
             if refused.is_empty() {
                 first.send_copies(over);
@@ -2479,13 +2480,39 @@ mod tests {
             }
         }
 
+        /// A confirmed write that fails part-way says how many entries no backend
+        /// has, one the endpoint passed over among them.
+        #[cfg(feature = "dlq-http")]
+        #[tokio::test]
+        async fn a_failed_write_counts_what_no_backend_has() {
+            let (endpoint, _) = crate::dlq::http::limited_and_failing(700_000, 1).await;
+            let mut config = DlqConfig {
+                max_payload_bytes: None,
+                ..kafka_only(300)
+            };
+            config.http.enabled = true;
+            config.http.endpoint = endpoint;
+            let dlq = Dlq::spawn(
+                &config,
+                "svc",
+                Some(&unreachable_broker()),
+                CancellationToken::new(),
+            )
+            .expect("spawn");
+            let large = |len| DlqEntry::new("svc", "err", vec![b'x'; len]);
+            let batch = vec![large(600_000), large(900_000), large(600_000)];
+            let error = dlq.write_confirmed(batch).await.expect_err("a 503");
+            let error = error.to_string();
+            assert!(error.contains("2 entries are too large"), "{error}");
+        }
+
         /// With no broker to hold a start, a confirmed write of large entries is
         /// `Ok` only once another backend has each of them whole.
+        #[cfg(feature = "dlq-http")]
         #[tokio::test]
         async fn a_confirmed_write_needs_each_large_entry_whole_somewhere() {
             const FITS: usize = 600_000;
             const TOO_LARGE: usize = 900_000;
-            let large = |len| DlqEntry::new("svc", "err", vec![b'x'; len]);
             // Whether a file backend that takes nothing is there too, what is written, and
             // whether it is held.
             let cases = [
@@ -2524,14 +2551,24 @@ mod tests {
                 if has_file {
                     std::fs::remove_dir_all(dir.path().join("svc")).expect("take the folder away");
                 }
-                let entries = sizes.iter().map(|len| large(*len)).collect();
-                let written = dlq.write_confirmed(entries).await;
+                let entries: Vec<_> = (b'a'..)
+                    .zip(&sizes)
+                    .map(|(fill, len)| DlqEntry::new("svc", "err", vec![fill; *len]))
+                    .collect();
+                let written = dlq.write_confirmed(entries.clone()).await;
                 assert_eq!(written.is_ok(), is_held, "{case}: {written:?}");
                 assert_eq!(dlq.dropped(), 0, "{case}: the caller has them");
-                let fit = sizes.iter().filter(|len| **len == FITS).count();
                 let body = received.lock().expect("the bodies").clone();
-                let lines = body.split(|b| *b == b'\n').filter(|line| line.len() > FITS);
-                assert_eq!(lines.count(), fit, "{case}: whole at the endpoint");
+                let whole: Vec<Vec<u8>> = body
+                    .split(|b| *b == b'\n')
+                    .filter(|line| !line.is_empty())
+                    .map(|line| serde_json::from_slice(line).expect("an entry"))
+                    .filter(|entry: &DlqEntry| !entry.truncated)
+                    .map(|entry| entry.payload)
+                    .collect();
+                let fit = entries.iter().map(|entry| &entry.payload);
+                let fit = fit.filter(|payload| payload.len() == FITS);
+                assert!(whole.iter().eq(fit), "{case}: whole at the endpoint");
                 if has_file && !is_held {
                     let error = written.expect_err("not held").to_string();
                     assert!(error.contains("too large for Kafka"), "{case}: {error}");

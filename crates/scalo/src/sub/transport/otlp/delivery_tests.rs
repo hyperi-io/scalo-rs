@@ -54,6 +54,8 @@ enum Reply {
     Gateway(u16),
     /// OTLP's partial success, with one record turned down.
     Partial,
+    /// The right count over that partial success.
+    Contradicted,
     /// The right count, over a body that is no OTLP response. HTTP alone.
     Garbled,
     /// The HTTP status or the gRPC code, by protocol.
@@ -156,6 +158,10 @@ impl Stub {
                 (status, headers).into_response()
             }
             Reply::Partial => partial().encode_to_vec().into_response(),
+            Reply::Contradicted => {
+                let body = partial().encode_to_vec();
+                ([(STORED, sent(headers))], body).into_response()
+            }
             Reply::Garbled => ([(STORED, sent(headers))], vec![0xff_u8; 4]).into_response(),
             Reply::Fail(status, _, text) => {
                 (StatusCode::from_u16(status).unwrap(), text).into_response()
@@ -194,8 +200,12 @@ impl LogsService for Stub {
             .get("authorization")
             .and_then(|v| v.to_str().ok());
         let mut response = tonic::Response::new(ExportLogsServiceResponse::default());
-        match self.answer(request.get_ref(), authorization) {
-            Reply::Stored | Reply::Garbled | Reply::Gateway(_) => {
+        let reply = self.answer(request.get_ref(), authorization);
+        if let Reply::Partial | Reply::Contradicted = reply {
+            *response.get_mut() = partial();
+        }
+        match reply {
+            Reply::Stored | Reply::Contradicted | Reply::Garbled | Reply::Gateway(_) => {
                 let count = sent(request.metadata().as_ref());
                 let metadata = response.metadata_mut();
                 metadata.insert(STORED, count.parse().unwrap());
@@ -204,8 +214,7 @@ impl LogsService for Stub {
                 let metadata = response.metadata_mut();
                 metadata.insert(STORED, count.parse().unwrap());
             }
-            Reply::Plain => {}
-            Reply::Partial => *response.get_mut() = partial(),
+            Reply::Plain | Reply::Partial => {}
             Reply::Fail(_, code, text) => return Err(tonic::Status::new(code, text)),
         }
         Ok(response)
@@ -264,6 +273,7 @@ async fn only_a_full_count_is_a_delivery() {
         (Reply::Fixed("2, 2"), "Ok", HELD, unconfirmed),
         (Reply::Fixed("true"), "Ok", HELD, unconfirmed),
         (Reply::Partial, "Reject(Send(", HELD, unconfirmed),
+        (Reply::Contradicted, "Reject(Send(", HELD, refused),
         (UNKNOWN, "Reject(Send(", HELD, refused),
         (BAD, "Reject(Send(", HELD, refused),
         (

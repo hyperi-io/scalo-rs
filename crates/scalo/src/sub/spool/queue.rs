@@ -1036,7 +1036,10 @@ fn no_memory(reason: String) -> SpoolError {
 
 /// The error for a peek that no longer says what the front of the queue is.
 fn changed() -> SpoolError {
-    SpoolError::Queue("a segment file has gone or come back since the peek".into())
+    SpoolError::Queue(
+        "since the peek a segment file has gone or come back, or an item's length has changed"
+            .into(),
+    )
 }
 
 /// The queue options a spool opens with.

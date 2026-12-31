@@ -1876,21 +1876,27 @@ async fn a_counted_413_is_a_refusal_when_listed_as_success() {
 /// A 202 that `success_status` lists is a delivery once its count is right.
 #[tokio::test]
 async fn a_listed_202_is_a_delivery_with_a_full_count() {
-    use crate::transport::StoredCount;
+    use crate::transport::{LinkFault, StoredCount};
 
-    for (stored, want) in [("1", Got::Ok), ("0", Got::Backpressured)] {
+    let short = Some(LinkFault::Unconfirmed);
+    for (stored, want, fault) in [
+        ("2", Got::Ok, None),
+        ("1", Got::Backpressured, short),
+        ("0", Got::Backpressured, short),
+    ] {
         let answer = reply(202, &[("x-records-stored", stored)]);
         let server = Server::start(move |_| answer.clone()).await;
         let config = HttpTransportConfig {
             stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
             success_status: vec![202],
+            framing: framing("ndjson"),
             ..HttpTransportConfig::sender(&server.url())
         };
-        let result = sender(&config)
-            .await
-            .send_batch(&[record(None, "{}")])
-            .await;
+        let sender = sender(&config).await;
+        let records = [record(None, "{}"), record(None, "[]")];
+        let result = sender.send_batch(&records).await;
         assert_eq!(got(&result), want, "{stored} stored: {result:?}");
+        assert_eq!(sender.link_fault(), fault, "{stored} stored");
     }
 }
 

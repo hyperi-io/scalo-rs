@@ -16,7 +16,7 @@
 //! fail when `CI` is set.
 //!
 //! ```text
-//! cargo nextest run --features dlq-kafka,transport-kafka-test-support --test dlq_kafka_durable --no-capture
+//! cargo nextest run --features dlq-kafka,dlq-http,transport-kafka-test-support --test dlq_kafka_durable --ignore-default-filter --no-capture
 //! ```
 
 #![cfg(all(feature = "dlq-kafka", feature = "transport-kafka-test-support", unix))]
@@ -24,8 +24,8 @@
 mod common;
 
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rdkafka::ClientConfig;
@@ -810,6 +810,15 @@ async fn a_confirmed_write_waits_for_a_whole_copy() {
         written.expect("the file holds it whole");
         let got = landed(&bootstrap, &topic, warmed).await;
         assert_eq!(got, [small(false)], "{mode:?}: nothing is cut");
+        let mut reasons = file_reasons(dir.path());
+        reasons.sort_unstable();
+        assert_eq!(reasons, in_file, "{mode:?}: whole in the file");
+
+        break_file_backend(dir.path());
+        let written = dlq.write_confirmed(vec![oversize_entry("large")]).await;
+        written.expect_err("no backend takes it");
+        let got = landed(&bootstrap, &topic, warmed).await;
+        assert_eq!(got, [small(false)], "{mode:?}: and none has it");
     }
 }
 
@@ -830,8 +839,13 @@ async fn an_entry_the_endpoint_never_takes_is_kept_as_its_start() {
     kafka.sizing.producer.message_max_bytes = Some(200_000);
     let is_up = Arc::new(AtomicBool::new(false));
     let seen = Arc::clone(&is_up);
+    let refused: Arc<Mutex<Vec<DlqEntry>>> = Arc::default();
+    let turned_down = Arc::clone(&refused);
     let answer = move |body: bytes::Bytes| {
         let is_up = seen.load(Ordering::Acquire);
+        if is_up && let Ok(entry) = serde_json::from_slice(&body) {
+            turned_down.lock().expect("the entries").push(entry);
+        }
         async move {
             match body.len() {
                 _ if !is_up => StatusCode::SERVICE_UNAVAILABLE,
@@ -868,6 +882,12 @@ async fn an_entry_the_endpoint_never_takes_is_kept_as_its_start() {
         let got = landed(&bootstrap, &topic, warmed).await;
         let want = [("large".to_string(), true), ("small".to_string(), false)];
         assert_eq!(got, want, "{mode:?}");
+        let offered = std::mem::take(&mut *refused.lock().expect("the entries"));
+        let offered = offered.iter().find(|entry| entry.reason == "large");
+        let offered = offered.expect("offered to the endpoint");
+        assert!(!offered.truncated, "{mode:?}: offered whole");
+        let whole = offered.payload == oversize_entry("").payload;
+        assert!(whole, "{mode:?}: offered whole");
     }
 }
 

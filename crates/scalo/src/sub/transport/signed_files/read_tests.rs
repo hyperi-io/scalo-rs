@@ -848,8 +848,10 @@ fn a_new_site_does_not_wait_for_busy_or_rejected_ones() {
             of_site.map(|(_, number)| *number).collect()
         };
         assert!(!numbers(new).is_empty(), "{new} beside {busy:?}: {given:?}");
-        for site in ["a", "b", "c", "d"] {
-            assert!(numbers(site).is_sorted(), "{site}: {given:?}");
+        assert!(numbers("b").is_empty(), "nobody signed it: {given:?}");
+        for site in ["a", "c", "d"] {
+            let read = numbers(site);
+            assert!((1..).zip(&read).all(|(n, m)| n == *m), "{site}: {given:?}");
         }
     }
 }

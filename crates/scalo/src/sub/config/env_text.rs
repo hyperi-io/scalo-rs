@@ -58,8 +58,9 @@ impl EnvText {
             .collect();
         let skip: Vec<String> = misread.iter().map(|(key, _)| key.clone()).collect();
         let metadata = env.metadata();
-        // figment lowercases a key after its filters run, so match case-insensitively.
-        let env = env.filter(move |key| !skip.iter().any(|s| key.as_str().eq_ignore_ascii_case(s)));
+        // figment trims and lowercases a key after its filters run.
+        let is_misread = move |key: &str| skip.iter().any(|s| key.trim().eq_ignore_ascii_case(s));
+        let env = env.filter(move |key| !is_misread(key.as_str()));
         misread
             .into_iter()
             .fold(figment.merge(env), |figment, (key, value)| {
@@ -147,19 +148,8 @@ impl Provider for EnvValue {
 /// serde_json allows.
 const MAX_NESTING: usize = 128;
 
-/// Whether `text` opens more than `max` arrays or tables at once. Brackets
-/// inside quotes count too, which only sends such a value in as a string.
-fn nests_deeper_than(text: &str, max: usize) -> bool {
-    let mut depth = 0usize;
-    text.bytes().any(|b| {
-        match b {
-            b'[' | b'{' => depth += 1,
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        depth > max
-    })
-}
+/// A text with more than [`MAX_NESTING`] arrays and tables open at once.
+struct TooDeep;
 
 /// The value figment reads `text` as, for any text.
 pub(super) fn parse(text: &str) -> Value {
@@ -174,10 +164,14 @@ fn parsed(text: &str) -> Value {
 /// The value of a `text` that figment 0.10.19 would cut, panic on or overflow
 /// the stack with, and `None` for any other.
 fn read_apart(text: &str) -> Option<Value> {
-    if nests_deeper_than(text, MAX_NESTING) {
-        return Some(Value::from(text));
+    let opens = text.bytes().filter(|b| matches!(b, b'[' | b'{')).count();
+    if opens <= MAX_NESTING && (text.is_ascii() || !text.contains('\\')) {
+        return None;
     }
-    let ascii = ascii_quotes(text)?;
+    let Ok(ascii) = ascii_quotes(text) else {
+        return Some(Value::from(text));
+    };
+    let ascii = ascii?;
     Some(match parsed(&ascii) {
         // Nothing in it could be read, so it is the text as set.
         Value::String(_, same) if same == ascii => Value::from(text),
@@ -188,10 +182,7 @@ fn read_apart(text: &str) -> Option<Value> {
 /// `text` with each non-ASCII char in quotes as its escape, when one of them has
 /// a backslash behind it in the same quotes. figment slices those quotes by a
 /// char count.
-fn ascii_quotes(text: &str) -> Option<String> {
-    if text.is_ascii() || !text.contains('\\') {
-        return None;
-    }
+fn ascii_quotes(text: &str) -> Result<Option<String>, TooDeep> {
     let mut out = String::with_capacity(text.len());
     let (mut is_quoted, mut is_wide, mut is_misread) = (false, false, false);
     // A quote opens a string only where a key or a value starts.
@@ -201,8 +192,18 @@ fn ascii_quotes(text: &str) -> Option<String> {
         if !is_quoted {
             match c {
                 '"' if is_start => (is_quoted, is_wide, is_start) = (true, false, false),
+                // One char in single quotes is a value, a bracket included.
+                '\'' if is_start => {
+                    out.push(c);
+                    out.extend(chars.by_ref().take(2));
+                    is_start = false;
+                    continue;
+                }
                 '[' | '{' if is_start => {
                     open.push(c);
+                    if open.len() > MAX_NESTING {
+                        return Err(TooDeep);
+                    }
                     is_key = c == '{';
                 }
                 ',' => (is_start, is_key) = (true, open.last() == Some(&'{')),
@@ -234,7 +235,7 @@ fn ascii_quotes(text: &str) -> Option<String> {
             }
         }
     }
-    is_misread.then_some(out)
+    Ok(is_misread.then_some(out))
 }
 
 /// The key path, from the root, of the value `err` names.
@@ -267,11 +268,12 @@ fn error_path(key: Option<&str>, err: &Error) -> String {
 mod tests {
     use super::*;
 
-    /// `value` with each `z` in it as an e with an acute accent.
+    /// `value` with each `~` in it as an e with an acute accent.
     fn widened(value: Value) -> Value {
-        let wide = |text: String| text.replace('z', "é");
+        let wide = |text: String| text.replace('~', "é");
         match value {
             Value::String(tag, text) => Value::String(tag, wide(text)),
+            Value::Char(tag, '~') => Value::Char(tag, 'é'),
             Value::Array(tag, items) => Value::Array(tag, items.into_iter().map(widened).collect()),
             Value::Dict(tag, dict) => {
                 let pairs = dict.into_iter().map(|(k, v)| (wide(k), widened(v)));
@@ -281,19 +283,19 @@ mod tests {
         }
     }
 
-    /// A text reads as figment reads it with an ASCII letter in place of each
-    /// non-ASCII one, which it slices rightly: every text of up to 6 of these
-    /// chars, and some longer ones.
+    /// A text reads as figment reads it with `~` in place of each non-ASCII char,
+    /// which it slices rightly and refuses in a bare key too: every text of up to 5
+    /// of these chars, and some longer ones.
     #[test]
     fn a_text_reads_the_same_with_non_ascii_in_it() {
         let check = |ascii: &str| {
-            let text = ascii.replace('z', "é");
+            let text = ascii.replace('~', "é");
             assert_eq!(parse(&text), widened(parsed(ascii)), "{text}");
         };
         let mut texts = vec![String::new()];
-        for _ in 0..6 {
+        for _ in 0..5 {
             let longer = |text: &String| -> Vec<String> {
-                let chars = ['"', '\\', 'z', 'n', '[', ']', ','];
+                let chars = ['"', '\\', '~', 'n', '[', ']', ',', '\'', '{', '}', '='];
                 chars.iter().map(|c| format!("{text}{c}")).collect()
             };
             texts = texts.iter().flat_map(longer).collect();
@@ -302,25 +304,49 @@ mod tests {
             }
         }
         for ascii in [
-            r#"  "z\n"  "#,
-            r#"["z\n", "zz\\", 3]"#,
-            r#"{"z"="z\n"}"#,
-            r#"{a="z\n", "z\t"=[{b="nz\"z"}]}"#,
-            r#"["a\"z\n", x"z\n", x="z\n"]"#,
-            r#"{a=x="z\n"}"#,
-            r#""z\u00e9\q""#,
-            r#""z\U0001F600""#,
+            r#"  "~\n"  "#,
+            r#"["~\n", "~~\\", 3]"#,
+            r#"{"~"="~\n"}"#,
+            r#"{a="~\n", "~\t"=[{b="n~\"~"}]}"#,
+            r#"["a\"~\n", x"~\n", x="~\n"]"#,
+            r#"{a=x="~\n"}"#,
+            r#""~\u00e9\q""#,
+            r#""~\U0001F600""#,
+            r#"{a='}', b="~\n"}"#,
+            r#"[{a=']', b='"', c="~\n"}]"#,
+            r#"{a='~', b="~\n", c=['[']}"#,
         ] {
             check(ascii);
         }
+    }
+
+    /// A value nested past the limit is its text, whatever its quotes hold, and
+    /// a bracket in quotes is no nesting.
+    #[test]
+    fn only_brackets_outside_quotes_are_nesting() {
+        for level in ["[", r#"["]","#, "[']',", r#"{"}"=1,a="#, r#"["\"]","#] {
+            let deep = level.repeat(20_000);
+            assert_eq!(parse(&deep), Value::from(deep.as_str()), "{level}");
+        }
+        let brackets = "[".repeat(2 * MAX_NESTING);
+        let quoted = format!(r#"["{brackets}", '{{']"#);
+        let read = parse(&quoted).into_array().unwrap();
+        assert_eq!(read, [Value::from(brackets), Value::from('{')]);
+        let nested = format!("{}{}", "[".repeat(MAX_NESTING), "]".repeat(MAX_NESTING));
+        assert!(parse(&nested).into_array().is_some(), "at the limit");
     }
 
     /// A value read apart from its layer stays below what is merged later, and
     /// an error on it names the layer.
     #[test]
     fn a_value_read_apart_is_its_layers() {
-        for text in [r#""é\n""#, &"[".repeat(MAX_NESTING + 1)] {
-            temp_env::with_var("ENVTEXT_NAME", Some(text), || {
+        let deep = "[".repeat(MAX_NESTING + 1);
+        for (var, text) in [
+            ("ENVTEXT_NAME", r#""é\n""#),
+            ("ENVTEXT_NAME", &deep),
+            ("ENVTEXT_ NAME ", r#""é\n""#),
+        ] {
+            temp_env::with_var(var, Some(text), || {
                 let mut env_text = EnvText::default();
                 let figment = env_text.merge(Figment::new(), Env::prefixed("ENVTEXT_"));
                 let from = figment.find_metadata("name").map(|md| md.name.clone());

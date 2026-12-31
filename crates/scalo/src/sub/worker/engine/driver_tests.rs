@@ -599,6 +599,8 @@ struct OrderedReceiver {
     recv_backpressure: Arc<AtomicU64>,
     /// Set by `close()`. `recv` then reports `Closed`, as Kafka does.
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Deliver records that don't parse.
+    is_malformed: bool,
 }
 
 impl OrderedReceiver {
@@ -611,6 +613,7 @@ impl OrderedReceiver {
             fail_commit_on_seq: None,
             recv_backpressure: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            is_malformed: false,
         }
     }
 }
@@ -646,6 +649,7 @@ impl TransportReceiver for OrderedReceiver {
         let total = self.total;
         let recv_backpressure = Arc::clone(&self.recv_backpressure);
         let closed = self.closed.load(Ordering::Relaxed);
+        let is_malformed = self.is_malformed;
         async move {
             if closed {
                 return Err(crate::transport::TransportError::Closed);
@@ -664,7 +668,11 @@ impl TransportReceiver for OrderedReceiver {
                 std::future::pending::<()>().await;
             }
             let record = Record {
-                payload: Bytes::from(format!(r#"{{"seq":{seq}}}"#)),
+                payload: if is_malformed {
+                    Bytes::from_static(b"not json {{{")
+                } else {
+                    Bytes::from(format!(r#"{{"seq":{seq}}}"#))
+                },
                 key: None,
                 headers: vec![],
                 metadata: RecordMeta {
@@ -2634,8 +2642,11 @@ async fn parsed_parse_error_skip_drops_without_dlq_and_commits_survivors() {
 async fn parsed_parse_error_fail_batch_skips_commit() {
     // OrderedReceiver hands one record per recv with monotonic tokens and a
     // cumulative watermark, so we can prove the commit never fired.
-    let receiver = OrderedReceiverBad::new();
-    let committed = Arc::clone(&receiver.committed_hwm);
+    let receiver = OrderedReceiver {
+        is_malformed: true,
+        ..OrderedReceiver::new(1)
+    };
+    let commits = Arc::clone(&receiver.commit_calls);
 
     let engine = engine_with_parse_action(ParseErrorAction::FailBatch);
     let shutdown = CancellationToken::new();
@@ -2672,9 +2683,9 @@ async fn parsed_parse_error_fail_batch_skips_commit() {
         "FailBatch: a parse failure is a terminal engine error, got {result:?}"
     );
     assert_eq!(
-        committed.load(Ordering::Relaxed),
-        u64::MAX,
-        "FailBatch: the whole block fails its commit -- watermark unmoved"
+        commits.load(Ordering::Relaxed),
+        0,
+        "FailBatch: the whole block goes uncommitted"
     );
     assert_eq!(
         sink_calls.load(Ordering::Relaxed),
@@ -2827,8 +2838,8 @@ async fn standard_send_batch_sink_does_not_silently_drop_dlq_entries() {
 /// past the undelivered dead-letters). Silent discard is opt-in only.
 #[tokio::test]
 async fn dlq_route_failure_is_terminal_and_blocks_commit() {
-    let receiver = OrderedReceiverBad::without_parse_fail();
-    let committed = Arc::clone(&receiver.committed_hwm);
+    let receiver = OrderedReceiver::new(1);
+    let commits = Arc::clone(&receiver.commit_calls);
 
     // A Route sink that FAILS, simulating a DLQ transport outage.
     let engine = default_engine().with_filter_dlq_policy(FilterDlqPolicy::Route(Arc::new(
@@ -2861,106 +2872,11 @@ async fn dlq_route_failure_is_terminal_and_blocks_commit() {
         )
         .await;
 
-    assert!(
-        result.is_err(),
-        "DLQ route failure must be a terminal ack-barrier error, got {result:?}"
-    );
-    assert_eq!(
-        committed.load(Ordering::Relaxed),
-        u64::MAX,
-        "DLQ route failure must skip the commit -- watermark unmoved"
-    );
-}
-
-/// An ordered receiver that delivers ONE bad (unparseable) record then parks.
-/// Its watermark is `u64::MAX` until a commit stores a sequence. Used to
-/// prove FailBatch / DLQ-route-failure leave the watermark unmoved.
-struct OrderedReceiverBad {
-    next: Arc<AtomicU64>,
-    committed_hwm: Arc<AtomicU64>,
-    good_payload: bool,
-}
-
-impl OrderedReceiverBad {
-    fn new() -> Self {
-        Self {
-            next: Arc::new(AtomicU64::new(0)),
-            committed_hwm: Arc::new(AtomicU64::new(u64::MAX)),
-            good_payload: false,
-        }
-    }
-    /// Delivers a PARSEABLE record (for the DLQ-route-failure test, where the
-    /// dead-letter comes from the process closure, not a parse failure).
-    fn without_parse_fail() -> Self {
-        Self {
-            next: Arc::new(AtomicU64::new(0)),
-            committed_hwm: Arc::new(AtomicU64::new(u64::MAX)),
-            good_payload: true,
-        }
-    }
-}
-
-impl crate::transport::TransportBase for OrderedReceiverBad {
-    fn close(
-        &self,
-    ) -> impl std::future::Future<Output = crate::transport::TransportResult<()>> + Send {
-        std::future::ready(Ok(()))
-    }
-    fn is_healthy(&self) -> bool {
-        true
-    }
-    fn name(&self) -> &'static str {
-        "ordered-bad-test"
-    }
-
-    fn delivery_guarantee(&self) -> crate::transport::DeliveryGuarantee {
-        crate::transport::DeliveryGuarantee::Acknowledged
-    }
-}
-
-impl TransportReceiver for OrderedReceiverBad {
-    type Token = crate::transport::memory::MemoryToken;
-
-    fn recv(
-        &self,
-        _max: usize,
-    ) -> impl std::future::Future<Output = crate::transport::TransportResult<WorkBatch<Self::Token>>>
-    + Send {
-        let next = Arc::clone(&self.next);
-        let good = self.good_payload;
-        async move {
-            let seq = next.fetch_add(1, Ordering::Relaxed);
-            if seq >= 1 {
-                next.fetch_sub(1, Ordering::Relaxed);
-                std::future::pending::<()>().await;
-            }
-            let payload = if good {
-                Bytes::from_static(br#"{"ok":1}"#)
-            } else {
-                Bytes::from_static(b"not json {{{")
-            };
-            let record = Record {
-                payload,
-                key: None,
-                headers: vec![],
-                metadata: RecordMeta {
-                    timestamp_ms: None,
-                    format: PayloadFormat::Json,
-                },
-            };
-            Ok(WorkBatch::new(
-                vec![record],
-                vec![crate::transport::memory::MemoryToken { seq }],
-            ))
-        }
-    }
-
-    async fn commit(&self, tokens: &[Self::Token]) -> crate::transport::TransportResult<()> {
-        if let Some(max_seq) = tokens.iter().map(|t| t.seq).max() {
-            self.committed_hwm.store(max_seq, Ordering::Relaxed);
-        }
-        Ok(())
-    }
+    let Err(EngineError::Sink(cause)) = result else {
+        panic!("the route's own error ends the run, got {result:?}");
+    };
+    assert_eq!(cause, "dlq transport down");
+    assert_eq!(commits.load(Ordering::Relaxed), 0, "nothing is committed");
 }
 
 // ---- Shutdown drain ----------------------------------------------------

@@ -1460,9 +1460,8 @@ mod tests {
                 format!("{base}-e2e--kafka--test-x-kafka-p{pid}"),
             ),
         ] {
-            let name = temp_env::with_var_unset("HYPERI_TEST_CONTAINER_PREFIX", || {
-                container_name(&SUITE, test, service)
-            });
+            let prefix = ["HYPERI_TEST_CONTAINER_PREFIX", "HYPERI_TEST_ENV_FILE"];
+            let name = temp_env::with_vars_unset(prefix, || container_name(&SUITE, test, service));
             assert_eq!(name, want);
             let mut chars = name.chars();
             assert!(

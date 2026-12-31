@@ -2169,8 +2169,11 @@ mod tests {
                 let mut decoder = StreamDecoder::new(framing.clone(), ANY);
                 decoder.push(&unit);
                 decoder.finish();
-                let streams = decoder.next_frame() != Err(FramingError::NotAStream);
-                assert_eq!(streams, framing.streams(), "{name}");
+                match decoder.next_frame() {
+                    Ok(Some(_)) => assert!(framing.streams(), "{name}"),
+                    Err(FramingError::NotAStream) => assert!(!framing.streams(), "{name}"),
+                    other => panic!("{name}: {other:?}"),
+                }
             }
         }
     }

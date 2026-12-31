@@ -496,13 +496,13 @@ async fn a_size_limit_is_the_largest_block_that_went() {
         .await
         .unwrap();
     let long = record(&"x".repeat(LONGEST));
-    let mut block = vec![long; 8];
+    let mut block = vec![long.clone(); 8];
     block.extend(std::iter::repeat_n(record("x"), 8));
     relay.store(&block).await.unwrap();
     far.stored(16).await;
-    relay.store(&block[..8]).await.unwrap();
-    far.stored(24).await;
-    assert_eq!(*far.blocks.lock(), [8, 4, 2, 1, 1, 8]);
+    relay.store(&vec![long; 12]).await.unwrap();
+    far.stored(28).await;
+    assert_eq!(*far.blocks.lock(), [8, 4, 2, 1, 1, 8, 4]);
 }
 
 /// A read gives the time each of its items was written.

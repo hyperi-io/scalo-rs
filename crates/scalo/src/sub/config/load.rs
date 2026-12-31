@@ -284,7 +284,9 @@ where
     with_file(path, |file| {
         let empty = EmptyEnv::ambient();
         let (cascade, read) = read_typed(file, env_prefix, managed, Unknown::Note, empty)?;
-        let config = finish(read?, env_prefix, empty)?;
+        let mut config = read?;
+        merge_nested_env(&mut config, env_prefix, empty)?;
+        finish(&mut config, env_prefix);
         Ok(Loaded { config, cascade })
     })
 }
@@ -300,10 +302,12 @@ where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
     let (cascade, read) = read_typed(file, env_prefix, source, unknown, empty)?;
-    let config = read?;
+    let mut config = read?;
+    merge_nested_env(&mut config, env_prefix, empty)?;
     // The first cascade set up is kept, so a reload leaves it in place.
     let _ = CONFIG.set(cascade);
-    finish(config, env_prefix, empty)
+    finish(&mut config, env_prefix);
+    Ok(config)
 }
 
 /// The cascade, and `T` read from the named file's text or from that cascade.
@@ -348,19 +352,14 @@ where
     Ok((cascade, read))
 }
 
-/// Nested env, flat env and [`Normalize`], on `T` as [`read_typed`] read it.
-fn finish<T>(mut config: T, env_prefix: &str, empty: &EmptyEnv) -> Result<T, ConfigError>
-where
-    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
-{
+/// Flat env and [`Normalize`], which can read the global cascade.
+fn finish<T: ApplyFlatEnv + Normalize>(config: &mut T, env_prefix: &str) {
     if env_prefix.is_empty() {
         FileNote::NoEnvPrefix.log_or_hold();
     } else {
-        merge_nested_env(&mut config, env_prefix, empty)?;
         config.apply_flat_env(env_prefix);
     }
     config.normalize();
-    Ok(config)
 }
 
 /// `config`, read from `source`, with [`Normalize::defaults`] under it.
@@ -639,7 +638,7 @@ pub fn log_deferred() {
 /// arrives as `_kafka.x`, a key nothing reads. Trimming the separator left
 /// behind makes both spellings reach `kafka.x`, and no key starts with `_`.
 /// A variable set to the empty string is merged only where `empty` reads it
-/// as set.
+/// as set. An empty prefix reads none.
 fn merge_nested_env<T>(
     config: &mut T,
     env_prefix: &str,
@@ -648,6 +647,9 @@ fn merge_nested_env<T>(
 where
     T: DeserializeOwned + Serialize,
 {
+    if env_prefix.is_empty() {
+        return Ok(());
+    }
     let empty = empty.clone();
     let prefix = format!("{env_prefix}_");
     let set = std::env::vars_os().any(|(key, value)| {
@@ -811,12 +813,18 @@ mod tests {
     /// A load that fails sets no global cascade up, so the next one can.
     #[test]
     fn a_failed_load_leaves_no_cascade() {
-        temp_env::with_var("FAILTEST__KAFKA", Some("not a section"), || {
-            load_typed::<App>(None, "FAILTEST").unwrap_err();
-        });
-        assert!(CONFIG.get().is_none());
-        load_typed::<App>(None, "FAILTEST").unwrap();
-        assert!(CONFIG.get().is_some());
+        let (_dir, path) = file("name: a\n");
+        // Another test in this process can have set one up.
+        let cascade = || CONFIG.get().map(std::ptr::from_ref);
+        let before = cascade();
+        for path in [None, Some(&*path)] {
+            temp_env::with_var("FAILTEST__KAFKA", Some("not a section"), || {
+                load_typed::<App>(path, "FAILTEST").unwrap_err();
+            });
+            assert_eq!(cascade(), before, "{path:?}");
+        }
+        load_typed::<App>(Some(&path), "FAILTEST").unwrap();
+        assert!(cascade().is_some());
     }
 
     /// The file, nested env, flat env and normalise all reach the struct, and a

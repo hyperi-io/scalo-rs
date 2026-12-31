@@ -499,6 +499,11 @@ const NO_COPY: usize = 8 * 1024;
 /// Fill the small disk `on` to all but `room` bytes.
 #[cfg(target_os = "linux")]
 fn fill(on: &Path, room: usize) {
+    let size = rustix::fs::statvfs(on).expect("the disk's size");
+    assert!(
+        size.f_blocks * size.f_frsize <= 4 << 20,
+        "not the small disk"
+    );
     let mut filler = fs::File::create(on.join("filler")).expect("make the filler");
     while filler.write_all(&[0; 4096]).is_ok() {}
     let bytes = filler.metadata().expect("its size").len();
@@ -538,11 +543,6 @@ async fn run_on_a_small_disk(dir: &Path) {
     use scalo::transport::signed_files::{SignedFileGap, SignedFileState};
 
     let disk = dir.join("in");
-    let size = rustix::fs::statvfs(&disk).expect("the disk's size");
-    assert!(
-        size.f_blocks * size.f_frsize <= 4 << 20,
-        "not the small disk"
-    );
     let filler = disk.join("filler");
     let unnamed = tempfile::tempfile_in(&disk).expect("a file as a copy is");
     assert_eq!(copies(&disk), 1);
@@ -627,10 +627,12 @@ async fn run_on_a_small_disk(dir: &Path) {
     .await;
     until("it is healthy", true, async || receiver.is_healthy()).await;
     receiver.close().await.expect("the receiver closes");
+    until("its copies are gone", 0, async || copies(&disk)).await;
     let receiver = reader_of(dir, &outbox, &state).await;
     let finished = receiver.finished(SITE, generation).await;
     assert_eq!(finished.expect("what is read"), [(1, last)], "on disk");
     receiver.close().await.expect("the receiver closes");
+    until("its copies are gone", 0, async || copies(&disk)).await;
     arrived.sort_unstable();
     let mut sent: Vec<_> = (0..rooms.len()).map(noise).map(Bytes::from).collect();
     sent.sort_unstable();
