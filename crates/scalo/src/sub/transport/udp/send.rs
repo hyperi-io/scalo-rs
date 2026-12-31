@@ -213,7 +213,8 @@ impl UdpTransport {
             Some(encode())
         };
         let Some((Some(packets), sent)) = made else {
-            return misfit(&self.address, datagram, "a message doesn't fit its packets");
+            let what = format!("a message doesn't fit packets of {datagram} bytes");
+            return misfit(&self.address, &what);
         };
         let (done, answer) = oneshot::channel();
         let job = Job {
@@ -250,20 +251,19 @@ impl UdpTransport {
     }
 }
 
-fn misfit(address: &str, datagram_bytes: usize, what: &str) -> SendResult {
+fn misfit(address: &str, what: &str) -> SendResult {
     UdpTransport::count_send_error();
-    tracing::error!(address, datagram_bytes, "one-way UDP: {what}");
+    tracing::error!(address, "one-way UDP: {what}");
     SendResult::Fatal(TransportError::Config(format!("udp {address}: {what}")))
 }
 
 /// Count and log a message the socket didn't take whole.
-fn not_sent(address: &str, datagram_bytes: usize, error: &io::Error) -> SendResult {
+fn not_sent(address: &str, packet_bytes: usize, error: &io::Error) -> SendResult {
     if is_too_long(error) {
-        return misfit(
-            address,
-            datagram_bytes,
-            "datagram_bytes is over what the path takes",
+        let what = format!(
+            "the path doesn't take a packet of {packet_bytes} bytes, so lower datagram_bytes"
         );
+        return misfit(address, &what);
     }
     tracing::warn!(address, error = %error, "one-way UDP can't send");
     UdpTransport::count_backpressured();
@@ -413,14 +413,15 @@ async fn look_up(address: &str) -> io::Result<SocketAddr> {
     found.next().ok_or_else(nothing)
 }
 
-/// Whether the path takes no datagram of that size.
+/// The OS error for a datagram over what the path takes.
+#[cfg(unix)]
+const TOO_LONG: i32 = libc::EMSGSIZE;
+/// `WSAEMSGSIZE`.
+#[cfg(not(unix))]
+const TOO_LONG: i32 = 10_040;
+
 fn is_too_long(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    let code = libc::EMSGSIZE;
-    // WSAEMSGSIZE.
-    #[cfg(not(unix))]
-    let code = 10_040;
-    error.raw_os_error() == Some(code)
+    error.raw_os_error() == Some(TOO_LONG)
 }
 
 /// A message's repair packets, or the second half of them.
@@ -859,10 +860,9 @@ mod tests {
         .unwrap();
         let capture = Capture::default();
         let recording = metrics::set_default_local_recorder(&capture);
-        std::assert_matches!(
-            misfit(&sender.address, 1400, "too long"),
-            SendResult::Fatal(_)
-        );
+        let too_long = io::Error::from_raw_os_error(TOO_LONG);
+        let answer = format!("{:?}", not_sent(&sender.address, 1200, &too_long));
+        assert!(answer.contains("a packet of 1200 bytes"), "{answer}");
         assert_eq!(counted(&capture), (1, 0));
         // No task takes the message.
         let link = Link {

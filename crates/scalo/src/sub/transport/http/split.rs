@@ -119,9 +119,9 @@ fn array_parts(body: &[u8]) -> BodyParts<'_> {
 /// An NDJSON body's lines, when there are two or more and the first is one
 /// whole JSON value, which a pretty-printed object's `{` line is not.
 ///
-/// A body of `sent` records has none when every line is blank. Of two or more it
-/// has none with any blank line, which can stand for an empty record and make up
-/// for one that holds a line break.
+/// A body of one record is that record, line breaks and all, unless every line is
+/// blank. One of two or more has none with any blank line, which can stand for an
+/// empty record and make up for one that holds a line break.
 fn ndjson_parts(body: &[u8], sent: Option<usize>) -> BodyParts<'_> {
     let first = body
         .split(|&b| b == b'\n')
@@ -133,7 +133,7 @@ fn ndjson_parts(body: &[u8], sent: Option<usize>) -> BodyParts<'_> {
             None => BodyParts::Whole,
         };
     };
-    if !(json_depth_within(first, MAX_PARSE_DEPTH) && parses(first)) {
+    if sent == Some(1) || !(json_depth_within(first, MAX_PARSE_DEPTH) && parses(first)) {
         return BodyParts::Whole;
     }
     match Ndjson.decode(body, &LIMITS) {

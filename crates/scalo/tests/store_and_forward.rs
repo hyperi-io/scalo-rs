@@ -456,7 +456,7 @@ async fn records_that_are_not_json_do_not_stop_a_relay_over_http() {
         .await
         .expect("a queue");
     // The receiver splits a body only where its first line is JSON.
-    let payloads = ["hello", "{\"a\":1}", "2", "not json", "[3]"];
+    let payloads = ["hello", "{\"a\":1}", "2", "not json", "[3]", "4\n5"];
     let records: Vec<Record> = payloads
         .iter()
         .map(|payload| Record {

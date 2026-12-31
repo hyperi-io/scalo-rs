@@ -212,7 +212,7 @@ impl Files {
 
     /// Whether a check is running, one given up on included.
     pub(crate) fn is_checking(&self) -> bool {
-        self.seen.try_lock().is_err()
+        !self.watched.is_empty() && self.seen.try_lock().is_err()
     }
 
     async fn check_files(
@@ -285,6 +285,14 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    /// With no files there is no check, whoever else asks at the same time.
+    #[tokio::test]
+    async fn no_files_are_never_being_checked() {
+        let files = Files::new("test", Vec::new(), Duration::ZERO);
+        let _asking = files.seen.lock().await;
+        assert!(!files.is_checking());
+    }
 
     /// The first client was built from a file that has been put back since.
     #[tokio::test]

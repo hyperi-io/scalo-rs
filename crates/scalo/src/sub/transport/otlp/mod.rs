@@ -986,7 +986,7 @@ impl OtlpTransport {
         if status.is_success()
             && self.is_unconfirmed(signal, status.as_u16(), response.headers(), counted.count())
         {
-            return SendResult::Backpressured;
+            return retry(retry_after, self.max_retry_delay);
         }
         let body = crate::response_body::read_capped(response, MAX_RESPONSE_BYTES).await;
         if status.is_success() {

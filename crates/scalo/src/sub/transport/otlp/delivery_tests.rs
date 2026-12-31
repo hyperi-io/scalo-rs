@@ -49,7 +49,7 @@ enum Reply {
     Fixed(&'static str),
     /// Success with no stored header.
     Plain,
-    /// The right count with a 202, as a gateway answers. HTTP alone.
+    /// The right count with a 202 and a wait, as a gateway answers. HTTP alone.
     Accepted,
     /// OTLP's partial success, with one record turned down.
     Partial,
@@ -149,7 +149,10 @@ impl Stub {
             Reply::Stored => ([(STORED, sent(headers))], Vec::new()).into_response(),
             Reply::Fixed(count) => ([(STORED, count)], Vec::new()).into_response(),
             Reply::Plain => StatusCode::OK.into_response(),
-            Reply::Accepted => (StatusCode::ACCEPTED, [(STORED, sent(headers))]).into_response(),
+            Reply::Accepted => {
+                let headers = [(STORED, sent(headers)), ("retry-after", "7".into())];
+                (StatusCode::ACCEPTED, headers).into_response()
+            }
             Reply::Partial => partial().encode_to_vec().into_response(),
             Reply::Garbled => ([(STORED, sent(headers))], vec![0xff_u8; 4]).into_response(),
             Reply::Fail(status, _, text) => {
@@ -277,7 +280,7 @@ async fn only_a_full_count_is_a_delivery() {
     let accepted = Some(LinkFault::StatusNotStored(202));
     let over_http = [
         (Reply::Garbled, "Ok", HELD, unconfirmed),
-        (Reply::Accepted, "Ok", HELD, accepted),
+        (Reply::Accepted, "Ok", "RetryAfter(7s)", accepted),
     ];
     for protocol in PROTOCOLS {
         let http_only = (protocol == OtlpProtocol::Http).then_some(over_http);

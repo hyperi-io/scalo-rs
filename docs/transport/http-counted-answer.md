@@ -34,7 +34,7 @@ A request with `sent_header` is answered with the number of its records in `stor
 
 Give both sides the same `framing`. A body that reads as another number of records than `sent_header` says is a 413 and none of it is stored. That happens to several records as `ndjson` whose first line isn't JSON or that have an empty line among them, and to a `json_array` with a bad element. A caller that halves a block on a 413 then sends those records by themselves.
 
-By itself a record that isn't JSON is stored as the framing sent it: with a newline after it under `ndjson`, in brackets under `json_array`. An empty one is a 413 by itself too. So is one of blanks under `ndjson` or `json_array`, and one the framing reads as several, such as two lines of JSON. `StoreForward` sets those aside. Under `ndjson` a pretty-printed object is one record.
+By itself a record that isn't JSON is stored as the framing sent it: with a newline after it under `ndjson`, in brackets under `json_array`. An empty one is a 413 by itself too, and so is one of blanks under `ndjson` or `json_array`. `StoreForward` sets those aside. Under `ndjson` one with line breaks in it is stored whole.
 
 ## Related
 

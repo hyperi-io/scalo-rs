@@ -70,7 +70,11 @@ pub use durable::write_durable;
 pub(crate) use lock::lock_dir;
 #[cfg(any(feature = "spool", feature = "tiered-sink"))]
 pub(crate) use lock::retried;
-#[cfg(any(feature = "spool", feature = "tiered-sink"))]
+#[cfg(any(
+    feature = "spool",
+    feature = "tiered-sink",
+    all(feature = "transport-signed-files", unix)
+))]
 pub(crate) use ndjson_writer::same_file;
 pub use ndjson_writer::{AsyncNdjsonWriter, NdjsonWriter};
 #[cfg(feature = "dlq")]

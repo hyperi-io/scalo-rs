@@ -2180,6 +2180,13 @@ async fn a_header_set_twice_or_counted_fails_the_build() {
             },
         ),
         (
+            "stored_header",
+            HttpTransportConfig {
+                stored_count: count("Retry-After"),
+                ..base()
+            },
+        ),
+        (
             "sent_header",
             HttpTransportConfig {
                 stored_count: Some(StoredCount::new("traceparent", "x-stored")),
@@ -2292,11 +2299,11 @@ async fn a_body_that_reads_as_other_records_is_refused() {
         // `1` with `2` in one record, and an empty record after it.
         ("ndjson", "2", "1\n2\n \n", 413, None),
         ("json", "2", "1\n2\n\n", 413, None),
-        ("ndjson", "1", "1\n2\n", 413, None),
         // An empty record by itself.
         ("ndjson", "1", "\n", 413, None),
         ("json", "1", "\u{feff} \n\n", 413, None),
         ("ndjson", "0", "\n", 200, Some("0")),
+        ("ndjson", "0", "1\n\n", 413, None),
         ("ndjson", "two", "1\n2\n", 400, None),
         ("ndjson", "\u{e9}", "1\n", 400, None),
         ("ndjson", "1, 1", "1\n", 400, None),
@@ -2338,7 +2345,8 @@ async fn a_body_that_reads_as_other_records_is_refused() {
     }
 }
 
-/// Only a request that sent a count and was stored is answered with one.
+/// Only a request that sent a count and was stored is answered with one. One
+/// record is stored whole, line breaks and all.
 #[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_count_answers_a_stored_request_that_sent_one() {
@@ -2349,6 +2357,7 @@ async fn a_count_answers_a_stored_request_that_sent_one() {
     let config = HttpTransportConfig {
         listen: Some("127.0.0.1:0".to_string()),
         stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
+        framing: framing("ndjson"),
         recv_timeout_ms: 10_000,
         ..HttpTransportConfig::default()
     };
@@ -2359,17 +2368,21 @@ async fn a_count_answers_a_stored_request_that_sent_one() {
         .await
         .unwrap();
     let url = format!("http://{}/ingest", receiver.local_addr().unwrap());
-    for (sent, status, want) in [
-        (true, DeliveryStatus::Delivered, Some("1")),
-        (true, DeliveryStatus::Errored, None),
-        (false, DeliveryStatus::Delivered, None),
+    for (sent, body, status, want) in [
+        (true, "{}", DeliveryStatus::Delivered, Some("1")),
+        (true, "1\n2\n", DeliveryStatus::Delivered, Some("1")),
+        (true, "1\n\n", DeliveryStatus::Delivered, Some("1")),
+        (true, "{}", DeliveryStatus::Errored, None),
+        (false, "{}", DeliveryStatus::Delivered, None),
     ] {
-        let mut request = reqwest::Client::new().post(&url).body("{}");
+        let mut request = reqwest::Client::new().post(&url).body(body);
         if sent {
             request = request.header("x-records-sent", "1");
         }
         let receiving = async {
             let batch = receiver.recv(10).await.unwrap();
+            let payloads: Vec<_> = batch.records.iter().map(|r| &r.payload[..]).collect();
+            assert_eq!(payloads, [body.as_bytes()]);
             let released = receiver.release(&batch.commit_tokens, status).await;
             released.unwrap();
         };
