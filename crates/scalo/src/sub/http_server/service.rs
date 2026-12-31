@@ -7,6 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -14,13 +15,14 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, Request, State};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::extract::{ConnectInfo, Request};
 use axum::response::{IntoResponse, Response};
+use axum::routing::Route;
 use http::header::{CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::request::Parts;
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use tokio::sync::Semaphore;
+use tower::{ServiceExt as _, layer::layer_fn, service_fn};
 
 use super::inbound::{Rejection, record_rejection};
 use super::whole::CODINGS;
@@ -412,59 +414,80 @@ pub(crate) fn is_grpc(headers: &HeaderMap) -> bool {
 ///
 /// Any server can serve it, and a layer of the app's own around it runs first.
 pub fn mount<S: Service>(service: S) -> Router {
-    let limits = Arc::new(service.limits());
-    let checks = Arc::new(Checks {
-        places: limits.max_requests.map(Semaphore::new),
-        limits,
-        service: Arc::new(service),
-    });
+    let checks = Arc::new(Checks::new(service));
     let routes = Arc::clone(&checks.service).routes();
-    routes.route_layer(from_fn_with_state(checks, check::<S>))
+    // axum's own middleware copies and boxes the route more often than this.
+    routes.route_layer(layer_fn(move |route: Route| {
+        let (checks, route) = (Arc::clone(&checks), Arc::new(route));
+        service_fn(move |request: Request| {
+            let (checks, route) = (Arc::clone(&checks), Route::clone(&route));
+            async move {
+                let next = |request| async {
+                    let Ok(response) = route.oneshot(request).await;
+                    response
+                };
+                Ok::<_, Infallible>(checks.run(request, next).await)
+            }
+        })
+    }))
 }
 
-struct Checks<S> {
-    service: Arc<S>,
+/// A service and what is checked in front of it.
+pub(crate) struct Checks<S> {
+    pub(crate) service: Arc<S>,
     limits: Arc<ServiceLimits>,
     places: Option<Semaphore>,
 }
 
-async fn check<S: Service>(
-    State(checks): State<Arc<Checks<S>>>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let (mut head, body) = request.into_parts();
-    let asked = Asked::of(&head);
-    let caller = checks.service.caller(&head);
-    let time = checks.time(&head.headers);
-    let work = async {
-        let _place = match checks.places.as_ref().map(Semaphore::try_acquire) {
-            Some(Err(_)) => return Err(Refusal::busy("too many requests").reason("requests")),
-            Some(Ok(place)) => Some(place),
-            None => None,
-        };
-        checks.service.sign_in(&mut head).await?;
-        checks.pressure()?;
-        head.extensions.insert(Arc::clone(&checks.limits));
-        let mut response = next.run(Request::from_parts(head, body)).await;
-        match refusal_of(&mut response) {
-            Some(refusal) => Err(refusal),
-            None => Ok(response),
+impl<S: Service> Checks<S> {
+    pub(crate) fn new(service: S) -> Self {
+        let limits = Arc::new(service.limits());
+        Self {
+            places: limits.max_requests.map(Semaphore::new),
+            limits,
+            service: Arc::new(service),
         }
-    };
-    let answer = match time {
-        None => work.await,
-        Some(time) => tokio::time::timeout(time, work).await.unwrap_or_else(|_| {
-            let late = Refusal::busy("the request took too long: send it again");
-            Err(late.reason("timeout"))
-        }),
-    };
-    answer.unwrap_or_else(|refusal| {
-        let service = checks.service.name();
-        tracing::debug!(service, uri = %asked.uri, ?refusal, "a request was turned down");
-        refusal.count(service, caller);
-        checks.service.refuse(&asked, &refusal)
-    })
+    }
+
+    /// Answer `request` with `next`, once the checks let it through.
+    pub(crate) async fn run<F: Future<Output = Response>>(
+        &self,
+        request: Request,
+        next: impl FnOnce(Request) -> F,
+    ) -> Response {
+        let (mut head, body) = request.into_parts();
+        let asked = Asked::of(&head);
+        let caller = self.service.caller(&head);
+        let time = self.time(&head.headers);
+        let work = async {
+            let _place = match self.places.as_ref().map(Semaphore::try_acquire) {
+                Some(Err(_)) => return Err(Refusal::busy("too many requests").reason("requests")),
+                Some(Ok(place)) => Some(place),
+                None => None,
+            };
+            self.service.sign_in(&mut head).await?;
+            self.pressure()?;
+            head.extensions.insert(Arc::clone(&self.limits));
+            let mut response = next(Request::from_parts(head, body)).await;
+            match refusal_of(&mut response) {
+                Some(refusal) => Err(refusal),
+                None => Ok(response),
+            }
+        };
+        let answer = match time {
+            None => work.await,
+            Some(time) => tokio::time::timeout(time, work).await.unwrap_or_else(|_| {
+                let late = Refusal::busy("the request took too long: send it again");
+                Err(late.reason("timeout"))
+            }),
+        };
+        answer.unwrap_or_else(|refusal| {
+            let service = self.service.name();
+            tracing::debug!(service, uri = %asked.uri, ?refusal, "a request was turned down");
+            refusal.count(service, caller);
+            self.service.refuse(&asked, &refusal)
+        })
+    }
 }
 
 impl<S> Checks<S> {
@@ -505,7 +528,6 @@ impl<S> Checks<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tower::ServiceExt as _;
 
     /// Rejects every caller, which a proxy names in `x-caller`.
     struct Closed {

@@ -10,12 +10,14 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use bytes::Bytes;
 use http::HeaderMap;
 use tonic::metadata::MetadataMap;
 use tonic::{Extensions, Request, Response, Status};
 
 use super::{batch, proto, sender_deadline};
+use crate::http_server::{Asked, Cause, Refusal, Service, ServiceLimits};
 use crate::transport::queue_bytes::record_bytes;
 use crate::transport::types::PayloadFormat;
 use crate::transport::work_batch::{Record, RecordMeta};
@@ -188,165 +190,150 @@ fn trace(traceparent: Option<&str>) {
     }
 }
 
-#[cfg(feature = "http-server")]
-pub use service::{RecordHandler, RecordService};
+/// Takes the records of each request, whichever protocol brought them.
+///
+/// One handler can serve several [`RecordService`]s, each given an `Arc` of
+/// it.
+pub trait RecordHandler: Send + Sync + 'static {
+    /// Take the records, of which there is at least one. `Ok` tells the
+    /// sender to forget them, so return it once they are safe. A
+    /// [`Refusal`] says what the sender does with them instead.
+    fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send;
 
-#[cfg(feature = "http-server")]
-mod service {
-    use std::future::Future;
-    use std::sync::Arc;
+    /// What a sender's health check is told. Default `true`.
+    fn is_ready(&self) -> bool {
+        true
+    }
+}
 
-    use axum::Router;
-    use tonic::Status;
+impl<H: RecordHandler> RecordHandler for Arc<H> {
+    fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send {
+        H::take(self, request)
+    }
 
-    use super::{RecordRequest, Take, native_server};
-    use crate::http_server::{Asked, Cause, Refusal, Service, ServiceLimits};
+    fn is_ready(&self) -> bool {
+        H::is_ready(self)
+    }
+}
 
-    /// Takes the records of each request, whichever protocol brought them.
-    ///
-    /// One handler can serve several [`RecordService`]s, each given an `Arc` of
-    /// it.
-    pub trait RecordHandler: Send + Sync + 'static {
-        /// Take the records, of which there is at least one. `Ok` tells the
-        /// sender to forget them, so return it once they are safe. A
-        /// [`Refusal`] says what the sender does with them instead.
-        fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send;
+/// A gRPC protocol of records, as a [`Service`] that hands them to an app's
+/// [`RecordHandler`].
+///
+/// ```rust,ignore
+/// let handler = Arc::new(Store::new());
+/// HttpServer::new(config)
+///     .service(RecordService::native(Arc::clone(&handler)))
+///     .service(RecordService::vector(handler))
+///     .serve(Router::new())
+///     .await?;
+/// ```
+///
+/// It lets anyone in. To sign senders in, wrap it: pass `name`, `limits` and
+/// `refuse` on, and give `Arc::new(self.0.clone()).routes()` as the routes.
+pub struct RecordService<H> {
+    handler: Arc<H>,
+    protocol: Protocol,
+    limits: ServiceLimits,
+}
 
-        /// What a sender's health check is told. Default `true`.
-        fn is_ready(&self) -> bool {
-            true
+#[derive(Debug, Clone, Copy)]
+enum Protocol {
+    Native,
+    #[cfg(feature = "transport-grpc-vector-compat")]
+    Vector,
+}
+
+impl<H> Clone for RecordService<H> {
+    fn clone(&self) -> Self {
+        Self {
+            handler: Arc::clone(&self.handler),
+            protocol: self.protocol,
+            limits: self.limits.clone(),
+        }
+    }
+}
+
+impl<H: RecordHandler> RecordService<H> {
+    /// Records from a [`GrpcTransport`](crate::transport::GrpcTransport).
+    pub fn native(handler: H) -> Self {
+        Self::new(handler, Protocol::Native)
+    }
+
+    /// Events from Vector's own `vector` sink, each as JSON. Metric events
+    /// are skipped and counted.
+    #[cfg(feature = "transport-grpc-vector-compat")]
+    pub fn vector(handler: H) -> Self {
+        Self::new(handler, Protocol::Vector)
+    }
+
+    fn new(handler: H, protocol: Protocol) -> Self {
+        Self {
+            handler: Arc::new(handler),
+            protocol,
+            limits: ServiceLimits {
+                max_body_bytes: 16 * 1024 * 1024,
+                ..ServiceLimits::default()
+            },
         }
     }
 
-    impl<H: RecordHandler> RecordHandler for Arc<H> {
-        fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send {
-            H::take(self, request)
+    /// In place of 16 MiB a message and the other defaults. `budget` and
+    /// `body_timeout` do nothing here, because tonic reads the body.
+    #[must_use]
+    pub fn with_limits(mut self, limits: ServiceLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+}
+
+impl<H: RecordHandler> Service for RecordService<H> {
+    fn name(&self) -> &'static str {
+        match self.protocol {
+            Protocol::Native => "grpc",
+            #[cfg(feature = "transport-grpc-vector-compat")]
+            Protocol::Vector => "vector",
         }
-
-        fn is_ready(&self) -> bool {
-            H::is_ready(self)
-        }
     }
 
-    /// A gRPC protocol of records, as a [`Service`] that hands them to an app's
-    /// [`RecordHandler`].
-    ///
-    /// ```rust,ignore
-    /// let handler = Arc::new(Store::new());
-    /// HttpServer::new(config)
-    ///     .service(RecordService::native(Arc::clone(&handler)))
-    ///     .service(RecordService::vector(handler))
-    ///     .serve(Router::new())
-    ///     .await?;
-    /// ```
-    ///
-    /// It lets anyone in. To sign senders in, wrap it: pass `name`, `limits` and
-    /// `refuse` on, and give `Arc::new(self.0.clone()).routes()` as the routes.
-    pub struct RecordService<H> {
-        handler: Arc<H>,
-        protocol: Protocol,
-        limits: ServiceLimits,
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum Protocol {
-        Native,
-        #[cfg(feature = "transport-grpc-vector-compat")]
-        Vector,
-    }
-
-    impl<H> Clone for RecordService<H> {
-        fn clone(&self) -> Self {
-            Self {
-                handler: Arc::clone(&self.handler),
-                protocol: self.protocol,
-                limits: self.limits.clone(),
+    fn routes(self: Arc<Self>) -> Router {
+        let max = self.limits.max_body_bytes;
+        let to = Self::clone(&self);
+        let routes = tonic::service::Routes::from(Router::new());
+        let routes = match self.protocol {
+            Protocol::Native => routes.add_service(native_server(to, max)),
+            #[cfg(feature = "transport-grpc-vector-compat")]
+            Protocol::Vector => {
+                use crate::transport::vector_compat::source::{Events, vector_server};
+                routes.add_service(vector_server(Events(to), max))
             }
-        }
+        };
+        routes.into_axum_router()
     }
 
-    impl<H: RecordHandler> RecordService<H> {
-        /// Records from a [`GrpcTransport`](crate::transport::GrpcTransport).
-        pub fn native(handler: H) -> Self {
-            Self::new(handler, Protocol::Native)
-        }
-
-        /// Events from Vector's own `vector` sink, each as JSON. Metric events
-        /// are skipped and counted.
-        #[cfg(feature = "transport-grpc-vector-compat")]
-        pub fn vector(handler: H) -> Self {
-            Self::new(handler, Protocol::Vector)
-        }
-
-        fn new(handler: H, protocol: Protocol) -> Self {
-            Self {
-                handler: Arc::new(handler),
-                protocol,
-                limits: ServiceLimits {
-                    max_body_bytes: 16 * 1024 * 1024,
-                    ..ServiceLimits::default()
-                },
-            }
-        }
-
-        /// In place of 16 MiB a message and the other defaults. `budget` and
-        /// `body_timeout` do nothing here, because tonic reads the body.
-        #[must_use]
-        pub fn with_limits(mut self, limits: ServiceLimits) -> Self {
-            self.limits = limits;
-            self
-        }
+    fn limits(&self) -> ServiceLimits {
+        self.limits.clone()
     }
 
-    impl<H: RecordHandler> Service for RecordService<H> {
-        fn name(&self) -> &'static str {
-            match self.protocol {
-                Protocol::Native => "grpc",
-                #[cfg(feature = "transport-grpc-vector-compat")]
-                Protocol::Vector => "vector",
-            }
+    fn refuse(&self, asked: &Asked, refusal: &Refusal) -> axum::response::Response {
+        let mut response = refusal.answer(asked);
+        if refusal.cause() == Cause::TooLarge && asked.is_grpc() {
+            // Both senders send the same records again after RESOURCE_EXHAUSTED.
+            let code = http::HeaderValue::from(tonic::Code::OutOfRange as i32);
+            response.headers_mut().insert("grpc-status", code);
         }
+        response
+    }
+}
 
-        fn routes(self: Arc<Self>) -> Router {
-            let max = self.limits.max_body_bytes;
-            let to = Self::clone(&self);
-            let routes = tonic::service::Routes::from(Router::new());
-            let routes = match self.protocol {
-                Protocol::Native => routes.add_service(native_server(to, max)),
-                #[cfg(feature = "transport-grpc-vector-compat")]
-                Protocol::Vector => {
-                    use crate::transport::vector_compat::source::{Events, vector_server};
-                    routes.add_service(vector_server(Events(to), max))
-                }
-            };
-            routes.into_axum_router()
+impl<H: RecordHandler> Take for RecordService<H> {
+    async fn take(&self, request: RecordRequest) -> Result<(), Status> {
+        if request.records.is_empty() {
+            return Ok(());
         }
-
-        fn limits(&self) -> ServiceLimits {
-            self.limits.clone()
-        }
-
-        fn refuse(&self, asked: &Asked, refusal: &Refusal) -> axum::response::Response {
-            let mut response = refusal.answer(asked);
-            if refusal.cause() == Cause::TooLarge && asked.is_grpc() {
-                // Both senders send the same records again after RESOURCE_EXHAUSTED.
-                let code = http::HeaderValue::from(tonic::Code::OutOfRange as i32);
-                response.headers_mut().insert("grpc-status", code);
-            }
-            response
-        }
+        Ok(self.handler.take(request).await?)
     }
 
-    impl<H: RecordHandler> Take for RecordService<H> {
-        async fn take(&self, request: RecordRequest) -> Result<(), Status> {
-            if request.records.is_empty() {
-                return Ok(());
-            }
-            Ok(self.handler.take(request).await?)
-        }
-
-        fn is_ready(&self) -> bool {
-            self.handler.is_ready()
-        }
+    fn is_ready(&self) -> bool {
+        self.handler.is_ready()
     }
 }

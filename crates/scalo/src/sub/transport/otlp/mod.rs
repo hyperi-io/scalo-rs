@@ -15,8 +15,8 @@
 //! result can cover some it took. [`OtlpMetricExporter`] sends an OpenTelemetry SDK's metrics over the
 //! same client (`MetricsService/Export` or `POST /v1/metrics`).
 //!
-//! With the `http-server` feature it receives too: `OtlpReceiver` takes log
-//! records as a transport, and `OtlpService` hands an app logs, metrics and
+//! It receives too: `OtlpReceiver` takes log records as a transport, and
+//! `OtlpService` hands an app logs, metrics and
 //! traces on a server of the app's own.
 //!
 //! Each record's payload is the log body, a string when it is UTF-8 and bytes
@@ -43,7 +43,6 @@ mod delivery_tests;
 mod log_table;
 mod metrics;
 pub mod proto;
-#[cfg(feature = "http-server")]
 mod receive;
 mod record;
 #[cfg(test)]
@@ -59,8 +58,6 @@ pub use metrics::OtlpMetricExporter;
 pub use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 /// The request [`OtlpTransport::export_metrics`] sends.
 pub use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-#[cfg(feature = "http-server")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub use receive::{
     OtlpAnswer, OtlpBodyKind, OtlpDecodeError, OtlpEncoding, OtlpExport, OtlpHandler,
     OtlpListenConfig, OtlpPeer, OtlpReceiver, OtlpReceiverBuilder, OtlpRequest, OtlpService,

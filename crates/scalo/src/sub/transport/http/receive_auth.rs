@@ -59,7 +59,6 @@ pub enum HttpReceiveAuth {
 }
 
 /// A compiled `recv_auth`, built once at construction.
-#[cfg(feature = "http-server")]
 pub(super) enum ReceiveCheck {
     Bearer(crate::http_server::inbound::BearerTokens),
     Signed {
@@ -69,7 +68,6 @@ pub(super) enum ReceiveCheck {
     },
 }
 
-#[cfg(feature = "http-server")]
 impl HttpReceiveAuth {
     /// The check for this setting, `None` for [`HttpReceiveAuth::None`].
     pub(super) fn compile(&self) -> super::TransportResult<Option<std::sync::Arc<ReceiveCheck>>> {
@@ -124,7 +122,6 @@ impl HttpReceiveAuth {
     }
 }
 
-#[cfg(feature = "http-server")]
 impl ReceiveCheck {
     /// Whether a refusal names its scheme in `WWW-Authenticate`: a bearer
     /// caller can act on the challenge, a signing caller can't.
@@ -186,7 +183,6 @@ impl ReceiveCheck {
 }
 
 /// A header's text: `None` when absent, and malformed when it is not text.
-#[cfg(feature = "http-server")]
 fn header_text<'a>(
     headers: &'a axum::http::HeaderMap,
     name: &axum::http::HeaderName,
@@ -252,7 +248,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "http-server")]
     #[test]
     fn compile_refuses_a_setting_that_admits_everyone_or_no_one() {
         let signed =
@@ -343,7 +338,6 @@ mod tests {
 
     /// A header that is not text is malformed, not missing, and a signed
     /// request fails its timestamp and signature checks before any body.
-    #[cfg(feature = "http-server")]
     #[test]
     fn before_body_reads_headers_strictly() {
         use crate::http_server::inbound::Rejection;

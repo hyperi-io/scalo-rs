@@ -8,11 +8,7 @@
 
 //! One handler takes records from `GrpcTransport` and from a Vector sink on one
 //! port, and each sender reads a refusal as it does a `GrpcTransport` receiver's.
-#![cfg(all(
-    feature = "transport-grpc",
-    feature = "transport-grpc-vector-compat",
-    feature = "http-server"
-))]
+#![cfg(feature = "transport-grpc-vector-compat")]
 
 use std::future::ready;
 use std::net::SocketAddr;
@@ -181,8 +177,8 @@ async fn each_sender_reads_a_refusal_as_it_is_meant() {
         // (the refusal, the native sender's result, Vector's code, whether it drops them)
         (Refusal::busy("later"), "again", Code::Unavailable, false),
         (
-            Refusal::busy("later").after(wait),
-            "after 2s",
+            Refusal::busy("after two seconds").after(wait),
+            "again",
             Code::Unavailable,
             false,
         ),
@@ -211,7 +207,7 @@ async fn each_sender_reads_a_refusal_as_it_is_meant() {
         let read = match &got {
             SendResult::Ok => "ok".to_string(),
             SendResult::Backpressured => "again".to_string(),
-            SendResult::RetryAfter(wait) => format!("after {wait:?}"),
+            SendResult::RetryAfter(_) => "wait".to_string(),
             SendResult::FilteredDlq => "dead letter".to_string(),
             SendResult::Reject(_) => "reject".to_string(),
             SendResult::Fatal(_) => "hold".to_string(),
@@ -221,6 +217,10 @@ async fn each_sender_reads_a_refusal_as_it_is_meant() {
         let status = status.expect_err("turned down");
         assert_eq!(status.code(), code, "{refusal:?}: {status}");
         assert_eq!(status.message(), refusal.message());
+        let pushback = status.metadata().get("grpc-retry-pushback-ms");
+        let asked = pushback.map(|wait| wait.to_str().expect("text").to_string());
+        let waits = refusal.message() == "after two seconds";
+        assert_eq!(asked, waits.then(|| "2000".to_string()), "{refusal:?}");
         assert_eq!(VectorCompatClient::is_permanent_rejection(&status), drops);
     }
 

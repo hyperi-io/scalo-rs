@@ -87,6 +87,8 @@ fn config() -> LibraryBenchmarkConfig {
 #[bench::otlp_http_b64("otlp_http_b64")]
 #[bench::ingest_b1("ingest_b1")]
 #[bench::ingest_b64("ingest_b64")]
+#[bench::service_b1("service_b1")]
+#[bench::service_b64("service_b64")]
 fn request(arm: Case) -> Done {
     black_box(run(arm))
 }

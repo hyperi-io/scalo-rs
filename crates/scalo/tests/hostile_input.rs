@@ -325,7 +325,7 @@ fn rules_evaluate_bounds_hostile_json() {
 /// OTLP requests that claim many entries or nest deep, for each signal in each
 /// encoding, on a limit of 10,000 entries, and how many log records, metrics or
 /// spans come of each.
-#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#[cfg(feature = "transport-otlp")]
 #[test]
 fn otlp_decode_bounds_hostile_requests() {
     use scalo::transport::otlp::{OtlpEncoding, OtlpExport, OtlpSignal, log_records};

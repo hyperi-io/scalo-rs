@@ -8,7 +8,7 @@
 
 //! A webhook with a signature over its body, a gRPC service with a sign-in and a
 //! plain route, all on one port. Each service answers a refusal in its own form.
-#![cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#![cfg(feature = "transport-otlp")]
 
 use std::fmt::Write as _;
 use std::future::ready;

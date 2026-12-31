@@ -11,26 +11,16 @@
 #[cfg(any(
     feature = "metrics",
     feature = "http-server",
-    feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
 use std::io;
-#[cfg(any(
-    feature = "http-server",
-    feature = "transport-grpc",
-    feature = "transport-syslog"
-))]
+#[cfg(any(feature = "http-server", feature = "transport-syslog"))]
 use std::sync::Arc;
-#[cfg(any(
-    feature = "http-server",
-    feature = "transport-grpc",
-    feature = "transport-syslog"
-))]
+#[cfg(any(feature = "http-server", feature = "transport-syslog"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(
     feature = "metrics",
     feature = "http-server",
-    feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
 use std::time::Duration;
@@ -38,7 +28,6 @@ use std::time::Duration;
 #[cfg(any(
     feature = "metrics",
     feature = "http-server",
-    feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
 /// How long a listener waits after an accept error that is not the client's.
@@ -47,7 +36,6 @@ const PAUSE: Duration = Duration::from_secs(1);
 #[cfg(any(
     feature = "metrics",
     feature = "http-server",
-    feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
 /// The pause after a failed accept. A connection-level error is the client's
@@ -78,22 +66,14 @@ pub(crate) async fn pause_after_error(listener: &'static str, e: &io::Error) {
 
 /// A listener's cap on the connections it holds open. A `max` of 0 holds no
 /// limit.
-#[cfg(any(
-    feature = "http-server",
-    feature = "transport-grpc",
-    feature = "transport-syslog"
-))]
+#[cfg(any(feature = "http-server", feature = "transport-syslog"))]
 #[derive(Debug)]
 pub(crate) struct ConnectionCap {
     open: Arc<AtomicUsize>,
     max: usize,
 }
 
-#[cfg(any(
-    feature = "http-server",
-    feature = "transport-grpc",
-    feature = "transport-syslog"
-))]
+#[cfg(any(feature = "http-server", feature = "transport-syslog"))]
 impl ConnectionCap {
     pub(crate) fn new(max: usize) -> Self {
         Self {
@@ -115,19 +95,11 @@ impl ConnectionCap {
 }
 
 /// One connection's place under its listener's cap, given back on drop.
-#[cfg(any(
-    feature = "http-server",
-    feature = "transport-grpc",
-    feature = "transport-syslog"
-))]
+#[cfg(any(feature = "http-server", feature = "transport-syslog"))]
 #[derive(Debug)]
 pub(crate) struct ConnectionSlot(Arc<AtomicUsize>);
 
-#[cfg(any(
-    feature = "http-server",
-    feature = "transport-grpc",
-    feature = "transport-syslog"
-))]
+#[cfg(any(feature = "http-server", feature = "transport-syslog"))]
 impl Drop for ConnectionSlot {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
@@ -138,11 +110,7 @@ impl Drop for ConnectionSlot {
 mod tests {
     use super::*;
 
-    #[cfg(any(
-        feature = "http-server",
-        feature = "transport-grpc",
-        feature = "transport-syslog"
-    ))]
+    #[cfg(any(feature = "http-server", feature = "transport-syslog"))]
     #[test]
     fn a_cap_admits_up_to_max_and_frees_a_place_on_drop() {
         for (max, admitted) in [(0, 5), (1, 1), (3, 3)] {
@@ -160,7 +128,6 @@ mod tests {
     #[cfg(any(
         feature = "metrics",
         feature = "http-server",
-        feature = "transport-grpc",
         feature = "transport-syslog"
     ))]
     #[test]
@@ -180,7 +147,6 @@ mod tests {
     #[cfg(any(
         feature = "metrics",
         feature = "http-server",
-        feature = "transport-grpc",
         feature = "transport-syslog"
     ))]
     /// EMFILE has no `ErrorKind` of its own, so it lands in the pausing arm.

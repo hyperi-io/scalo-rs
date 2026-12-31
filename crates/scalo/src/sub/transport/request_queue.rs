@@ -83,7 +83,7 @@ impl<T: CommitToken> RequestIntake<T> {
 
     /// Whether the queue has no room, counting the request it turns away. A
     /// request is spared the work of making its messages.
-    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    #[cfg(feature = "transport-otlp")]
     pub(crate) fn is_full(&self) -> bool {
         let is_full = self.sender.capacity() == 0 && !self.sender.is_closed();
         if is_full {

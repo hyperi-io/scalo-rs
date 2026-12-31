@@ -22,48 +22,68 @@ use std::time::Duration;
 use axum::Router;
 use axum::extract::ConnectInfo;
 use hyper::body::{Body as _, Frame, Incoming, SizeHint};
-use hyper::server::conn::http1;
+use hyper::server::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use tokio::time::Instant;
 use tower::ServiceExt as _;
 
 #[cfg(feature = "tls")]
 use super::listen::certificate_of;
-use super::listen::{Connections, Io, Stop};
+use super::listen::{Connections, Io, Stop, count_closed};
 
 /// What every connection of one server is served with.
 ///
-/// There are two builders because `auto::Builder::http1_only` does nothing for
-/// a connection served with upgrades.
+/// There are builders for each because `auto::Builder`'s `http1_only` and
+/// `http2_only` do nothing for a connection served with upgrades.
 pub(super) struct Protocols {
-    http1: http1::Builder,
-    any: auto::Builder<TokioExecutor>,
-    http2: bool,
+    builder: Builder,
+    max_requests: Option<usize>,
     limits: Limits,
     server: &'static str,
 }
 
+enum Builder {
+    Http1(http1::Builder),
+    Http2(http2::Builder<TokioExecutor>),
+    Either(auto::Builder<TokioExecutor>),
+}
+
 impl Protocols {
     pub(super) fn new(connections: &Connections, server: &'static str) -> Self {
-        let mut http1 = http1::Builder::new();
-        // hyper's own limit counts the wait for a request too, and sets a timer for each.
-        http1.timer(TokioTimer::new()).header_read_timeout(None);
-        let mut any = auto::Builder::new(TokioExecutor::new());
-        any.http1()
-            .timer(TokioTimer::new())
-            .header_read_timeout(None);
-        // CONNECT, so HTTP/2 websockets work as they do under axum::serve.
-        any.http2()
-            .timer(TokioTimer::new())
-            .enable_connect_protocol();
+        let timer = TokioTimer::new;
+        // CONNECT is for HTTP/2 websockets, which axum::serve has too.
+        let builder = if !connections.http2 {
+            let mut http1 = http1::Builder::new();
+            // hyper's own limit counts the wait for a request too, and sets a timer for each.
+            http1.timer(timer()).header_read_timeout(None);
+            Builder::Http1(http1)
+        } else if connections.http1 {
+            let mut any = auto::Builder::new(TokioExecutor::new());
+            any.http1().timer(timer()).header_read_timeout(None);
+            any.http2()
+                .timer(timer())
+                .enable_connect_protocol()
+                .max_concurrent_streams(connections.max_streams)
+                .keep_alive_interval(connections.ping)
+                .keep_alive_timeout(connections.ping_timeout);
+            Builder::Either(any)
+        } else {
+            let mut http2 = http2::Builder::new(TokioExecutor::new());
+            http2
+                .timer(timer())
+                .enable_connect_protocol()
+                .max_concurrent_streams(connections.max_streams)
+                .keep_alive_interval(connections.ping)
+                .keep_alive_timeout(connections.ping_timeout);
+            Builder::Http2(http2)
+        };
         Self {
-            http1,
-            any,
-            http2: connections.http2,
+            builder,
+            max_requests: connections.max_requests,
             limits: Limits {
                 headers: connections.headers,
                 idle: connections.idle,
@@ -80,8 +100,9 @@ impl Protocols {
         router: Router,
         stopping: watch::Receiver<Stop>,
     ) {
-        let activity = Arc::new(Activity::new());
+        let activity = Arc::new(Activity::new(matches!(self.builder, Builder::Http2(_))));
         let requests = Arc::clone(&activity);
+        let places = self.max_requests.map(|most| Arc::new(Semaphore::new(most)));
         #[cfg(feature = "tls")]
         let certificate = certificate_of(&io);
         let service = TowerToHyperService::new(tower::service_fn(
@@ -95,21 +116,36 @@ impl Protocols {
                 let open = OpenRequest::new(&requests, request.version());
                 let tunnel = request.method() == hyper::Method::CONNECT;
                 let answer = router.clone().oneshot(request);
-                async move { answer.await.map(|response| open.follow(tunnel, response)) }
+                let places = places.clone();
+                async move {
+                    let _place = match &places {
+                        Some(places) => places.acquire().await.ok(),
+                        None => None,
+                    };
+                    answer.await.map(|response| open.follow(tunnel, response))
+                }
             },
         ));
         let io = TokioIo::new(Watched {
             io,
             activity: Arc::clone(&activity),
         });
-        if self.http2 {
-            let connection = self.any.serve_connection_with_upgrades(io, service);
-            self.drive(connection, &activity, stopping, |c| c.graceful_shutdown())
-                .await;
-        } else {
-            let connection = self.http1.serve_connection(io, service).with_upgrades();
-            self.drive(connection, &activity, stopping, |c| c.graceful_shutdown())
-                .await;
+        match &self.builder {
+            Builder::Http1(http1) => {
+                let connection = http1.serve_connection(io, service).with_upgrades();
+                self.drive(connection, &activity, stopping, |c| c.graceful_shutdown())
+                    .await;
+            }
+            Builder::Http2(http2) => {
+                let connection = http2.serve_connection(io, service);
+                self.drive(connection, &activity, stopping, |c| c.graceful_shutdown())
+                    .await;
+            }
+            Builder::Either(any) => {
+                let connection = any.serve_connection_with_upgrades(io, service);
+                self.drive(connection, &activity, stopping, |c| c.graceful_shutdown())
+                    .await;
+            }
         }
     }
 
@@ -135,6 +171,9 @@ impl Protocols {
                 }
             }
             idle = activity.over(self.limits, None) => {
+                if activity.preface.load(Ordering::Relaxed) > 0 {
+                    count_closed(self.server, "no_preface");
+                }
                 // Tells an HTTP/2 client to send nothing more here. One
                 // already on its way is served, and gets the whole limit.
                 finish(connection.as_mut());
@@ -150,6 +189,9 @@ impl Protocols {
         }
     }
 }
+
+/// The bytes an HTTP/2 connection opens with, RFC 9113 section 3.4.
+const PREFACE_LEN: usize = 24;
 
 /// How long an idle connection told to finish has before it's cut.
 const GOAWAY_GRACE: Duration = Duration::from_secs(1);
@@ -175,18 +217,22 @@ struct Activity {
     /// When the first byte of an HTTP/1 request's headers came, 0 for none.
     headers_from: AtomicU64,
     http2: AtomicBool,
+    /// What is left of the preface, on a connection that must start with one.
+    preface: AtomicUsize,
     /// Bytes written to the client.
     written: AtomicU64,
 }
 
 impl Activity {
-    fn new() -> Self {
+    fn new(http2_alone: bool) -> Self {
         Self {
             accepted: Instant::now(),
             open: AtomicUsize::new(0),
             last_end: AtomicU64::new(0),
-            headers_from: AtomicU64::new(0),
-            http2: AtomicBool::new(false),
+            // The time for a preface starts with the connection.
+            headers_from: AtomicU64::new(u64::from(http2_alone)),
+            http2: AtomicBool::new(http2_alone),
+            preface: AtomicUsize::new(if http2_alone { PREFACE_LEN } else { 0 }),
             written: AtomicU64::new(0),
         }
     }
@@ -195,9 +241,18 @@ impl Activity {
         u64::try_from(self.accepted.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// Bytes came from the client. With no request open they start one's
+    /// `count` bytes came from the client. With no request open they start one's
     /// headers, but on HTTP/2 they can be a PING.
-    fn bytes_came(&self) {
+    fn bytes_came(&self, count: usize) {
+        let preface = self.preface.load(Ordering::Relaxed);
+        if preface > 0 {
+            let left = preface.saturating_sub(count);
+            self.preface.store(left, Ordering::Relaxed);
+            if left == 0 {
+                self.headers_from.store(0, Ordering::Release);
+            }
+            return;
+        }
         if self.headers_from.load(Ordering::Relaxed) == 0
             && self.open.load(Ordering::Acquire) == 0
             && !self.http2.load(Ordering::Relaxed)
@@ -324,8 +379,9 @@ impl AsyncRead for Watched {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.io).poll_read(cx, buf);
-        if buf.filled().len() > before {
-            self.activity.bytes_came();
+        let count = buf.filled().len() - before;
+        if count > 0 {
+            self.activity.bytes_came(count);
         }
         read
     }
@@ -573,7 +629,7 @@ mod tests {
     async fn a_response_still_being_read_is_not_idle() {
         const LIMIT: Duration = Duration::from_secs(30);
         for (bytes, held) in [(PROGRESS_BYTES, true), (170, false)] {
-            let activity = Arc::new(Activity::new());
+            let activity = Arc::new(Activity::new(false));
             // Idle since before the first look, as after a GOAWAY.
             tokio::time::sleep(LIMIT).await;
             let idle = activity.over(both(LIMIT), Some(GOAWAY_GRACE));
@@ -631,7 +687,7 @@ mod tests {
                 AT + IDLE,
             ),
         ] {
-            let activity = Arc::new(Activity::new());
+            let activity = Arc::new(Activity::new(false));
             let started = Instant::now();
             let steps = async {
                 let mut request = version.map(|version| OpenRequest::new(&activity, version));
@@ -640,7 +696,7 @@ mod tests {
                 }
                 tokio::time::sleep(AT).await;
                 if bytes {
-                    activity.bytes_came();
+                    activity.bytes_came(1);
                 }
                 if let Some(request) = &mut request {
                     request.pause();
@@ -663,7 +719,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_connection_is_idle_a_limit_after_its_last_request() {
         const LIMIT: Duration = Duration::from_secs(30);
-        let activity = Arc::new(Activity::new());
+        let activity = Arc::new(Activity::new(false));
         let waiting = tokio::spawn({
             let activity = Arc::clone(&activity);
             async move { activity.over(both(LIMIT), None).await }
@@ -693,7 +749,7 @@ mod tests {
             (true, 200, "", 1, 1),
             (true, 404, "", 0, 0),
         ] {
-            let activity = Arc::new(Activity::new());
+            let activity = Arc::new(Activity::new(false));
             let response = axum::http::Response::builder()
                 .status(status)
                 .body(axum::body::Body::from(body))

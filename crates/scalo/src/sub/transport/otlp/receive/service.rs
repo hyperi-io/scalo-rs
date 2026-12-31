@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, FromRequest as _, Request, State};
+use axum::extract::{ConnectInfo, FromRequest as _, Request};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 use http::request::Parts;
@@ -25,8 +25,9 @@ use super::decode::{OtlpDecodeError, OtlpExport, OtlpSignal, count_entries};
 use super::tokens::Tokens;
 use super::wire::{Protocol, Taken, is_grpc};
 use crate::compression::Codec;
+use crate::http_server::service::Checks;
 use crate::http_server::whole::reserve;
-use crate::http_server::{Asked, Refusal, Service, ServiceLimits, Whole, mount};
+use crate::http_server::{Asked, Refusal, Service, ServiceLimits, Whole};
 use crate::tls::PeerCertificate;
 use crate::transport::error::TransportResult;
 use crate::transport::hold::hold_budget;
@@ -313,7 +314,16 @@ impl<H: OtlpHandler> OtlpService<H> {
     /// `/v1/metrics` and `/v1/traces`. Serve them as they are, merge them into
     /// an app's router, or hand them to tonic as `Routes::from`.
     pub fn router(&self) -> Router {
-        mount(self.clone())
+        // In the handlers, because axum's middleware costs a small request
+        // more than the checks do.
+        let checks = Arc::new(Checks::new(self.clone()));
+        self.inner.route_each(move |signal, by_grpc, request| {
+            let checks = Arc::clone(&checks);
+            async move {
+                let next = |request| checks.service.inner.respond(signal, by_grpc, request);
+                checks.run(request, next).await
+            }
+        })
     }
 }
 
@@ -351,8 +361,24 @@ impl<H: OtlpHandler> Service for OtlpService<H> {
     }
 
     fn routes(self: Arc<Self>) -> Router {
+        let inner = Arc::clone(&self.inner);
+        self.inner.route_each(move |signal, by_grpc, request| {
+            let inner = Arc::clone(&inner);
+            async move { inner.respond(signal, by_grpc, request).await }
+        })
+    }
+}
+
+impl<H: OtlpHandler> Inner<H> {
+    /// Each signal's two routes, with `answer` told the signal and whether it is
+    /// the gRPC one.
+    fn route_each<A, F>(&self, answer: A) -> Router
+    where
+        A: Fn(OtlpSignal, bool, Request) -> F + Clone + Send + Sync + 'static,
+        F: Future<Output = Response> + Send + 'static,
+    {
         let mut router = Router::new();
-        for &signal in &self.inner.signals {
+        for &signal in &self.signals {
             let (grpc, http) = match signal {
                 OtlpSignal::Logs => (
                     "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
@@ -367,27 +393,36 @@ impl<H: OtlpHandler> Service for OtlpService<H> {
                     "/v1/traces",
                 ),
             };
-            let by_grpc = move |State(service): State<Self>, request: Request| async move {
-                if !is_grpc(request.headers()) {
-                    // A plain HTTP client would read a gRPC error as a success.
-                    return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-                }
-                service.inner.answer(signal, Protocol::Grpc, request).await
-            };
-            let by_http = move |State(service): State<Self>, request: Request| async move {
-                let Some(protocol) = Protocol::of_http(request.headers()) else {
-                    let taken = "send application/x-protobuf or application/json";
-                    return Refusal::unsupported(taken).into_response();
-                };
-                service.inner.answer(signal, protocol, request).await
-            };
-            router = router.route(grpc, post(by_grpc)).route(http, post(by_http));
+            for (path, by_grpc) in [(grpc, true), (http, false)] {
+                let answer = answer.clone();
+                let route = post(move |request: Request| answer(signal, by_grpc, request));
+                router = router.route(path, route);
+            }
         }
-        router.with_state(OtlpService::clone(&self))
+        router
     }
-}
 
-impl<H: OtlpHandler> Inner<H> {
+    async fn respond(
+        self: &Arc<Self>,
+        signal: OtlpSignal,
+        by_grpc: bool,
+        request: Request,
+    ) -> Response {
+        let protocol = if !by_grpc {
+            let Some(protocol) = Protocol::of_http(request.headers()) else {
+                let taken = "send application/x-protobuf or application/json";
+                return Refusal::unsupported(taken).into_response();
+            };
+            protocol
+        } else if is_grpc(request.headers()) {
+            Protocol::Grpc
+        } else {
+            // A plain HTTP client would read a gRPC error as a success.
+            return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+        };
+        self.answer(signal, protocol, request).await
+    }
+
     async fn answer(
         self: &Arc<Self>,
         signal: OtlpSignal,

@@ -10,7 +10,9 @@
 //! same whichever receiver answers.
 
 use std::collections::HashMap;
+use std::future::{Future, ready};
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use bytes::{BufMut as _, Bytes, BytesMut};
 use http_body_util::{BodyExt as _, Full};
@@ -18,6 +20,7 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use scalo::framing::FramingConfig;
+use scalo::http_server::{HttpServer, HttpServerConfig, Refusal, Router};
 use scalo::transport::grpc::batch::records_to_proto;
 use scalo::transport::grpc::proto::{Format, PushRequest};
 use scalo::transport::otlp::proto::common::v1::{AnyValue, any_value::Value};
@@ -27,7 +30,7 @@ use scalo::transport::vector_compat::json_to_event_wrapper;
 use scalo::transport::vector_compat::proto::vector::PushEventsRequest;
 use scalo::transport::{
     GrpcConfig, GrpcTransport, HttpTransport, HttpTransportConfig, PayloadFormat, Record,
-    RecordMeta, TransportReceiver as _,
+    RecordHandler, RecordMeta, RecordRequest, RecordService, TransportReceiver as _,
 };
 use tokio::net::TcpStream;
 
@@ -49,6 +52,8 @@ pub enum Kind {
     OtlpHttp,
     /// HTTP ingest of newline-delimited JSON.
     Ingest,
+    /// The native batch, to an app's own handler on an [`HttpServer`].
+    Service,
 }
 
 impl Kind {
@@ -60,6 +65,7 @@ impl Kind {
             Self::OtlpGrpc => "otlp_grpc",
             Self::OtlpHttp => "otlp_http",
             Self::Ingest => "ingest",
+            Self::Service => "service",
         }
     }
 
@@ -70,7 +76,7 @@ impl Kind {
     const fn path(self) -> &'static str {
         match self {
             Self::Push => "/scalo.transport.v1.Transport/Push",
-            Self::RouteBatch => "/scalo.transport.v1.Transport/RouteBatch",
+            Self::RouteBatch | Self::Service => "/scalo.transport.v1.Transport/RouteBatch",
             Self::Vector => "/vector.Vector/PushEvents",
             Self::OtlpGrpc => "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
             Self::OtlpHttp => "/v1/logs",
@@ -82,7 +88,9 @@ impl Kind {
         match self {
             Self::OtlpHttp => "application/x-protobuf",
             Self::Ingest => "application/x-ndjson",
-            Self::Push | Self::RouteBatch | Self::Vector | Self::OtlpGrpc => "application/grpc",
+            Self::Push | Self::RouteBatch | Self::Vector | Self::OtlpGrpc | Self::Service => {
+                "application/grpc"
+            }
         }
     }
 
@@ -95,7 +103,7 @@ impl Kind {
                 metadata: HashMap::new(),
             }
             .encode_to_vec(),
-            Self::RouteBatch => {
+            Self::RouteBatch | Self::Service => {
                 records_to_proto(lines.iter().map(|line| record(line)).collect()).encode_to_vec()
             }
             Self::Vector => {
@@ -247,6 +255,33 @@ pub enum Receiver {
     Grpc(GrpcTransport),
     Otlp(OtlpReceiver),
     Http(HttpTransport),
+    Service(Arc<Kept>),
+}
+
+/// An app's handler, which keeps each request's records for `take`.
+#[derive(Default)]
+pub struct Kept(Mutex<Vec<Record>>);
+
+impl RecordHandler for Kept {
+    fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send {
+        *self.0.lock().expect("a lock") = request.records;
+        ready(Ok(()))
+    }
+}
+
+async fn serve(kept: &Arc<Kept>) -> SocketAddr {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let at = free.local_addr().expect("an address");
+    drop(free);
+    let server = HttpServer::new(HttpServerConfig::new(at.to_string()))
+        .service(RecordService::native(Arc::clone(kept)))
+        .serve_with_handle(Router::new());
+    let (handle, serving) = server.await.expect("a server");
+    tokio::spawn(async move {
+        let _handle = handle;
+        serving.await
+    });
+    at
 }
 
 impl Receiver {
@@ -272,6 +307,11 @@ impl Receiver {
                 let receiver = OtlpReceiver::new(&config).await.expect("an OTLP receiver");
                 let at = receiver.local_addr();
                 (Self::Otlp(receiver), at)
+            }
+            Kind::Service => {
+                let kept = Arc::<Kept>::default();
+                let at = serve(&kept).await;
+                (Self::Service(kept), at)
             }
             Kind::Ingest => {
                 let config = HttpTransportConfig {
@@ -300,6 +340,7 @@ impl Receiver {
             Self::Grpc(receiver) => receiver.recv(MOST).await.expect("records").records,
             Self::Otlp(receiver) => receiver.recv(MOST).await.expect("records").records,
             Self::Http(receiver) => receiver.recv(MOST).await.expect("records").records,
+            Self::Service(kept) => std::mem::take(&mut *kept.0.lock().expect("a lock")),
         }
     }
 }

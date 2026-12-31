@@ -20,11 +20,9 @@ use crate::transport::grpc::pending::PendingRegistry;
 use crate::transport::grpc::{
     GrpcToken, GrpcTransport, admit, answer, note_refusal, receiver_closed, sender_deadline,
 };
-#[cfg(feature = "http-server")]
 use crate::transport::grpc::{RecordRequest, Take};
 use crate::transport::queue_bytes::{QueueBytes, Unqueued};
 use crate::transport::types::{Message, PayloadFormat};
-#[cfg(feature = "http-server")]
 use crate::transport::work_batch::{Record, RecordMeta};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -202,10 +200,8 @@ pub(crate) fn vector_server<S: vector::vector_server::Vector>(
 }
 
 /// Vector's protocol, each request's events as one request of records.
-#[cfg(feature = "http-server")]
 pub(crate) struct Events<T>(pub(crate) T);
 
-#[cfg(feature = "http-server")]
 #[tonic::async_trait]
 impl<T: Take> vector::vector_server::Vector for Events<T> {
     async fn push_events(

@@ -45,8 +45,21 @@ pub struct Connections {
     /// The longest a connection stays open with no request, or with a client
     /// that has stopped reading its answer, `None` for no limit.
     pub idle: Option<Duration>,
-    /// Serve HTTP/2 beside HTTP/1.
+    /// Serve HTTP/1. Without it `headers` is the time a client has to send the
+    /// first bytes of an HTTP/2 connection.
+    pub http1: bool,
+    /// Serve HTTP/2.
     pub http2: bool,
+    /// Requests one HTTP/2 connection may have open at once, `None` for no
+    /// limit.
+    pub max_streams: Option<u32>,
+    /// Requests of one connection answered at once, the rest waiting. `None`
+    /// for no limit.
+    pub max_requests: Option<usize>,
+    /// Ask an HTTP/2 client this often whether it is there, `None` for never.
+    pub ping: Option<Duration>,
+    /// Close the connection of one that hasn't said so in this time.
+    pub ping_timeout: Duration,
     /// Send small writes at once (`TCP_NODELAY`).
     pub nodelay: bool,
     admit: Option<Arc<dyn Fn(SocketAddr) -> bool + Send + Sync>>,
@@ -60,15 +73,19 @@ impl Connections {
             max_open,
             headers: limit,
             idle: limit,
+            http1: true,
             http2: true,
+            max_streams: Some(200),
+            max_requests: None,
+            ping: None,
+            ping_timeout: Duration::from_secs(20),
             nodelay: true,
             admit: None,
         }
     }
 
     /// Take a connection only when `admit` answers true for its address, asked
-    /// before any TLS handshake. One turned away counts
-    /// `http_server_connections_closed_total{reason="not_admitted"}`.
+    /// before any TLS handshake. One turned away is counted as `not_admitted`.
     pub fn admit(&mut self, admit: impl Fn(SocketAddr) -> bool + Send + Sync + 'static) {
         self.admit = Some(Arc::new(admit));
     }
@@ -77,6 +94,32 @@ impl Connections {
 /// A limit of `ms` milliseconds, 0 for none.
 pub(crate) fn limit(ms: u64) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+/// The label of the gRPC receiver, which has counters of its own.
+#[cfg(any(feature = "metrics-core", feature = "transport-grpc"))]
+pub(crate) const GRPC: &str = "grpc";
+
+/// Count a connection `server` closed, or never took.
+pub(super) fn count_closed(server: &'static str, reason: &'static str) {
+    #[cfg(feature = "metrics-core")]
+    if server == GRPC {
+        metrics::counter!(
+            "transport_connections_closed_total",
+            "transport" => server,
+            "reason" => reason
+        )
+        .increment(1);
+    } else {
+        metrics::counter!(
+            "http_server_connections_closed_total",
+            "server" => server,
+            "reason" => reason
+        )
+        .increment(1);
+    }
+    #[cfg(not(feature = "metrics-core"))]
+    let _ = (server, reason);
 }
 
 /// The certificate the client on `io` proved itself with, `None` without one.
@@ -162,13 +205,7 @@ impl Bound {
                 } else {
                     "not_admitted"
                 };
-                #[cfg(feature = "metrics-core")]
-                metrics::counter!(
-                    "http_server_connections_closed_total",
-                    "server" => server,
-                    "reason" => reason
-                )
-                .increment(1);
+                count_closed(server, reason);
                 tracing::debug!(%peer, server, reason, "connection closed at accept");
                 continue;
             };
@@ -369,6 +406,25 @@ mod tests {
         let finished = tokio::time::timeout(LIMIT, draining.finished());
         finished.await.expect("the handshake ended");
         assert_eq!(until_closed(&mut stalled).await, "");
+    }
+
+    /// Without HTTP/1 a client has the header limit to send its preface, and one
+    /// that has sent it may then stay silent.
+    #[tokio::test]
+    async fn an_http2_client_has_a_limited_time_to_send_its_preface() {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0";
+        for (sent, stays) in [(0, false), (23, false), (PREFACE.len(), true)] {
+            let (mut bound, address) = bound(0).await;
+            bound.connections.http1 = false;
+            bound.connections.headers = Some(Duration::from_millis(300));
+            tokio::spawn(bound.accept(Router::new(), std::future::pending()));
+            let mut client = TcpStream::connect(address).await.expect("connect");
+            client.write_all(&PREFACE[..sent]).await.expect("write");
+            let mut rest = Vec::new();
+            let closed =
+                tokio::time::timeout(Duration::from_millis(1_500), client.read_to_end(&mut rest));
+            assert_eq!(closed.await.is_err(), stays, "{sent} bytes sent");
+        }
     }
 
     /// Each request says which certificate its client proved, and an address

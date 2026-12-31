@@ -67,7 +67,6 @@ pub(crate) mod bounded;
 mod coalesce;
 pub mod config;
 pub(crate) use super::pending;
-mod incoming;
 mod passing;
 pub mod proto;
 mod receive;
@@ -77,7 +76,6 @@ pub use super::hold::{HoldLadder, HoldLadderError, Rung, hold_budget};
 pub use config::{CoalesceConfig, GRPC_ACCEPTS, GrpcConfig};
 pub use receive::RecordRequest;
 pub(crate) use receive::Take;
-#[cfg(feature = "http-server")]
 pub use receive::{RecordHandler, RecordService};
 pub use token::GrpcToken;
 
@@ -89,11 +87,14 @@ use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::proxy::Refusals;
 use super::queue_bytes::{QueueBytes, record_bytes};
+use super::serving::{Listen, ListenError, Serving};
 use super::tonic_channel::{ChannelTls, Channels};
 use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender, send_in_turn};
 use super::types::{Message, SendResult};
 use super::work_batch::{Record, WorkBatch};
 use crate::backoff::Backoff;
+use crate::http_server::Connections;
+use crate::http_server::listen::{GRPC, limit};
 use batch::{BlockId, Body, Framed, Sample};
 use passing::Passing;
 use pending::{Held, Outcome, PendingRegistry};
@@ -101,7 +102,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 
 /// Trailer on a push an armed server held past its hold budget: its records
@@ -116,9 +117,6 @@ const RETRY_PUSHBACK_KEY: &str = "grpc-retry-pushback-ms";
 /// How long `close()` leaves held responses to be released before answering
 /// the rest `Unavailable`, inside Kubernetes' default 30 s grace period.
 const DEFAULT_DRAIN_DEADLINE: Duration = Duration::from_secs(20);
-
-/// The spawned tonic serve loop.
-type ServerTask = tokio::task::JoinHandle<Result<(), tonic::transport::Error>>;
 
 /// Holds one `RouteBatch` with more records than `recv_buffer_size`, whole,
 /// until `recv` has taken all of it.
@@ -304,27 +302,6 @@ pub(crate) fn answer(outcome: Outcome) -> Result<(), Status> {
     }
 }
 
-/// The server TLS for `listen_tls`, or `None` for a plaintext listener.
-///
-/// The client refuses a server that does not agree to h2 over ALPN, so the
-/// listener always offers it.
-async fn load_listen_tls(config: &GrpcConfig) -> TransportResult<Option<crate::tls::ServerTls>> {
-    let Some(section) = &config.listen_tls else {
-        return Ok(None);
-    };
-    let options = crate::tls::ServerTlsOptions {
-        alpn_protocols: vec![b"h2".to_vec()],
-        connection: config
-            .listen
-            .as_ref()
-            .map(|listen| format!("grpc listener {listen}")),
-    };
-    crate::tls::ServerTls::load_with(section, options)
-        .await
-        .map(Some)
-        .map_err(|e| TransportError::Config(format!("gRPC listen_tls: {e}")))
-}
-
 /// gRPC transport for inter-service communication.
 ///
 /// Implements both `TransportSender` and `TransportReceiver`, so it also
@@ -357,14 +334,6 @@ pub struct GrpcTransport {
     /// How long `close()` leaves held responses to be released.
     drain_deadline: Duration,
 
-    /// Graceful-shutdown signal for the server task. Behind a
-    /// `Mutex<Option<..>>` so `close(&self)` can take and fire it.
-    shutdown_tx: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
-
-    /// Server task. `close()` awaits it and `Drop` aborts it: a dropped
-    /// `JoinHandle` only detaches the task, leaving the listener bound.
-    server_task: parking_lot::Mutex<Option<ServerTask>>,
-
     /// Closed, or the send side's proxy refused: either fails readiness.
     lifecycle: Lifecycle,
 
@@ -381,8 +350,8 @@ pub struct GrpcTransport {
     /// What one `RouteBatch` body `send_batch` puts on the wire may hold.
     body_limit: BodyLimit,
 
-    /// Address the receive server bound (None if client-only mode).
-    local_addr: Option<std::net::SocketAddr>,
+    /// The receive server (None if client-only mode).
+    server: Option<Serving>,
 
     /// In-flight send count (for metrics).
     #[cfg(feature = "metrics")]
@@ -642,23 +611,37 @@ fn recv_queue(config: &GrpcConfig) -> TransportResult<usize> {
     super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)
 }
 
-/// A receive server builder with `config`'s stream, connection and keepalive
-/// limits. A zero leaves that limit off.
-fn server_builder(config: &GrpcConfig) -> tonic::transport::Server {
-    let millis = |ms: u64| (ms > 0).then(|| Duration::from_millis(ms));
-    let mut builder = tonic::transport::Server::builder()
-        .max_concurrent_streams(
-            (config.max_concurrent_streams > 0).then_some(config.max_concurrent_streams),
-        )
-        .http2_keepalive_interval(millis(config.http2_keepalive_interval_ms))
-        .http2_keepalive_timeout(millis(config.http2_keepalive_timeout_ms));
-    if config.max_requests_per_connection > 0 {
-        builder = builder.concurrency_limit_per_connection(config.max_requests_per_connection);
+/// `config`'s connection, stream and keepalive limits. A zero leaves that
+/// limit off.
+fn connections(config: &GrpcConfig) -> Connections {
+    let mut connections = Connections::new(config.max_connections, None);
+    connections.http1 = false;
+    // Keepalive starts only behind the preface.
+    connections.headers = limit(config.http2_keepalive_timeout_ms);
+    connections.max_streams = Some(config.max_concurrent_streams).filter(|most| *most > 0);
+    connections.max_requests = Some(config.max_requests_per_connection).filter(|most| *most > 0);
+    connections.ping = limit(config.http2_keepalive_interval_ms);
+    if let Some(timeout) = limit(config.http2_keepalive_timeout_ms) {
+        connections.ping_timeout = timeout;
     }
-    if let Some(timeout) = millis(config.request_timeout_ms) {
-        builder = builder.timeout(timeout);
-    }
-    builder
+    connections
+}
+
+/// Answer `request` within `longest` or the sender's own deadline, whichever is
+/// sooner, with `Cancelled` past it.
+async fn within_deadline(
+    longest: Option<Duration>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let theirs = request.headers().get("grpc-timeout");
+    let theirs = theirs.and_then(|value| super::hold::grpc_timeout(value.to_str().ok()?));
+    let Some(deadline) = longest.into_iter().chain(theirs).min() else {
+        return next.run(request).await;
+    };
+    tokio::time::timeout(deadline, next.run(request))
+        .await
+        .unwrap_or_else(|_elapsed| Status::cancelled("Timeout expired").into_http())
 }
 
 /// A `Transport` service method: its name and its request path.
@@ -838,9 +821,7 @@ impl GrpcTransport {
         #[cfg(feature = "governor")]
         let pressure = options.pressure;
         let mut receiver = None;
-        let mut shutdown_tx = None;
-        let mut server_handle = None;
-        let mut local_addr = None;
+        let mut server = None;
         let sequence = Arc::new(AtomicU64::new(0));
         let oversize = Arc::new(OversizeSlot::default());
         let queue_bytes = Arc::new(QueueBytes::new(config.max_queued_bytes));
@@ -863,9 +844,7 @@ impl GrpcTransport {
             let addr: std::net::SocketAddr = listen
                 .parse()
                 .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
-            let listen_tls = load_listen_tls(config).await?;
             let (tx, rx) = mpsc::channel(recv_queue(config)?);
-            let (sd_tx, sd_rx) = oneshot::channel();
 
             // Native service
             let queue = ReceiveQueue {
@@ -880,11 +859,10 @@ impl GrpcTransport {
 
             let transport_server = receive::native_server(queue, config.max_message_size);
 
-            // Build server with optional Vector compat
-            let mut builder = server_builder(config);
-
+            let routes = tonic::service::Routes::from(axum::Router::new());
+            let routes = routes.add_service(transport_server);
             #[cfg(feature = "transport-grpc-vector-compat")]
-            let router = if config.vector_compat {
+            let routes = if config.vector_compat {
                 let vector_svc = super::vector_compat::source::VectorCompatService::with_hold(
                     tx,
                     sequence.clone(),
@@ -912,24 +890,32 @@ impl GrpcTransport {
                     )
                 };
 
-                builder
-                    .add_service(transport_server)
-                    .add_service(vector_server)
+                routes.add_service(vector_server)
             } else {
-                builder.add_service(transport_server)
+                routes
             };
 
-            #[cfg(not(feature = "transport-grpc-vector-compat"))]
-            let router = builder.add_service(transport_server);
-
-            // Bind the listener synchronously BEFORE spawning the serve task,
-            // so `new()` returning is a true readiness signal -- callers connect
-            // immediately, no polling.
-            let listener = super::bind_tcp(addr, recv_buffer)
-                .await
-                .map_err(|e| TransportError::Config(format!("failed to bind {addr}: {e}")))?;
-            local_addr = Some(listener.local_addr().map_err(|e| {
-                TransportError::Config(format!("cannot read the address bound for {addr}: {e}"))
+            let longest = limit(config.request_timeout_ms);
+            let app =
+                routes
+                    .into_axum_router()
+                    .layer(axum::middleware::from_fn(move |request, next| {
+                        within_deadline(longest, request, next)
+                    }));
+            let listen = Listen {
+                name: "grpc listener",
+                address: addr,
+                recv_buffer,
+                tls: config.listen_tls.as_ref(),
+                connections: connections(config),
+                server: GRPC,
+            };
+            // Bound when `new()` returns, so a caller can connect at once.
+            server = Some(listen.serve(app).await.map_err(|e| {
+                TransportError::Config(match e {
+                    ListenError::Tls(e) => format!("gRPC listen_tls: {e}"),
+                    ListenError::Bind(e) => format!("failed to bind {addr}: {e}"),
+                })
             })?);
             // Both reach past this receiver, so nothing after them fails the build.
             bounded::lower_max_entries(config.max_batch_records);
@@ -937,21 +923,9 @@ impl GrpcTransport {
             // other sources do. Nothing is held while unarmed or disabled.
             #[cfg(feature = "governor")]
             if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
-                pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
-                    pending.held_bytes(),
-                    pending.max_held_bytes(),
-                )));
+                pending.report_to(pressure);
             }
-            let shutdown = async move {
-                sd_rx.await.ok();
-            };
-            let incoming = incoming::Incoming::new(listener, listen_tls, config.max_connections)
-                .preface_timeout(config.http2_keepalive_timeout_ms);
-            let handle = tokio::spawn(router.serve_with_incoming_shutdown(incoming, shutdown));
-
             receiver = Some(tokio::sync::Mutex::new(rx));
-            shutdown_tx = Some(sd_tx);
-            server_handle = Some(handle);
         } else {
             // No receive server -> nothing to attach the governor to. Consume
             // it to silence the unused-variable warning.
@@ -973,14 +947,12 @@ impl GrpcTransport {
             pending,
             acknowledgements: options.acknowledgements,
             drain_deadline: options.drain_deadline,
-            shutdown_tx: parking_lot::Mutex::new(shutdown_tx),
-            server_task: parking_lot::Mutex::new(server_handle),
             lifecycle,
             recv_timeout_ms: config.recv_timeout_ms,
             send_timeout_ms: config.send_timeout_ms,
             max_message_size: config.max_message_size,
             body_limit: BodyLimit::new(config),
-            local_addr,
+            server,
             #[cfg(feature = "metrics")]
             inflight,
             filter_engine,
@@ -1007,29 +979,7 @@ impl GrpcTransport {
     /// back.
     #[must_use]
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
-        self.local_addr
-    }
-
-    /// Stop the receive server without waiting on its clients.
-    ///
-    /// The graceful signal has every open connection finish its in-flight RPCs
-    /// in tonic's own per-connection tasks, which outlive the serve task.
-    /// Aborting the serve task frees the listener at once, so a client that
-    /// never completes its RPC cannot hold `close()` open.
-    async fn stop_server(&self) {
-        if let Some(tx) = self.shutdown_tx.lock().take() {
-            let _ = tx.send(());
-        }
-        let Some(task) = self.server_task.lock().take() else {
-            return;
-        };
-        task.abort();
-        match task.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!(error = %e, "gRPC: server ended with an error"),
-            Err(e) if e.is_cancelled() => {}
-            Err(e) => tracing::warn!(error = %e, "gRPC: server task panicked"),
-        }
+        self.server.as_ref().map(Serving::address)
     }
 }
 
@@ -1993,7 +1943,9 @@ impl TransportBase for GrpcTransport {
         if let Some(receiver) = &self.receiver {
             receiver.lock().await.close();
         }
-        self.stop_server().await;
+        if let Some(server) = &self.server {
+            server.stop().await;
+        }
         Ok(())
     }
 
@@ -2158,10 +2110,6 @@ impl Drop for GrpcTransport {
         // An open connection outlives the serve task, and nobody is left to
         // drain what it lands here.
         self.oversize.close();
-        // Abort explicitly: dropping the handle would detach the serve task.
-        if let Some(task) = self.server_task.get_mut().take() {
-            task.abort();
-        }
         // Nothing can release a held record once the transport is gone.
         if let Some(pending) = &self.pending {
             pending.shutdown();

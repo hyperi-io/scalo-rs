@@ -20,9 +20,12 @@ use std::rc::Rc;
 use bench_harness::{Arm, BatchIteration};
 use scalo::transport::Record;
 
-use crate::digests::{FIRST, UNKEYED};
+use crate::digests::UNKEYED;
 use crate::records::{B, digest, fixture, records};
 use crate::requests::{Client, Kind, Ready, Receiver};
+
+/// The digest of the first record, with no key.
+const FIRST: u64 = 0x0000_0000_7d7b_0241;
 
 /// Whether `got` is the fixture's `lines`. Vector's protocol keeps a line's fields
 /// and not its bytes.
@@ -104,5 +107,7 @@ pub fn arms() -> Vec<Arm> {
         arm("otlp_http_b64", Kind::OtlpHttp, B),
         arm("ingest_b1", Kind::Ingest, 1),
         arm("ingest_b64", Kind::Ingest, B),
+        arm("service_b1", Kind::Service, 1),
+        arm("service_b64", Kind::Service, B),
     ]
 }

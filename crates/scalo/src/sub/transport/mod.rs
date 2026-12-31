@@ -99,10 +99,7 @@ mod in_flight;
 #[cfg(any(
     feature = "transport-udp",
     all(feature = "transport-signed-files", unix),
-    all(
-        any(feature = "transport-http", feature = "transport-otlp"),
-        feature = "http-server"
-    )
+    any(feature = "transport-http", feature = "transport-otlp")
 ))]
 mod inbox;
 #[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
@@ -112,31 +109,27 @@ mod link;
 mod listener;
 #[cfg(any(
     feature = "transport-grpc",
-    all(
-        any(feature = "transport-http", feature = "transport-otlp"),
-        feature = "http-server"
-    )
+    any(feature = "transport-http", feature = "transport-otlp")
 ))]
 pub(crate) mod pending;
 pub mod propagation;
 #[cfg(any(feature = "transport-grpc", feature = "transport-syslog"))]
 pub(crate) mod queue_bytes;
-#[cfg(all(
-    any(feature = "transport-http", feature = "transport-otlp"),
-    feature = "http-server"
-))]
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 mod request_queue;
 mod resolver;
+#[cfg(any(
+    feature = "transport-grpc",
+    any(feature = "transport-http", feature = "transport-otlp")
+))]
+mod serving;
 #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
 mod stored_count;
 mod traits;
 mod types;
 #[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
 mod udp_socket;
-#[cfg(any(
-    feature = "transport-grpc",
-    all(feature = "transport-otlp", feature = "http-server")
-))]
+#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
 mod wire_entries;
 mod work_batch;
 
@@ -238,9 +231,10 @@ pub use kafka::KafkaTransport;
 pub use kafka::{KafkaConfig, KafkaToken};
 
 #[cfg(feature = "transport-grpc")]
-pub use grpc::{GrpcConfig, GrpcToken, GrpcTransport, GrpcTransportBuilder, RecordRequest};
-#[cfg(all(feature = "transport-grpc", feature = "http-server"))]
-pub use grpc::{RecordHandler, RecordService};
+pub use grpc::{
+    GrpcConfig, GrpcToken, GrpcTransport, GrpcTransportBuilder, RecordHandler, RecordRequest,
+    RecordService,
+};
 
 #[cfg(feature = "transport-grpc-vector-compat")]
 pub use vector_compat::{VectorCompatClient, VectorCompatService};
@@ -269,7 +263,7 @@ pub use syslog::{SyslogConfig, SyslogTransport, SyslogTransportBuilder};
 pub use otlp::{
     OTLP_ACCEPTS, OtlpConfig, OtlpMetricExporter, OtlpProtocol, OtlpTransport, OtlpTransportBuilder,
 };
-#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#[cfg(feature = "transport-otlp")]
 pub use otlp::{OtlpListenConfig, OtlpReceiver, OtlpReceiverBuilder, OtlpToken};
 
 #[cfg(any(feature = "transport-syslog", feature = "transport-udp"))]
