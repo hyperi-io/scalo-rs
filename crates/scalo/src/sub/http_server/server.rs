@@ -221,8 +221,10 @@ impl HttpServer {
     /// Load TLS and build the router, so every startup error surfaces before
     /// the first request.
     async fn prepare(self, listener: TcpListener, app: Router) -> Result<Prepared> {
-        if !self.connections.http1 && !self.connections.http2 {
-            let why = "neither HTTP/1 nor HTTP/2 is on";
+        let no_protocol = !self.connections.http1 && !self.connections.http2;
+        let why = no_protocol.then_some("neither HTTP/1 nor HTTP/2 is on");
+        let no_place = self.config.max_connections == 0;
+        if let Some(why) = why.or(no_place.then_some("max_connections 0 lets no request in")) {
             return Err(HttpServerError::Bind {
                 address: self.config.bind_address.clone(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidInput, why),
@@ -549,6 +551,23 @@ mod tests {
             let server = server.connections(|c| (c.http1, c.http2) = change);
             let offered = server.tls_options().alpn_protocols;
             assert_eq!(offered, want, "{enable_http2} {change:?}");
+        }
+    }
+
+    /// A server that could answer nothing doesn't start.
+    #[tokio::test]
+    async fn a_server_that_takes_no_request_does_not_start() {
+        for (max_connections, http1, want) in [(0, true, "max_connections"), (1, false, "HTTP/1")] {
+            let server = HttpServer::new(HttpServerConfig {
+                bind_address: "127.0.0.1:0".to_string(),
+                enable_http2: false,
+                max_connections,
+                ..HttpServerConfig::default()
+            });
+            let server = server.connections(|c| c.http1 = http1);
+            let error = server.serve_with_handle(Router::new()).await.err();
+            let error = error.expect("an error").to_string();
+            assert!(error.contains(want), "{error}");
         }
     }
 
