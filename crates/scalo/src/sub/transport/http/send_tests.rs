@@ -1052,7 +1052,6 @@ fn a_plain_endpoint_needs_no_root_store() {
 
 /// A receiver's path without its `/` is a config error, and `recv_limited` ends
 /// at the record that takes the bodies to `max_bytes`.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_receiver_checks_its_path_and_keeps_to_a_byte_limit() {
     use crate::transport::{RecvLimits, TransportReceiver as _};
@@ -2245,7 +2244,6 @@ async fn a_header_set_twice_or_counted_fails_the_build() {
 /// A sender and a receiver with one `stored_count`: an armed receiver confirms
 /// its records once they are released, and one that isn't armed, or fails them,
 /// confirms none.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_receiver_confirms_what_its_records_came_to() {
     use crate::transport::finalizer::DeliveryStatus;
@@ -2313,7 +2311,6 @@ async fn a_receiver_confirms_what_its_records_came_to() {
 
 /// A body that doesn't read as the records it was sent as is stored nowhere, or
 /// its sender would never have the count it waits for.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_body_that_reads_as_other_records_is_refused() {
     use crate::transport::traits::TransportReceiver as _;
@@ -2371,7 +2368,6 @@ async fn a_body_that_reads_as_other_records_is_refused() {
 
 /// A counted receiver takes the framings that bring each record back as it was
 /// sent. `lf` reads `a\nb` and an empty record as `a` and `b`, two for two.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_counted_receiver_takes_framings_that_keep_a_record_whole() {
     use crate::transport::{AcknowledgementsConfig, StoredCount};
@@ -2401,7 +2397,6 @@ async fn a_counted_receiver_takes_framings_that_keep_a_record_whole() {
 
 /// Only a request that sent a count and was stored is answered with one. One
 /// record is stored whole, line breaks and all.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_count_answers_a_stored_request_that_sent_one() {
     use crate::transport::finalizer::DeliveryStatus;

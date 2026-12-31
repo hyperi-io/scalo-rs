@@ -143,10 +143,7 @@ pub(super) fn cut_short(asked: u64, reported: u64) -> Option<u64> {
 /// [`GUARDED_RECV_BUFFER_BYTES`] when `guarded`.
 #[cfg(any(
     feature = "transport-grpc",
-    all(
-        any(feature = "transport-http", feature = "transport-otlp"),
-        feature = "http-server"
-    ),
+    any(feature = "transport-http", feature = "transport-otlp"),
     feature = "transport-syslog"
 ))]
 pub(crate) fn recv_buffer(configured: Option<u32>, guarded: bool) -> Option<u32> {
@@ -254,7 +251,7 @@ mod tests {
 
     #[cfg(any(
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server"),
+        feature = "transport-http",
         feature = "transport-syslog"
     ))]
     #[test]
@@ -276,7 +273,6 @@ mod tests {
         feature = "governor",
         feature = "transport-grpc",
         feature = "transport-http",
-        feature = "http-server",
         feature = "transport-otlp",
         feature = "transport-syslog"
     ))]

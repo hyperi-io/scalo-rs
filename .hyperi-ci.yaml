@@ -157,3 +157,7 @@ bench:
       target: instr
       # The instr target's required-features, as crates/scalo-bench/Cargo.toml declares them.
       features: [transport-memory, transport-grpc, compression, dlq, tiered-sink, sink-stack]
+    - kind: gungraun
+      package: scalo-bench
+      target: receive
+      features: [receivers]

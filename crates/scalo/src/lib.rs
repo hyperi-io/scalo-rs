@@ -224,7 +224,6 @@ pub mod metrics;
 #[cfg(any(
     feature = "metrics",
     feature = "http-server",
-    feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
 #[path = "sub/accept/mod.rs"]

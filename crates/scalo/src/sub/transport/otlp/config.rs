@@ -144,7 +144,6 @@ pub struct OtlpConfig {
 
     /// The listener an [`OtlpReceiver`](super::OtlpReceiver) takes log records
     /// on. It shares nothing with the sending keys above.
-    #[cfg(feature = "http-server")]
     pub listen: Option<super::OtlpListenConfig>,
 }
 
@@ -166,7 +165,6 @@ impl Default for OtlpConfig {
             proxy: crate::transport::ProxyConfig::None,
             connect_to: None,
             filters_out: Vec::new(),
-            #[cfg(feature = "http-server")]
             listen: None,
         }
     }

@@ -200,6 +200,18 @@ impl InFlightBudget {
         }))
     }
 
+    /// A budget of `mib` MiB.
+    #[cfg(feature = "http-server")]
+    #[allow(dead_code, reason = "used where a transport has a service")]
+    pub(crate) fn of_mib(mib: u32) -> Self {
+        let max_bytes = (mib as usize).saturating_mul(1024 * 1024);
+        let max_bytes = max_bytes.min(Semaphore::MAX_PERMITS);
+        Self(Total::Bytes {
+            free: Arc::new(Semaphore::new(max_bytes)),
+            max_bytes,
+        })
+    }
+
     /// A budget that asks `source` for every byte, so requests count in the
     /// total an app keeps for the rest of its memory.
     #[must_use]

@@ -116,6 +116,7 @@ def digests(text: str) -> str:
             keyed(routed, lambda place: "a" if place < half else "b"),
         ),
         ("UNKEYED", "Every record with no key.", keyed(lines, lambda _: "")),
+        ("FIRST", "The first record, with no key.", keyed(lines[:1], lambda _: "")),
         ("DLQ_SHARE", "Each record's first byte and length.", dlq_share(lines)),
         (
             "WITHOUT_DEBUG",

@@ -28,12 +28,14 @@ http-server = ["scalo/http-server"]
 logger = ["scalo/logger"]
 memory = ["scalo/memory"]
 metrics = ["scalo/metrics", "concurrency", "logger"]
+receivers = ["http-server", "transport-grpc", "transport-http", "transport-otlp", "scalo/transport-grpc-vector-compat"]
 rules = ["scalo/rules", "expression"]
 sink-stack = ["scalo/sink-stack", "memory", "transport"]
 tiered-sink = ["scalo/tiered-sink", "compression", "concurrency", "transport"]
 tls = ["scalo/tls"]
 transport = ["scalo/transport"]
 transport-grpc = ["scalo/transport-grpc", "tls", "transport"]
+transport-http = ["scalo/transport-http", "compression", "tls", "transport"]
 transport-kafka = ["scalo/transport-kafka", "concurrency", "transport"]
 transport-memory = ["scalo/transport-memory", "transport"]
 transport-otlp = ["scalo/transport-otlp", "tls", "transport"]
@@ -54,6 +56,10 @@ scalo.workspace = true
 bytes.workspace = true
 criterion = { version = ">=0.8.2, <0.9", features = ["html_reports"] }
 flate2.workspace = true
+# The receive bench sends prepared bytes on a connection of its own.
+http-body-util = ">=0.1.5, <0.2"
+hyper = { version = ">=1.13.1, <2", default-features = false, features = ["client", "http1", "http2"] }
+hyper-util = { version = ">=0.1.22, <0.2", features = ["tokio"] }
 libc.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
@@ -177,3 +183,10 @@ name = "instr"
 path = "benches/instr/main.rs"
 harness = false
 required-features = ["transport-memory", "transport-grpc", "compression", "dlq", "tiered-sink", "sink-stack"]
+
+# Instruction counts of a request through each receiver, Linux only: docs/performance.md.
+[[bench]]
+name = "receive"
+path = "benches/receive/main.rs"
+harness = false
+required-features = ["receivers"]

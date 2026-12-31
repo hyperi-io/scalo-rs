@@ -14,7 +14,7 @@
 //! an app couldn't deliver come again, and an endpoint that is away is never
 //! taken for a delivery. A [`Pair`] says what its transport can't do.
 
-#![cfg(all(feature = "config", feature = "transport-all", feature = "http-server"))]
+#![cfg(all(feature = "config", feature = "transport-all"))]
 
 mod common;
 

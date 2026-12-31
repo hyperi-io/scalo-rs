@@ -60,7 +60,7 @@ async fn build_twice(key: &str) {
 
 /// The section reaches an HTTP receive server built armed: on by default and
 /// armed before it listens, off and unarmed where the section says so.
-#[cfg(all(feature = "transport-http", feature = "http-server"))]
+#[cfg(feature = "transport-http")]
 async fn http_section_applies() {
     for (key, enabled) in [("transport.http_in", true), ("transport.http_off", false)] {
         let receiver = AnyReceiver::from_config_armed(key)
@@ -89,9 +89,6 @@ async fn file_section_applies() {
         let _ = receiver.close().await;
     }
 }
-
-#[cfg(all(feature = "transport-http", not(feature = "http-server")))]
-async fn http_section_applies() {}
 
 /// The logged lines that carry the warning for `section`.
 fn warnings_for<'a>(out: &'a str, section: &str) -> Vec<&'a str> {

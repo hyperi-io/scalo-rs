@@ -185,6 +185,6 @@ A failed handshake logs at debug. For each listener, at most one of each kind in
 
 A client that offers nothing the listener accepts logs at warn, with its address, the reason and the cipher suites, groups and signature schemes it offered (the first 32 of each). Each address logs once an hour, and at most 256 addresses an hour for each listener.
 
-For axum, `scalo::http_server::TlsListener` wraps a `TcpListener` and a `ServerTls`, runs each handshake in its own task, and hands axum the finished streams. `HttpServer` uses it, see [http-server.md](http-server.md#tls).
+For axum, `scalo::http_server::TlsListener` wraps a `TcpListener` and a `ServerTls`, runs each handshake in its own task, and hands axum the finished streams. `HttpServer` terminates TLS itself, see [http-server.md](http-server.md#tls).
 
 `ServerTls::acceptor()` returns a `tokio_rustls::TlsAcceptor` on the config in service, for a caller driving its own handshake. Take one per connection, because a client CA change replaces the config.

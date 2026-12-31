@@ -14,7 +14,7 @@
 //! Every record the relay answered for must reach the receiver, and the first
 //! arrivals in the order stored.
 
-#![cfg(all(feature = "spool", feature = "transport-otlp", feature = "http-server"))]
+#![cfg(all(feature = "spool", feature = "transport-otlp"))]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;

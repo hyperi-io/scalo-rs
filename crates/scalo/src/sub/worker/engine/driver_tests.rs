@@ -3127,11 +3127,7 @@ async fn run_governed_on_drains_acked_records_after_shutdown() {
 /// The engine over the real HTTP server: every record the server answered 200
 /// for before shutdown reaches the sink, though the loop had read none of them
 /// when the token fired, and a POST after the run is refused retryably.
-#[cfg(all(
-    feature = "transport-http",
-    feature = "http-server",
-    feature = "governor"
-))]
+#[cfg(all(feature = "transport-http", feature = "governor"))]
 #[tokio::test]
 async fn run_governed_drains_an_http_source_at_shutdown() {
     use crate::transport::TransportSender;

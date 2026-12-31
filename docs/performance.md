@@ -110,3 +110,18 @@ W8 is the tiered sink's spill: a batch into `TieredSink` over a sender returning
 | --- | --- |
 | `copy_b64` | the owned batch |
 | `spill_b64` | spilled to the spool |
+
+W9 is what a request costs through each receiver, client and server on one thread over loopback. It has a bench target of its own, `receive`, because its features would change the other workloads' rows: use `--bench receive --features receivers` in the steps above. A `_b1` arm sends 100,000 requests of one record, and a `_b64` arm 30,000 of the whole fixture. Each request is taken, checked and answered before the next.
+
+| Arm | Taken by |
+| --- | --- |
+| `copy_b64` | nothing: the control |
+| `push_b1` | the gRPC transport, `Push` |
+| `route_batch_b1`, `route_batch_b64` | the gRPC transport, `RouteBatch` |
+| `service_b1`, `service_b64` | an app's `RecordHandler` on `HttpServer` |
+| `vector_b1`, `vector_b64` | the gRPC transport, Vector's `PushEvents` |
+| `otlp_grpc_b1`, `otlp_grpc_b64` | `OtlpReceiver`, over gRPC |
+| `otlp_http_b1`, `otlp_http_b64` | `OtlpReceiver`, over HTTP |
+| `ingest_b1`, `ingest_b64` | the HTTP transport's NDJSON ingest |
+
+The client's own work is in each count, so compare arms of one kind.

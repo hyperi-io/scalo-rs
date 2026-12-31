@@ -343,7 +343,7 @@ async fn the_harness_catches_a_push_source_answered_at_enqueue() {
 #[cfg(any(
     feature = "transport-grpc",
     feature = "transport-file",
-    all(feature = "transport-http", feature = "http-server")
+    feature = "transport-http"
 ))]
 async fn poll_until(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
     let until = tokio::time::Instant::now() + within;
@@ -358,10 +358,7 @@ async fn poll_until(within: Duration, mut ready: impl FnMut() -> bool) -> bool {
 
 /// A real push server killed mid-batch under the engine pipeline: the steps
 /// the gRPC and HTTP servers share.
-#[cfg(any(
-    feature = "transport-grpc",
-    all(feature = "transport-http", feature = "http-server")
-))]
+#[cfg(any(feature = "transport-grpc", feature = "transport-http"))]
 mod push_server {
     use super::*;
     use scalo::deployment::test_support::conformance::{marked_payloads, marker_of};
@@ -542,7 +539,7 @@ mod grpc {
 
 /// The real HTTP receive server under the engine pipeline, each request one
 /// NDJSON body of 10 records.
-#[cfg(all(feature = "transport-http", feature = "http-server"))]
+#[cfg(feature = "transport-http")]
 mod http {
     use super::push_server::{armed_kill_mid_batch, unarmed_answers_at_enqueue};
     use scalo::transport::AcknowledgementsConfig;

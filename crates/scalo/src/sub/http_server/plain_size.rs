@@ -1,5 +1,5 @@
 // Project:   scalo
-// File:      crates/scalo/src/sub/transport/otlp/receive/plain_size.rs
+// File:      crates/scalo/src/sub/http_server/plain_size.rs
 // Purpose:   What a compressed body says it needs before it is decompressed
 // Language:  Rust
 //

@@ -10,16 +10,14 @@
 //! 5-byte prefix included, because tonic decompresses and decodes a message
 //! before a byte budget can refuse it.
 
-use std::borrow::Cow;
 use std::pin::Pin;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use http::header::{CONTENT_TYPE, HeaderName, RETRY_AFTER, WWW_AUTHENTICATE};
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, HeaderValue};
 use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use opentelemetry_proto::tonic::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceResponse,
@@ -35,43 +33,18 @@ use tonic::Code;
 use tonic_types::{ErrorDetails, StatusExt as _};
 
 use super::decode::{OtlpEncoding, OtlpSignal};
-use super::service::CODINGS;
 use crate::compression::Codec;
-use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget, NoRoom};
-
-/// The compressed flag and the length before a gRPC message.
-const PREFIX: usize = 5;
+use crate::http_server::whole::GRPC_PREFIX as PREFIX;
+use crate::http_server::{Asked, Refusal};
 
 /// The most of an answer's text that is sent, in bytes.
 const MAX_MESSAGE_BYTES: usize = 1024;
-
-/// What a part of a body takes beside its bytes: its handle, in a list that
-/// doubles as it grows, and its framing in the connection's read buffer.
-pub(super) const PART_BYTES: usize = 128;
 
 /// How a request came, and so how it is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Protocol {
     Grpc,
     Http(OtlpEncoding),
-}
-
-/// A request that isn't handed to the app, or that the app turned down.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Refusal {
-    /// Send it again, after this long when the receiver knows.
-    Busy {
-        message: Cow<'static, str>,
-        after: Option<Duration>,
-    },
-    /// Fewer records a request would do.
-    TooLarge(String),
-    /// It can never be taken.
-    Invalid(String),
-    /// No good credential.
-    Unauthenticated,
-    /// A coding or media type this receiver doesn't read.
-    Unsupported(String),
 }
 
 /// An answer that took the records, or some of them.
@@ -123,6 +96,21 @@ fn add_headers(response: &mut Response, mut headers: HeaderMap) {
 }
 
 impl Protocol {
+    /// The protocol to answer `asked` in, JSON for a media type it doesn't read.
+    pub(super) fn of(asked: &Asked) -> Self {
+        if asked.is_grpc() {
+            return Self::Grpc;
+        }
+        let is_protobuf = asked
+            .media_type()
+            .is_some_and(|media| media.eq_ignore_ascii_case("application/x-protobuf"));
+        Self::Http(if is_protobuf {
+            OtlpEncoding::Protobuf
+        } else {
+            OtlpEncoding::Json
+        })
+    }
+
     /// The protocol of an HTTP request with `headers`, by its content type.
     pub(super) fn of_http(headers: &HeaderMap) -> Option<Self> {
         let media = content_type(headers)?;
@@ -142,29 +130,13 @@ impl Protocol {
         }
     }
 
-    /// The header naming the body's compression.
-    pub(super) fn coding_header(self) -> HeaderName {
-        match self {
-            Self::Grpc => HeaderName::from_static("grpc-encoding"),
-            Self::Http(_) => http::header::CONTENT_ENCODING,
-        }
-    }
-
-    /// The bytes a body can have beside its message.
-    const fn overhead(self) -> usize {
-        match self {
-            Self::Grpc => PREFIX,
-            Self::Http(_) => 0,
-        }
-    }
-
     /// The message in `body` and what compresses it, `codec` being the coding
     /// the headers name. One gRPC call has one message.
     pub(super) fn message(self, mut body: Bytes, codec: Codec) -> Result<(Bytes, Codec), Refusal> {
         if self != Self::Grpc {
             return Ok((body, codec));
         }
-        let invalid = |text: &str| Refusal::Invalid(text.to_string());
+        let invalid = |text: &'static str| Refusal::invalid(text);
         if body.len() < PREFIX {
             return Err(invalid("the gRPC message is cut short"));
         }
@@ -209,27 +181,11 @@ impl Protocol {
 
     /// The answer to a request that was turned down, with the app's `headers`.
     pub(super) fn refused(self, refusal: &Refusal, headers: HeaderMap) -> Response {
-        let (code, status) = match refusal {
-            Refusal::Busy { .. } => (Code::Unavailable, StatusCode::SERVICE_UNAVAILABLE),
-            // Without a retry delay OTLP takes this as final. OUT_OF_RANGE is
-            // sent again for ever.
-            Refusal::TooLarge(_) => (Code::ResourceExhausted, StatusCode::PAYLOAD_TOO_LARGE),
-            Refusal::Invalid(_) => (Code::InvalidArgument, StatusCode::BAD_REQUEST),
-            Refusal::Unauthenticated => (Code::Unauthenticated, StatusCode::UNAUTHORIZED),
-            Refusal::Unsupported(_) => (Code::Unimplemented, StatusCode::UNSUPPORTED_MEDIA_TYPE),
-        };
-        let message: &str = match refusal {
-            Refusal::Busy { message, .. } => message,
-            Refusal::TooLarge(text) | Refusal::Invalid(text) | Refusal::Unsupported(text) => text,
-            Refusal::Unauthenticated => "a bearer token this receiver takes is needed",
-        };
-        let message = cut(message);
-        let after = match refusal {
-            Refusal::Busy { after, .. } => *after,
-            _ => None,
-        };
+        let (code, status) = refusal.codes();
+        let code = Code::from(i32::from(code));
+        let message = cut(refusal.message());
         let mut response = match self {
-            Self::Grpc => match after {
+            Self::Grpc => match refusal.wait() {
                 Some(after) => {
                     let details = ErrorDetails::with_retry_info(Some(after));
                     tonic::Status::with_error_details(code, message, details)
@@ -253,25 +209,12 @@ impl Protocol {
                 };
                 let content_type = HeaderValue::from_static(media_type(encoding));
                 let mut response = (status, [(CONTENT_TYPE, content_type)], body).into_response();
-                if let Some(after) = after {
-                    let part = u64::from(after.subsec_nanos() > 0);
-                    let secs = after.as_secs().saturating_add(part);
-                    response
-                        .headers_mut()
-                        .insert(RETRY_AFTER, HeaderValue::from(secs));
-                }
-                if *refusal == Refusal::Unauthenticated {
-                    let scheme = HeaderValue::from_static("Bearer");
-                    response.headers_mut().insert(WWW_AUTHENTICATE, scheme);
-                }
+                refusal.add_http_headers(response.headers_mut());
                 response
             }
         };
-        if matches!((self, refusal), (Self::Grpc, Refusal::Unsupported(_))) {
-            let codings = HeaderValue::from_static(CODINGS);
-            response
-                .headers_mut()
-                .insert("grpc-accept-encoding", codings);
+        if self == Self::Grpc {
+            refusal.add_codings(response.headers_mut());
         }
         add_headers(&mut response, headers);
         response
@@ -329,110 +272,6 @@ fn encode(signal: OtlpSignal, taken: &Taken, encoding: OtlpEncoding) -> Vec<u8> 
             ExportTraceServiceResponse { partial_success }.encode_to_vec()
         }
     }
-}
-
-/// `body` whole, its bytes reserved from `budget` as they arrive, so a slow or
-/// false `Content-Length` holds no more than was sent.
-pub(super) async fn read_body(
-    protocol: Protocol,
-    mut body: Body,
-    max_bytes: usize,
-    budget: &InFlightBudget,
-) -> Result<(Bytes, InFlight), Refusal> {
-    let most = max_bytes.saturating_add(protocol.overhead());
-    // Nothing always fits.
-    let mut held = budget.try_reserve(0).ok_or_else(out_of_memory)?;
-    let mut parts: Vec<Bytes> = Vec::new();
-    let mut read = 0_usize;
-    loop {
-        let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
-        let data = match frame {
-            None => break,
-            Some(Err(e)) => return Err(broken_off(&e)),
-            Some(Ok(frame)) => match frame.into_data() {
-                Ok(data) => data,
-                Err(_trailers) => continue,
-            },
-        };
-        if data.is_empty() {
-            continue;
-        }
-        if read + data.len() > most {
-            let text = format!("a request over max_body_bytes ({max_bytes})");
-            return Err(too_large("body_bytes", &text));
-        }
-        reserve(&mut held, data.len() + PART_BYTES, BytesKind::Arrived)?;
-        read += data.len();
-        parts.push(data);
-    }
-    let body = match parts.len() {
-        0 => Bytes::new(),
-        1 => parts.swap_remove(0),
-        _ => {
-            // Joined once, with the copy reserved until the parts go.
-            reserve(&mut held, read, BytesKind::ToAllocate)?;
-            let mut whole = Vec::new();
-            whole.try_reserve_exact(read).map_err(|_| out_of_memory())?;
-            for part in parts {
-                whole.extend_from_slice(&part);
-            }
-            Bytes::from(whole)
-        }
-    };
-    held.shrink_to(read);
-    Ok((body, held))
-}
-
-/// The answer to a body that ended in `error`: a limit the app's server put in
-/// front, which fewer records keep to, or a connection that went.
-fn broken_off(error: &axum::Error) -> Refusal {
-    let error: &(dyn std::error::Error + 'static) = error;
-    let mut causes = std::iter::successors(Some(error), |error| error.source());
-    if causes.any(|cause| cause.is::<http_body_util::LengthLimitError>()) {
-        return too_large("body_bytes", "a request over the server's body limit");
-    }
-    tracing::debug!(%error, "an OTLP request's body broke off");
-    Refusal::Busy {
-        message: "the body broke off: send it again".into(),
-        after: None,
-    }
-}
-
-/// Reserve `bytes` more for a request.
-pub(super) fn reserve(held: &mut InFlight, bytes: usize, kind: BytesKind) -> Result<(), Refusal> {
-    held.grow(bytes, kind).map_err(|no_room| match no_room {
-        NoRoom::Now { message, after } => busy_for_bytes(message, after),
-        NoRoom::Never { message } => too_large("in_flight_bytes", &message),
-    })
-}
-
-/// The answer to a request the byte budget has no room for, counted as shed.
-fn busy_for_bytes(message: Cow<'static, str>, after: Option<Duration>) -> Refusal {
-    super::service::shed("in_flight_bytes");
-    Refusal::Busy {
-        message,
-        after: Some(after.unwrap_or(Duration::from_secs(1))),
-    }
-}
-
-/// The answer to a request the allocator has no room for.
-pub(super) fn out_of_memory() -> Refusal {
-    busy_for_bytes("the receiver is out of memory: send it again".into(), None)
-}
-
-/// The answer to a request over the limit `reason` names, counted.
-pub(super) fn too_large(reason: &'static str, text: &str) -> Refusal {
-    count_too_large(reason);
-    Refusal::TooLarge(format!("too large: {text}"))
-}
-
-pub(super) fn count_too_large(reason: &'static str) {
-    metrics::counter!(
-        "transport_message_too_large_total",
-        "transport" => "otlp",
-        "reason" => reason
-    )
-    .increment(1);
 }
 
 /// A gRPC answer's one message, then the trailers that say it is whole.

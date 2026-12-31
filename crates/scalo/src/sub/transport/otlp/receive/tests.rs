@@ -42,13 +42,13 @@ use super::super::{
 };
 use super::decode::{count_entries, quoted};
 use super::tokens::Tokens;
-use super::wire::PART_BYTES;
 use super::{
     OtlpAnswer, OtlpBodyKind, OtlpDecodeError, OtlpEncoding, OtlpExport, OtlpHandler,
     OtlpListenConfig, OtlpPeer, OtlpReceiver, OtlpRequest, OtlpService, OtlpSignal, ReceiveToken,
     body_bytes, log_records,
 };
 use crate::compression::{Codec, Compression};
+use crate::http_server::whole::PART_BYTES;
 use crate::tls::PeerCertificate;
 use crate::tls::test_pki::TestCa;
 use crate::transport::core::capture::Capture;

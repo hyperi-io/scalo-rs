@@ -1,6 +1,6 @@
 # OTLP receiving
 
-One port takes OTLP over gRPC and over HTTP, in protobuf or JSON, with gzip, or zstd with the `compression` feature. It needs `transport-otlp` and `http-server`. Sending is in [otlp.md](otlp.md).
+One port takes OTLP over gRPC and over HTTP, in protobuf or JSON, with gzip, or zstd with the `compression` feature. It needs the `transport-otlp` feature. Sending is in [otlp.md](otlp.md).
 
 - `OtlpReceiver` is a transport: each log record is one record for `recv`.
 - `OtlpService` hands an app whole requests of logs, metrics or traces, on a server of the app's own.

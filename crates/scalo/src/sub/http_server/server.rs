@@ -8,9 +8,8 @@
 
 //! HTTP server implementation using axum.
 
-use crate::http_server::serve::{Limits, serve};
-#[cfg(feature = "tls")]
-use crate::http_server::tls::TlsListener;
+use crate::http_server::Connections;
+use crate::http_server::listen::Bound;
 use crate::http_server::{HttpServerConfig, HttpServerError, Result};
 #[cfg(feature = "tls")]
 use crate::tls::{ServerTls, ServerTlsOptions};
@@ -23,7 +22,7 @@ use tokio::net::TcpListener;
 #[cfg(not(feature = "shutdown"))]
 use tokio::signal;
 use tokio::sync::watch;
-use tower::limit::ConcurrencyLimitLayer;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -36,6 +35,9 @@ pub struct HttpServer {
     ready: Arc<AtomicBool>,
     #[cfg(feature = "tls")]
     tls: Option<ServerTls>,
+    connections: Connections,
+    /// The services, each with its own checks.
+    services: Router,
     /// The server's health check, removed once the server and its serve
     /// future are gone.
     #[cfg(feature = "health")]
@@ -60,11 +62,14 @@ impl HttpServer {
             })
         };
 
+        let connections = config.connections();
         Self {
             config,
             ready,
             #[cfg(feature = "tls")]
             tls: None,
+            connections,
+            services: Router::new(),
             #[cfg(feature = "health")]
             health,
         }
@@ -83,6 +88,34 @@ impl HttpServer {
     #[must_use]
     pub fn with_tls(mut self, tls: ServerTls) -> Self {
         self.tls = Some(tls);
+        self
+    }
+
+    /// Change how connections are taken, from what the config sets.
+    ///
+    /// ```
+    /// # use scalo::http_server::HttpServer;
+    /// let server = HttpServer::bind("0.0.0.0:8080")
+    ///     .connections(|c| c.admit(|address| address.ip().is_loopback()));
+    /// ```
+    #[must_use]
+    pub fn connections(mut self, change: impl FnOnce(&mut Connections)) -> Self {
+        change(&mut self.connections);
+        self
+    }
+
+    /// Serve `service` beside the app's router and the other services.
+    ///
+    /// It has the limits it names. The body cap, the request timeout and the cap on
+    /// requests at once in the config are for the app's router alone.
+    #[cfg(any(
+        feature = "transport-http",
+        feature = "transport-otlp",
+        feature = "transport-grpc"
+    ))]
+    #[must_use]
+    pub fn service(mut self, service: impl super::Service) -> Self {
+        self.services = self.services.merge(super::mount(service));
         self
     }
 
@@ -198,17 +231,15 @@ impl HttpServer {
         };
         Ok(Prepared {
             app: self.build_router(app),
-            listener,
+            bound: Bound {
+                listener,
+                #[cfg(feature = "tls")]
+                tls,
+                connections: self.connections,
+                server: "http",
+            },
             ready: Arc::clone(&self.ready),
             shutdown_timeout: self.config.shutdown_timeout(),
-            limits: Limits {
-                max_open_connections: self.config.max_open_connections,
-                header_read_timeout: (self.config.header_read_timeout_ms > 0)
-                    .then(|| self.config.header_read_timeout()),
-                http2: self.config.enable_http2,
-            },
-            #[cfg(feature = "tls")]
-            tls,
             #[cfg(feature = "health")]
             health: self.health,
         })
@@ -253,7 +284,7 @@ impl HttpServer {
             router = router.layer(RequestBodyLimitLayer::new(self.config.max_body_bytes));
         }
 
-        router
+        let router = router
             .layer(TraceLayer::new_for_http())
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
@@ -261,24 +292,29 @@ impl HttpServer {
             ))
             // Cap in-flight requests. Queue fills under load;
             // upstream should see backpressure via send-timeout.
-            .layer(ConcurrencyLimitLayer::new(self.config.max_connections))
+            .layer(GlobalConcurrencyLimitLayer::new(
+                self.config.max_connections,
+            ));
+        self.services.clone().merge(router)
     }
 }
 
 /// A bound, configured server waiting for its shutdown signal.
 struct Prepared {
-    listener: TcpListener,
+    bound: Bound,
     app: Router,
     ready: Arc<AtomicBool>,
     shutdown_timeout: Duration,
-    limits: Limits,
-    #[cfg(feature = "tls")]
-    tls: Option<ServerTls>,
     #[cfg(feature = "health")]
     health: crate::health::HealthRegistration,
 }
 
 impl Prepared {
+    /// Serve until `shutdown`, then drain for at most `shutdown_timeout`, so
+    /// Kubernetes' `terminationGracePeriodSeconds` is not blown.
+    ///
+    /// Ready flips to false before the drain starts, so /readyz answers 503 and
+    /// the endpoint controller stops routing while requests finish.
     async fn run<F>(self, shutdown: F) -> Result<()>
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -286,39 +322,31 @@ impl Prepared {
         #[cfg(feature = "health")]
         let _health = self.health;
         #[cfg(feature = "logger")]
-        if let Ok(address) = self.listener.local_addr() {
+        if let Ok(address) = self.bound.listener.local_addr() {
             #[cfg(feature = "tls")]
-            let tls = self.tls.is_some();
+            let tls = self.bound.tls.is_some();
             #[cfg(not(feature = "tls"))]
             let tls = false;
             tracing::info!(%address, tls, "HTTP server listening");
         }
-        #[cfg(feature = "tls")]
-        if let Some(tls) = self.tls {
-            let listener = TlsListener::with_max_handshakes(
-                self.listener,
-                tls,
-                self.limits.max_open_connections,
-            )?;
-            return drive(
-                listener,
-                self.app,
-                self.ready,
-                self.shutdown_timeout,
-                self.limits,
-                shutdown,
-            )
-            .await;
+        let ready = self.ready;
+        let signal = async move {
+            shutdown.await;
+            ready.store(false, Ordering::SeqCst);
+        };
+        let draining = self.bound.accept(self.app, signal).await;
+        let drained = tokio::time::timeout(self.shutdown_timeout, draining.finished()).await;
+        if drained.is_err() {
+            draining.cut();
+            #[cfg(feature = "logger")]
+            tracing::warn!(
+                timeout_ms = u64::try_from(self.shutdown_timeout.as_millis()).unwrap_or(u64::MAX),
+                "HTTP server drain timed out, so the connections left are cut"
+            );
         }
-        drive(
-            self.listener,
-            self.app,
-            self.ready,
-            self.shutdown_timeout,
-            self.limits,
-            shutdown,
-        )
-        .await
+        #[cfg(feature = "logger")]
+        tracing::info!("HTTP server shut down");
+        Ok(())
     }
 }
 
@@ -332,55 +360,6 @@ fn tls_options(config: &HttpServerConfig) -> ServerTlsOptions {
         options.alpn_protocols = vec![b"http/1.1".to_vec()];
     }
     options
-}
-
-/// Serve until `shutdown`, then drain for at most `shutdown_timeout`.
-///
-/// Two-phase: an unbounded wait for shutdown, then a bounded drain. A drain
-/// past `shutdown_timeout` drops the serve future, so Kubernetes'
-/// `terminationGracePeriodSeconds` is not blown. Ready flips to false before
-/// the drain starts, so /readyz answers 503 and the endpoint controller stops
-/// routing while in-flight requests finish.
-async fn drive<L, F>(
-    listener: L,
-    app: Router,
-    ready: Arc<AtomicBool>,
-    shutdown_timeout: Duration,
-    limits: Limits,
-    shutdown: F,
-) -> Result<()>
-where
-    L: axum::serve::Listener,
-    L::Addr: Clone + Send + Sync + 'static,
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (drain_started_tx, drain_started_rx) = tokio::sync::oneshot::channel();
-    let signal = async move {
-        shutdown.await;
-        ready.store(false, Ordering::SeqCst);
-        let _ = drain_started_tx.send(());
-    };
-    let serve = serve(listener, app, limits, "http", signal);
-    tokio::pin!(serve);
-
-    tokio::select! {
-        () = &mut serve => {}
-        () = async {
-            let _ = drain_started_rx.await;
-            tokio::time::sleep(shutdown_timeout).await;
-        } => {
-            #[cfg(feature = "logger")]
-            tracing::warn!(
-                timeout_ms = u64::try_from(shutdown_timeout.as_millis()).unwrap_or(u64::MAX),
-                "HTTP server graceful drain timed out -- forcing exit"
-            );
-        }
-    }
-
-    #[cfg(feature = "logger")]
-    tracing::info!("HTTP server shut down gracefully");
-
-    Ok(())
 }
 
 /// Handle for triggering server shutdown.
@@ -533,6 +512,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use tokio::sync::Notify;
     use tower::ServiceExt;
 
     #[cfg(feature = "tls")]
@@ -589,6 +569,38 @@ mod tests {
         let under = app.oneshot(post_ingest(16)).await.unwrap();
         assert_eq!(under.status(), StatusCode::OK);
         assert!(ran.load(Ordering::SeqCst));
+    }
+
+    /// `max_connections` requests at once over all the routes, not over each.
+    #[tokio::test]
+    async fn the_routes_share_one_limit_on_requests_at_once() {
+        let (entered, leave) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (inside, let_go) = (Arc::clone(&entered), Arc::clone(&leave));
+        let held = move || async move {
+            inside.notify_one();
+            let_go.notified().await;
+        };
+        let server = HttpServer::new(HttpServerConfig {
+            max_connections: 1,
+            ..HttpServerConfig::default()
+        });
+        let routes = Router::new()
+            .route("/held", get(held))
+            .route("/other", get(|| async {}));
+        let app = server.build_router(routes);
+        let ask = |path| {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            tokio::spawn(app.clone().oneshot(request))
+        };
+        let held = ask("/held");
+        entered.notified().await;
+        let mut other = ask("/other");
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut other).await;
+        assert!(early.is_err(), "a second request ran beside the first");
+        leave.notify_one();
+        for answer in [held, other] {
+            assert_eq!(answer.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
     }
 
     #[tokio::test]

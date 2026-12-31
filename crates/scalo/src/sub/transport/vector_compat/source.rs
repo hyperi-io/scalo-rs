@@ -20,8 +20,10 @@ use crate::transport::grpc::pending::PendingRegistry;
 use crate::transport::grpc::{
     GrpcToken, GrpcTransport, admit, answer, note_refusal, receiver_closed, sender_deadline,
 };
+use crate::transport::grpc::{RecordRequest, Take};
 use crate::transport::queue_bytes::{QueueBytes, Unqueued};
 use crate::transport::types::{Message, PayloadFormat};
+use crate::transport::work_batch::{Record, RecordMeta};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
@@ -61,6 +63,8 @@ pub struct VectorCompatService {
     pending: AssertUnwindSafe<Option<Arc<PendingRegistry>>>,
     /// The native server's queued-byte budget, when it has one.
     queue_bytes: Option<Arc<QueueBytes>>,
+    #[cfg(feature = "governor")]
+    pressure: AssertUnwindSafe<Option<Arc<crate::governor::UnifiedPressure>>>,
 }
 
 impl VectorCompatService {
@@ -69,12 +73,7 @@ impl VectorCompatService {
     /// Uses the same sender/sequence as the native transport server so
     /// both native and Vector-compat events arrive in the same channel.
     pub fn new(sender: mpsc::Sender<Message<GrpcToken>>, sequence: Arc<AtomicU64>) -> Self {
-        Self {
-            sender,
-            sequence,
-            pending: AssertUnwindSafe(None),
-            queue_bytes: None,
-        }
+        Self::with_hold(sender, sequence, None)
     }
 
     /// Like [`new`](Self::new), holding responses in the native server's
@@ -89,12 +88,24 @@ impl VectorCompatService {
             sequence,
             pending: AssertUnwindSafe(pending),
             queue_bytes: None,
+            #[cfg(feature = "governor")]
+            pressure: AssertUnwindSafe(None),
         }
     }
 
     /// Count queued payload bytes against the native server's budget.
     pub(crate) fn with_queue_bytes(mut self, queue_bytes: Arc<QueueBytes>) -> Self {
         self.queue_bytes = Some(queue_bytes);
+        self
+    }
+
+    /// Refuse pushes while `pressure` holds intake.
+    #[cfg(feature = "governor")]
+    pub(crate) fn with_pressure(
+        mut self,
+        pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+    ) -> Self {
+        self.pressure = AssertUnwindSafe(pressure);
         self
     }
 
@@ -165,6 +176,81 @@ impl Skipped {
     }
 }
 
+/// `events` as JSON, all of them converted before any is taken, and those that
+/// aren't records.
+fn payloads_of(events: Vec<event::EventWrapper>) -> Result<(Vec<bytes::Bytes>, Skipped), Status> {
+    let mut payloads = Vec::with_capacity(events.len());
+    let mut skipped = Skipped::default();
+    // Each goes once it is JSON: no limit counts them while the answer waits.
+    for event in events {
+        let Some(json_value) = event_wrapper_to_json(&event) else {
+            skipped.add(&event);
+            continue;
+        };
+        let payload = serde_json::to_vec(&json_value)
+            .map_err(|e| Status::internal(format!("json serialise failed: {e}")))?;
+        payloads.push(bytes::Bytes::from(payload));
+    }
+    Ok((payloads, skipped))
+}
+
+/// `service` as tonic serves it, within `max_message_size`.
+pub(crate) fn vector_server<S: vector::vector_server::Vector>(
+    service: S,
+    max_message_size: usize,
+) -> vector::vector_server::VectorServer<S> {
+    let mut server = vector::vector_server::VectorServer::new(service)
+        .max_decoding_message_size(max_message_size)
+        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+    for &encoding in crate::transport::tonic_channel::ACCEPTED_ENCODINGS {
+        server = server.accept_compressed(encoding);
+    }
+    server
+}
+
+/// Vector's protocol, each request's events as one request of records.
+pub(crate) struct Events<T>(pub(crate) T);
+
+#[tonic::async_trait]
+impl<T: Take> vector::vector_server::Vector for Events<T> {
+    async fn push_events(
+        &self,
+        request: Request<vector::PushEventsRequest>,
+    ) -> Result<Response<vector::PushEventsResponse>, Status> {
+        self.0.shed()?;
+        let (metadata, extensions, request) = request.into_parts();
+        let (payloads, skipped) = payloads_of(request.events)?;
+        let record = |payload| Record {
+            payload,
+            key: None,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format: PayloadFormat::Json,
+            },
+        };
+        let records = payloads.into_iter().map(record).collect();
+        let request = RecordRequest::new(records, metadata, extensions);
+        self.0.take(request).await?;
+        skipped.count();
+        Ok(Response::new(vector::PushEventsResponse {}))
+    }
+
+    async fn health_check(
+        &self,
+        _request: Request<vector::HealthCheckRequest>,
+    ) -> Result<Response<vector::HealthCheckResponse>, Status> {
+        let status = if self.0.is_ready() {
+            vector::ServingStatus::Serving
+        } else {
+            vector::ServingStatus::NotServing
+        };
+        Ok(Response::new(vector::HealthCheckResponse {
+            status: status.into(),
+        }))
+    }
+}
+
 #[tonic::async_trait]
 impl vector::vector_server::Vector for VectorCompatService {
     async fn push_events(
@@ -173,31 +259,13 @@ impl vector::vector_server::Vector for VectorCompatService {
     ) -> Result<Response<vector::PushEventsResponse>, Status> {
         // Shed before doing any work while the server's governor holds intake.
         #[cfg(feature = "governor")]
-        crate::transport::grpc::shed_if_held(
-            request
-                .extensions()
-                .get::<crate::transport::grpc::InboundGate>()
-                .map(|gate| &gate.0),
-            self.pending.as_deref(),
-        )?;
+        crate::transport::grpc::shed_if_held(self.pressure.as_ref(), self.pending.as_deref())?;
 
         let deadline = sender_deadline(request.metadata());
         let events = request.into_inner().events;
 
-        // Convert every event before queueing any, so a failure queues nothing.
         let sent = events.len();
-        let mut payloads = Vec::with_capacity(sent);
-        let mut skipped = Skipped::default();
-        // Each goes once it is JSON: no limit counts them while the answer waits.
-        for event in events {
-            let Some(json_value) = event_wrapper_to_json(&event) else {
-                skipped.add(&event);
-                continue;
-            };
-            let payload = serde_json::to_vec(&json_value)
-                .map_err(|e| Status::internal(format!("json serialise failed: {e}")))?;
-            payloads.push(bytes::Bytes::from(payload));
-        }
+        let (payloads, skipped) = payloads_of(events)?;
         if payloads.is_empty() {
             if self.sender.is_closed() {
                 return Err(self.closed());
@@ -262,18 +330,12 @@ impl vector::vector_server::Vector for VectorCompatService {
             GrpcTransport::count_received(count as u64, bytes as u64);
         }
 
-        let response = vector::PushEventsResponse {};
-        let answered = match held {
-            Some(mut held) => {
-                held.queued();
-                answer(held.outcome().await, response)
-            }
-            None => Ok(Response::new(response)),
-        };
-        if answered.is_ok() {
-            skipped.count();
+        if let Some(mut held) = held {
+            held.queued();
+            answer(held.outcome().await)?;
         }
-        answered
+        skipped.count();
+        Ok(Response::new(vector::PushEventsResponse {}))
     }
 
     async fn health_check(

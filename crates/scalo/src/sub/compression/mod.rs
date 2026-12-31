@@ -47,7 +47,7 @@ mod engine;
 mod gzip_codec;
 #[cfg(any(
     feature = "compression",
-    all(feature = "transport-otlp", feature = "http-server")
+    any(feature = "transport-otlp", feature = "transport-grpc")
 ))]
 pub(crate) mod limited;
 #[cfg(feature = "compression")]

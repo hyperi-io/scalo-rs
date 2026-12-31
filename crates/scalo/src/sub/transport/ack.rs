@@ -53,7 +53,7 @@ pub const HOLD_RELEASE_MARGIN: Duration = Duration::from_millis(100);
 #[cfg(any(
     feature = "transport-grpc",
     feature = "transport-http",
-    all(feature = "transport-otlp", feature = "http-server")
+    feature = "transport-otlp"
 ))]
 pub(crate) const DEFAULT_MAX_HELD_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -943,10 +943,7 @@ impl HeldBytes {
 
     #[cfg(any(
         feature = "transport-grpc",
-        all(
-            any(feature = "transport-http", feature = "transport-otlp"),
-            feature = "http-server"
-        )
+        any(feature = "transport-http", feature = "transport-otlp")
     ))]
     pub(crate) fn held(&self) -> u64 {
         self.held.load(Ordering::Acquire)
@@ -961,10 +958,7 @@ impl HeldBytes {
         feature = "governor",
         any(
             feature = "transport-grpc",
-            all(
-                any(feature = "transport-http", feature = "transport-otlp"),
-                feature = "http-server"
-            )
+            any(feature = "transport-http", feature = "transport-otlp")
         )
     ))]
     pub(crate) fn counter(&self) -> Arc<AtomicU64> {

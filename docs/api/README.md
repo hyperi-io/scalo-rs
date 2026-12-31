@@ -10,6 +10,7 @@ If you are looking for config, logging, metrics, tracing, health or shutdown, th
 | [secrets-runtime.md](secrets-runtime.md) | secret caching, refresh, rotation events, health checks |
 | [secrets-backends.md](secrets-backends.md) | OpenBao and AWS options, auth methods, TLS, environment |
 | [http-server.md](http-server.md) | the optional axum listener, and what it doesn't serve |
+| [services.md](services.md) | an app's own HTTP and gRPC services on that listener |
 | [tls.md](tls.md) | client and server TLS, certificate reload, handshake helper |
 | [http-client.md](http-client.md) | `reqwest` plus retry, backoff and the signing hook |
 | [auth.md](auth.md) | token exchanges, metadata servers, credential placement |

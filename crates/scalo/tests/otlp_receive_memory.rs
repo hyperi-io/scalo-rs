@@ -9,7 +9,7 @@
 //! `OtlpService` reserves what a request takes before it decodes it, so an app
 //! can answer for its memory. The allocator compares the two at each
 //! allocation. This test owns the global allocator, so it is its own binary.
-#![cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#![cfg(feature = "transport-otlp")]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::io::Write as _;
