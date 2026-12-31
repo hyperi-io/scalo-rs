@@ -3,6 +3,14 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.4](https://github.com/hyperi-io/scalo-rs/compare/v2.15.3...v2.15.4) (2026-12-31)
+
+### Bug Fixes
+
+* count HTTP responses, name what isn't ready, log a panic ([b59c154](https://github.com/hyperi-io/scalo-rs/commit/b59c154a289a205bc92ee433da65be6f0d0dcf8f))
+* move the code to crates/ for the OCD release ([9232070](https://github.com/hyperi-io/scalo-rs/commit/9232070d7c6fea69cbf4cf75abe0f03575e51a57))
+* prove the byte decoders with Kani ([b8d1e1f](https://github.com/hyperi-io/scalo-rs/commit/b8d1e1f9f89b28fff60564b9b39c1ebd3fc77452)), closes [#1012](https://github.com/hyperi-io/scalo-rs/issues/1012)
+
 ## [2.15.3](https://github.com/hyperi-io/scalo-rs/compare/v2.15.2...v2.15.3) (2026-12-29)
 
 ### Bug Fixes
