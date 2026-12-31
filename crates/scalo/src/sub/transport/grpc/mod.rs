@@ -99,10 +99,13 @@ use batch::{BlockId, Body, Framed, Sample};
 use passing::Passing;
 use pending::{Held, Outcome, PendingRegistry};
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tonic::codegen::BoxFuture;
 use tonic::{Request, Response, Status};
 
 /// Trailer on a push an armed server held past its hold budget: its records
@@ -178,12 +181,6 @@ pub(crate) fn receiver_closed() -> Status {
     GrpcTransport::count_refused();
     Status::unavailable("receiver closed")
 }
-
-/// The pressure governor a receive server sheds on, carried to the
-/// Vector-compat handler as a request extension.
-#[cfg(all(feature = "governor", feature = "transport-grpc-vector-compat"))]
-#[derive(Clone)]
-pub(crate) struct InboundGate(pub(crate) Arc<crate::governor::UnifiedPressure>);
 
 /// Refuse a push with `Unavailable`, the gRPC analogue of HTTP 503, while the
 /// pressure governor holds intake.
@@ -627,21 +624,46 @@ fn connections(config: &GrpcConfig) -> Connections {
     connections
 }
 
-/// Answer `request` within `longest` or the sender's own deadline, whichever is
-/// sooner, with `Cancelled` past it.
-async fn within_deadline(
-    longest: Option<Duration>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> axum::response::Response {
-    let theirs = request.headers().get("grpc-timeout");
-    let theirs = theirs.and_then(|value| super::hold::grpc_timeout(value.to_str().ok()?));
-    let Some(deadline) = longest.into_iter().chain(theirs).min() else {
-        return next.run(request).await;
-    };
-    tokio::time::timeout(deadline, next.run(request))
-        .await
-        .unwrap_or_else(|_elapsed| Status::cancelled("Timeout expired").into_http())
+/// `S`, each request answered within the time given or its sender's own deadline,
+/// whichever is sooner, and with `Cancelled` past it.
+#[derive(Clone)]
+struct Timed<S>(S, Option<Duration>);
+
+impl<S: tonic::server::NamedService> tonic::server::NamedService for Timed<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+type Answered = BoxFuture<http::Response<tonic::body::Body>, Infallible>;
+
+impl<S, B> tower::Service<http::Request<B>> for Timed<S>
+where
+    S: tower::Service<
+            http::Request<B>,
+            Response = http::Response<tonic::body::Body>,
+            Error = Infallible,
+            Future = Answered,
+        >,
+{
+    type Response = S::Response;
+    type Error = Infallible;
+    type Future = Answered;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Answered {
+        let theirs = request.headers().get("grpc-timeout");
+        let theirs = theirs.and_then(|value| super::hold::grpc_timeout(value.to_str().ok()?));
+        let answer = self.0.call(request);
+        let Some(limit) = self.1.into_iter().chain(theirs).min() else {
+            return answer;
+        };
+        Box::pin(async move {
+            let answer = tokio::time::timeout(limit, answer).await;
+            answer.unwrap_or_else(|_| Ok(Status::cancelled("Timeout expired").into_http()))
+        })
+    }
 }
 
 /// A `Transport` service method: its name and its request path.
@@ -860,7 +882,8 @@ impl GrpcTransport {
             let transport_server = receive::native_server(queue, config.max_message_size);
 
             let routes = tonic::service::Routes::from(axum::Router::new());
-            let routes = routes.add_service(transport_server);
+            let longest = limit(config.request_timeout_ms);
+            let routes = routes.add_service(Timed(transport_server, longest));
             #[cfg(feature = "transport-grpc-vector-compat")]
             let routes = if config.vector_compat {
                 let vector_svc = super::vector_compat::source::VectorCompatService::with_hold(
@@ -869,39 +892,18 @@ impl GrpcTransport {
                     pending.clone(),
                 )
                 .with_queue_bytes(Arc::clone(&queue_bytes));
+                #[cfg(feature = "governor")]
+                let vector_svc = vector_svc.with_pressure(pressure.clone());
                 let vector_server = super::vector_compat::source::vector_server(
                     vector_svc,
                     config.max_message_size,
                 );
 
-                // Hand the governor to the Vector-compat pushes, which shed on it
-                // as the native handlers do.
-                #[cfg(feature = "governor")]
-                let vector_server = {
-                    let gate = pressure.clone().map(InboundGate);
-                    tonic::service::interceptor::InterceptedService::new(
-                        vector_server,
-                        move |mut request: Request<()>| {
-                            if let Some(gate) = &gate {
-                                request.extensions_mut().insert(gate.clone());
-                            }
-                            Ok(request)
-                        },
-                    )
-                };
-
-                routes.add_service(vector_server)
+                routes.add_service(Timed(vector_server, longest))
             } else {
                 routes
             };
 
-            let longest = limit(config.request_timeout_ms);
-            let app =
-                routes
-                    .into_axum_router()
-                    .layer(axum::middleware::from_fn(move |request, next| {
-                        within_deadline(longest, request, next)
-                    }));
             let listen = Listen {
                 name: "grpc listener",
                 address: addr,
@@ -911,7 +913,7 @@ impl GrpcTransport {
                 server: GRPC,
             };
             // Bound when `new()` returns, so a caller can connect at once.
-            server = Some(listen.serve(app).await.map_err(|e| {
+            server = Some(listen.serve(routes.into_axum_router()).await.map_err(|e| {
                 TransportError::Config(match e {
                     ListenError::Tls(e) => format!("gRPC listen_tls: {e}"),
                     ListenError::Bind(e) => format!("failed to bind {addr}: {e}"),

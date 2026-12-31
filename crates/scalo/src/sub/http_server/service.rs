@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::convert::Infallible;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +21,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::Route;
 use http::header::{CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
 use http::request::Parts;
-use http::{HeaderMap, HeaderValue, StatusCode, Uri};
-use tokio::sync::Semaphore;
+use http::{HeaderMap, HeaderValue, StatusCode, Uri, Version};
+use tokio::sync::{Semaphore, SemaphorePermit};
+use tokio::time::Instant;
 use tower::{ServiceExt as _, layer::layer_fn, service_fn};
 
 use super::inbound::{Rejection, record_rejection};
@@ -403,10 +405,10 @@ fn is_grpc_media(media: &str) -> bool {
     head.eq_ignore_ascii_case(grpc) && (rest.is_empty() || rest.starts_with('+'))
 }
 
-/// Whether `headers` are a gRPC call's.
-pub(crate) fn is_grpc(headers: &HeaderMap) -> bool {
-    let media = headers.get(CONTENT_TYPE).and_then(media_type);
-    media.is_some_and(is_grpc_media)
+/// Whether `head` is a gRPC call's.
+pub(crate) fn is_grpc(head: &Parts) -> bool {
+    let media = || head.headers.get(CONTENT_TYPE).and_then(media_type);
+    head.version == Version::HTTP_2 && media().is_some_and(is_grpc_media)
 }
 
 /// `service` as a router, with its checks on each route: requests at once, then
@@ -419,11 +421,13 @@ pub fn mount<S: Service>(service: S) -> Router {
     // axum's own middleware copies and boxes the route more often than this.
     routes.route_layer(layer_fn(move |route: Route| {
         let (checks, route) = (Arc::clone(&checks), Arc::new(route));
-        service_fn(move |request: Request| {
+        service_fn(move |mut request: Request| {
             let (checks, route) = (Arc::clone(&checks), Route::clone(&route));
             async move {
-                let next = |request| async {
-                    let Ok(response) = route.oneshot(request).await;
+                let limits = Arc::clone(&checks.limits);
+                request.extensions_mut().insert(limits);
+                let next = |head, body| async {
+                    let Ok(response) = route.oneshot(Request::from_parts(head, body)).await;
                     response
                 };
                 Ok::<_, Infallible>(checks.run(request, next).await)
@@ -435,7 +439,7 @@ pub fn mount<S: Service>(service: S) -> Router {
 /// A service and what is checked in front of it.
 pub(crate) struct Checks<S> {
     pub(crate) service: Arc<S>,
-    limits: Arc<ServiceLimits>,
+    pub(crate) limits: Arc<ServiceLimits>,
     places: Option<Semaphore>,
 }
 
@@ -453,40 +457,53 @@ impl<S: Service> Checks<S> {
     pub(crate) async fn run<F: Future<Output = Response>>(
         &self,
         request: Request,
-        next: impl FnOnce(Request) -> F,
+        next: impl FnOnce(Parts, Body) -> F,
     ) -> Response {
         let (mut head, body) = request.into_parts();
         let asked = Asked::of(&head);
         let caller = self.service.caller(&head);
         let time = self.time(&head.headers);
-        let work = async {
-            let _place = match self.places.as_ref().map(Semaphore::try_acquire) {
-                Some(Err(_)) => return Err(Refusal::busy("too many requests").reason("requests")),
-                Some(Ok(place)) => Some(place),
-                None => None,
-            };
-            self.service.sign_in(&mut head).await?;
-            self.pressure()?;
-            head.extensions.insert(Arc::clone(&self.limits));
-            let mut response = next(Request::from_parts(head, body)).await;
-            match refusal_of(&mut response) {
-                Some(refusal) => Err(refusal),
-                None => Ok(response),
-            }
+        let until = time.and_then(|time| Instant::now().checked_add(time));
+        let admitted = within(until, pin!(self.admit(&mut head))).await;
+        let refusal = match admitted.flatten() {
+            Err(refusal) => refusal,
+            Ok(_place) => match within(until, pin!(next(head, body))).await {
+                Err(refusal) => refusal,
+                Ok(mut response) => match refusal_of(&mut response) {
+                    Some(refusal) => refusal,
+                    None => return response,
+                },
+            },
         };
-        let answer = match time {
-            None => work.await,
-            Some(time) => tokio::time::timeout(time, work).await.unwrap_or_else(|_| {
-                let late = Refusal::busy("the request took too long: send it again");
-                Err(late.reason("timeout"))
-            }),
-        };
-        answer.unwrap_or_else(|refusal| {
-            let service = self.service.name();
-            tracing::debug!(service, uri = %asked.uri, ?refusal, "a request was turned down");
-            refusal.count(service, caller);
-            self.service.refuse(&asked, &refusal)
-        })
+        let service = self.service.name();
+        tracing::debug!(service, uri = %asked.uri, ?refusal, "a request was turned down");
+        refusal.count(service, caller);
+        self.service.refuse(&asked, &refusal)
+    }
+
+    /// Check the request that `head` is of, and give it a place.
+    async fn admit(&self, head: &mut Parts) -> Result<Option<SemaphorePermit<'_>>, Refusal> {
+        let place = self.places.as_ref().map(Semaphore::try_acquire);
+        let place = place
+            .transpose()
+            .map_err(|_| Refusal::busy("too many requests").reason("requests"))?;
+        self.service.sign_in(head).await?;
+        self.pressure()?;
+        Ok(place)
+    }
+}
+
+/// `work`, ended at `until`. It stays pinned where it was made, since a
+/// handler's future is large to move.
+async fn within<T>(
+    until: Option<Instant>,
+    work: Pin<&mut impl Future<Output = T>>,
+) -> Result<T, Refusal> {
+    match until {
+        None => Ok(work.await),
+        Some(until) => tokio::time::timeout_at(until, work).await.map_err(|_| {
+            Refusal::busy("the request took too long: send it again").reason("timeout")
+        }),
     }
 }
 

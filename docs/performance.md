@@ -113,7 +113,7 @@ W8 is the tiered sink's spill: a batch into `TieredSink` over a sender returning
 
 W9 is what a request costs through each receiver, client and server on one thread over loopback. It has a bench target of its own, `receive`, because its features would change the other workloads' rows: use `--bench receive --features receivers` in the steps above. A `_b1` arm sends 100,000 requests of one record, and a `_b64` arm 30,000 of the whole fixture. Each request is taken, checked and answered before the next.
 
-| Arm | What takes the request |
+| Arm | Taken by |
 | --- | --- |
 | `copy_b64` | nothing: the control |
 | `push_b1` | the gRPC transport, `Push` |

@@ -66,10 +66,6 @@ The probe and (opt-in) `/config` routes are merged onto your
 router internally by `serve` / `serve_with_shutdown` / `serve_with_handle`
 -- you only supply your own extra routes.
 
----
-
-## Services
-
 An app's own HTTP or gRPC service, with its limits, sign-in and refusals checked for it, goes on with `HttpServer::service`: [services.md](services.md).
 
 ## Ready flag

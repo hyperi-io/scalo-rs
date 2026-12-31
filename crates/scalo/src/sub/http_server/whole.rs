@@ -13,8 +13,8 @@ use std::sync::{Arc, LazyLock};
 use axum::body::Body;
 use axum::extract::{FromRequest, Request};
 use bytes::Bytes;
-use http::HeaderName;
 use http::request::Parts;
+use http::{HeaderMap, HeaderName};
 use hyper::body::Body as _;
 
 use super::plain_size::{decoder_needs, named_size, takes_one_buffer};
@@ -71,7 +71,7 @@ pub struct Whole {
     /// The memory reserved for the body, given back when it drops. Move it out to
     /// hold it for as long as what was made of the body is held.
     pub in_flight: InFlight,
-    pub(crate) codec: Codec,
+    codec: Codec,
     limits: Arc<ServiceLimits>,
 }
 
@@ -84,47 +84,92 @@ impl<S: Sync> FromRequest<S> for Whole {
         let (mut head, body) = request.into_parts();
         let limits = head.extensions.remove::<Arc<ServiceLimits>>();
         let limits = limits.unwrap_or_else(|| Arc::clone(&UNMOUNTED));
-        let (coding, prefix) = if is_grpc(&head.headers) {
-            (HeaderName::from_static("grpc-encoding"), GRPC_PREFIX)
-        } else {
-            (http::header::CONTENT_ENCODING, 0)
-        };
-        let codec = body_codec(&head.headers, &coding).ok_or_else(|| {
-            Refusal::unsupported(format!("the body's compression is none of {CODINGS}"))
-        })?;
-        let most = limits.max_body_bytes.saturating_add(prefix);
-        let read = read(body, most, &limits);
-        let (body, in_flight) = match limits.body_timeout {
-            None => read.await?,
-            Some(limit) => tokio::time::timeout(limit, read)
-                .await
-                .map_err(|_| Refusal::busy("the body took too long to arrive: send it again"))??,
-        };
-        Ok(Self {
+        let sent = Sent::read(&head.headers, body, is_grpc(&head), limits).await?;
+        Ok(Self::of(head, sent))
+    }
+}
+
+impl Whole {
+    fn of(head: Parts, sent: Sent) -> Self {
+        let Sent {
+            body,
+            in_flight,
+            codec,
+            limits,
+        } = sent;
+        Self {
             head,
             body,
             in_flight,
             codec,
             limits,
-        })
+        }
     }
-}
 
-impl Whole {
     /// The request with its body decompressed, to the service's
     /// `max_body_bytes` at most.
     ///
     /// # Errors
     ///
     /// The refusal for a body that is damaged, too large or has no room.
-    pub async fn plain(mut self) -> Result<Self, Refusal> {
+    pub async fn plain(self) -> Result<Self, Refusal> {
         if self.codec == Codec::None {
             return Ok(self);
         }
+        let mut sent = Sent {
+            body: self.body,
+            in_flight: self.in_flight,
+            codec: self.codec,
+            limits: self.limits,
+        };
         // The job has the reservation, because it runs on when the client goes.
-        tokio::task::spawn_blocking(move || self.unpack().map(|()| self))
+        let sent = tokio::task::spawn_blocking(move || sent.unpack().map(|()| sent))
             .await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
+        Ok(Self::of(self.head, sent))
+    }
+}
+
+/// A body read whole, apart from its request's head, which is large to move.
+pub(crate) struct Sent {
+    pub(crate) body: Bytes,
+    pub(crate) in_flight: InFlight,
+    pub(crate) codec: Codec,
+    limits: Arc<ServiceLimits>,
+}
+
+impl Sent {
+    /// `body` whole, within `limits`.
+    pub(crate) async fn read(
+        headers: &HeaderMap,
+        body: Body,
+        is_grpc: bool,
+        limits: Arc<ServiceLimits>,
+    ) -> Result<Self, Refusal> {
+        let (coding, prefix) = if is_grpc {
+            (HeaderName::from_static("grpc-encoding"), GRPC_PREFIX)
+        } else {
+            (http::header::CONTENT_ENCODING, 0)
+        };
+        let codec = body_codec(headers, &coding).ok_or_else(|| {
+            Refusal::unsupported(format!("the body's compression is none of {CODINGS}"))
+        })?;
+        let most = limits.max_body_bytes.saturating_add(prefix);
+        let (body, in_flight) = {
+            let read = std::pin::pin!(read(body, most, &limits));
+            match limits.body_timeout {
+                None => read.await?,
+                Some(limit) => tokio::time::timeout(limit, read).await.map_err(|_| {
+                    Refusal::busy("the body took too long to arrive: send it again")
+                })??,
+            }
+        };
+        Ok(Self {
+            body,
+            in_flight,
+            codec,
+            limits,
+        })
     }
 
     /// Decompress the body here. Call it on the blocking pool.

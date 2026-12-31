@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, FromRequest as _, Request};
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
 use http::request::Parts;
@@ -26,8 +27,8 @@ use super::tokens::Tokens;
 use super::wire::{Protocol, Taken, is_grpc};
 use crate::compression::Codec;
 use crate::http_server::service::Checks;
-use crate::http_server::whole::reserve;
-use crate::http_server::{Asked, Refusal, Service, ServiceLimits, Whole};
+use crate::http_server::whole::{Sent, reserve};
+use crate::http_server::{Asked, Refusal, Service, ServiceLimits};
 use crate::tls::PeerCertificate;
 use crate::transport::error::TransportResult;
 use crate::transport::hold::hold_budget;
@@ -208,8 +209,8 @@ impl<H> Clone for OtlpService<H> {
     }
 }
 
-/// A request's head, its export, that one's size and the memory it has.
-type Decoded = (Parts, OtlpExport, usize, InFlight);
+/// A request's export, that one's size and the memory it has.
+type Decoded = (OtlpExport, usize, InFlight);
 
 struct Inner<H> {
     handler: H,
@@ -326,7 +327,9 @@ impl<H: OtlpHandler> OtlpService<H> {
         self.inner.route_each(move |signal, by_grpc, request| {
             let checks = Arc::clone(&checks);
             async move {
-                let next = |request| checks.service.inner.respond(signal, by_grpc, request);
+                let limits = Arc::clone(&checks.limits);
+                let inner = &checks.service.inner;
+                let next = |head, body| inner.respond(signal, by_grpc, head, body, limits);
                 checks.run(request, next).await
             }
         })
@@ -359,7 +362,7 @@ impl<H: OtlpHandler> Service for OtlpService<H> {
     }
 
     fn caller(&self, head: &Parts) -> Option<IpAddr> {
-        Some(peer_of(&head.extensions).addr?.ip())
+        Some(addr_of(&head.extensions)?.ip())
     }
 
     fn refuse(&self, asked: &Asked, refusal: &Refusal) -> Response {
@@ -368,9 +371,14 @@ impl<H: OtlpHandler> Service for OtlpService<H> {
 
     fn routes(self: Arc<Self>) -> Router {
         let inner = Arc::clone(&self.inner);
-        self.inner.route_each(move |signal, by_grpc, request| {
+        self.inner.route_each(move |signal, by_grpc, mut request| {
             let inner = Arc::clone(&inner);
-            async move { inner.respond(signal, by_grpc, request).await }
+            async move {
+                let limits = request.extensions_mut().remove();
+                let limits = limits.unwrap_or_else(|| Arc::new(inner.limits.clone()));
+                let (head, body) = request.into_parts();
+                inner.respond(signal, by_grpc, head, body, limits).await
+            }
         })
     }
 }
@@ -412,34 +420,27 @@ impl<H: OtlpHandler> Inner<H> {
         self: &Arc<Self>,
         signal: OtlpSignal,
         by_grpc: bool,
-        request: Request,
+        head: Parts,
+        body: Body,
+        limits: Arc<ServiceLimits>,
     ) -> Response {
         let protocol = if !by_grpc {
-            let Some(protocol) = Protocol::of_http(request.headers()) else {
+            let Some(protocol) = Protocol::of_http(&head.headers) else {
                 let taken = "send application/x-protobuf or application/json";
                 return Refusal::unsupported(taken).into_response();
             };
             protocol
-        } else if is_grpc(request.headers()) {
+        } else if is_grpc(&head.headers) {
             Protocol::Grpc
         } else {
             // A plain HTTP client would read a gRPC error as a success.
             return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
         };
-        self.answer(signal, protocol, request).await
-    }
-
-    async fn answer(
-        self: &Arc<Self>,
-        signal: OtlpSignal,
-        protocol: Protocol,
-        request: Request,
-    ) -> Response {
         let is_counted = self
             .count
             .as_ref()
-            .is_some_and(|count| request.headers().contains_key(&count.sent));
-        let (records, mut answer) = match self.take(signal, protocol, request).await {
+            .is_some_and(|count| head.headers.contains_key(&count.sent));
+        let (records, mut answer) = match self.take(signal, protocol, head, body, limits).await {
             Ok(taken) => taken,
             Err(refusal) => return refusal.into_response(),
         };
@@ -462,17 +463,20 @@ impl<H: OtlpHandler> Inner<H> {
         }
     }
 
-    /// The records in `request` and what the handler said of them.
+    /// The records in `body` and what the handler said of them.
     async fn take(
         self: &Arc<Self>,
         signal: OtlpSignal,
         protocol: Protocol,
-        request: Request,
+        mut head: Parts,
+        body: Body,
+        limits: Arc<ServiceLimits>,
     ) -> Result<(usize, OtlpAnswer), Refusal> {
         let started = Instant::now();
-        let mut whole = Whole::from_request(request, &()).await?;
-        (whole.body, whole.codec) = protocol.message(whole.body, whole.codec)?;
-        let (mut head, export, bytes, in_flight) = self.decode(signal, protocol, whole).await?;
+        let is_grpc = protocol == Protocol::Grpc;
+        let mut sent = Sent::read(&head.headers, body, is_grpc, limits).await?;
+        (sent.body, sent.codec) = protocol.message(sent.body, sent.codec)?;
+        let (export, bytes, in_flight) = self.decode(signal, protocol, sent).await?;
         let peer = peer_of(&head.extensions);
         head.extensions.remove::<ConnectInfo<OtlpPeer>>();
         head.extensions.remove::<OtlpPeer>();
@@ -481,7 +485,7 @@ impl<H: OtlpHandler> Inner<H> {
         let records = export.len();
         // The sender's clock started with the request, ours once it was here.
         let arrived = Instant::now();
-        let sender = (protocol == Protocol::Grpc)
+        let sender = is_grpc
             .then(|| sender_deadline(&head.headers))
             .flatten()
             .map(|whole| whole.saturating_sub(arrived.duration_since(started)));
@@ -504,25 +508,26 @@ impl<H: OtlpHandler> Inner<H> {
             bytes,
             in_flight,
         };
-        let answer = tokio::time::timeout_at(deadline, self.handler.receive(request))
+        let answer = std::pin::pin!(self.handler.receive(request));
+        let answer = tokio::time::timeout_at(deadline, answer)
             .await
             .unwrap_or_else(|_| OtlpAnswer::busy(None));
         Ok((records, answer))
     }
 
-    /// `whole` decompressed, counted and decoded, with what it takes reserved
+    /// `sent` decompressed, counted and decoded, with what it takes reserved
     /// before each step.
     async fn decode(
         self: &Arc<Self>,
         signal: OtlpSignal,
         protocol: Protocol,
-        whole: Whole,
+        sent: Sent,
     ) -> Result<Decoded, Refusal> {
-        if whole.codec == Codec::None && whole.body.len() < OFF_WORKER_BYTES {
-            return self.decode_now(signal, protocol, whole);
+        if sent.codec == Codec::None && sent.body.len() < OFF_WORKER_BYTES {
+            return self.decode_now(signal, protocol, sent);
         }
         let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || inner.decode_now(signal, protocol, whole))
+        tokio::task::spawn_blocking(move || inner.decode_now(signal, protocol, sent))
             .await
             .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
     }
@@ -531,16 +536,15 @@ impl<H: OtlpHandler> Inner<H> {
         &self,
         signal: OtlpSignal,
         protocol: Protocol,
-        mut whole: Whole,
+        mut sent: Sent,
     ) -> Result<Decoded, Refusal> {
-        whole.unpack()?;
-        let Whole {
-            head,
+        sent.unpack()?;
+        let Sent {
             // Goes after the body, which it is for.
             mut in_flight,
             body: message,
             ..
-        } = whole;
+        } = sent;
         let encoding = protocol.encoding();
         let refused = |e: OtlpDecodeError| match e {
             OtlpDecodeError::TooManyEntries { .. } => {
@@ -557,22 +561,33 @@ impl<H: OtlpHandler> Inner<H> {
         reserve(&mut in_flight, most, BytesKind::ToAllocate)?;
         let export = OtlpExport::decode_counted(signal, encoding, message).map_err(refused)?;
         in_flight.shrink_to(decoded);
-        Ok((head, export, bytes, in_flight))
+        Ok((export, bytes, in_flight))
     }
+}
+
+/// Who sent the request, as an app's own server left it.
+fn left_by_app(extensions: &http::Extensions) -> Option<&OtlpPeer> {
+    let left = extensions.get::<ConnectInfo<OtlpPeer>>();
+    let left = left.map(|ConnectInfo(peer)| peer);
+    left.or_else(|| extensions.get::<OtlpPeer>())
+}
+
+fn addr_of(extensions: &http::Extensions) -> Option<SocketAddr> {
+    if let Some(peer) = left_by_app(extensions) {
+        return peer.addr;
+    }
+    let addr = extensions.get::<ConnectInfo<SocketAddr>>();
+    addr.map(|ConnectInfo(addr)| *addr)
 }
 
 /// Who sent the request, from what its server left in the extensions.
 fn peer_of(extensions: &http::Extensions) -> OtlpPeer {
-    let left = extensions.get::<ConnectInfo<OtlpPeer>>();
-    let left = left.map(|ConnectInfo(peer)| peer);
-    if let Some(peer) = left.or_else(|| extensions.get::<OtlpPeer>()) {
-        return peer.clone();
-    }
-    let addr = extensions.get::<ConnectInfo<SocketAddr>>();
-    OtlpPeer {
-        addr: addr.map(|ConnectInfo(addr)| *addr),
-        certificate: extensions.get::<Arc<PeerCertificate>>().cloned(),
-    }
+    left_by_app(extensions)
+        .cloned()
+        .unwrap_or_else(|| OtlpPeer {
+            addr: addr_of(extensions),
+            certificate: extensions.get::<Arc<PeerCertificate>>().cloned(),
+        })
 }
 
 /// The deadline a gRPC sender set in `grpc-timeout`.

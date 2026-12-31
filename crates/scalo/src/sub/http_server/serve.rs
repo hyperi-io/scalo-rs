@@ -347,15 +347,14 @@ impl OpenRequest {
     /// `response`, holding this request open while it has a body to send. An
     /// accepted `CONNECT` stream outlives its response, so its connection
     /// never counts as idle again.
-    fn follow(self, tunnel: bool, response: axum::response::Response) -> axum::response::Response {
-        if tunnel && response.status().is_success() {
+    fn follow(self, tunnel: bool, response: axum::response::Response) -> hyper::Response<Followed> {
+        let is_tunnel = tunnel && response.status().is_success();
+        if is_tunnel {
             self.activity.open.fetch_add(1, Ordering::AcqRel);
-            return response;
         }
-        if response.body().is_end_stream() {
-            return response;
-        }
-        response.map(|body| axum::body::Body::new(Followed { body, open: self }))
+        let is_open = !(is_tunnel || response.body().is_end_stream());
+        let open = is_open.then_some(self);
+        response.map(|body| Followed { body, open })
     }
 }
 
@@ -422,7 +421,7 @@ impl AsyncWrite for Watched {
 /// A response body whose request is open while the app has more of it to make.
 struct Followed {
     body: axum::body::Body,
-    open: OpenRequest,
+    open: Option<OpenRequest>,
 }
 
 impl hyper::body::Body for Followed {
@@ -433,11 +432,13 @@ impl hyper::body::Body for Followed {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        self.open.resume();
+        if let Some(open) = &mut self.open {
+            open.resume();
+        }
         let frame = Pin::new(&mut self.body).poll_frame(cx);
-        if let Poll::Ready(Some(Ok(_))) = frame {
+        if let (Some(open), Poll::Ready(Some(Ok(_)))) = (&mut self.open, &frame) {
             // The client's to read from here, until it asks for more.
-            self.open.pause();
+            open.pause();
         }
         frame
     }
@@ -757,7 +758,7 @@ mod tests {
             let request = OpenRequest::new(&activity, hyper::Version::HTTP_2);
             let response = request.follow(tunnel, response);
             assert_eq!(open(&activity), held, "{tunnel} {status} {body:?}");
-            let sent = axum::body::to_bytes(response.into_body(), 10).await;
+            let sent = axum::body::to_bytes(axum::body::Body::new(response.into_body()), 10).await;
             assert_eq!(sent.expect("body"), body);
             assert_eq!(open(&activity), after, "{tunnel} {status} {body:?}");
         }

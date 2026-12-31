@@ -305,6 +305,121 @@ async fn a_wrapper_signs_senders_in_for_both_protocols() {
     assert_eq!(callers, [Some(&Caller("a site"))]);
 }
 
+/// A body made to break a decoder is turned down for good by every service. None
+/// reaches a handler, and the memory reserved for it is given back.
+#[cfg(all(feature = "transport-otlp", feature = "transport-http"))]
+#[tokio::test]
+async fn hostile_bodies_are_turned_down_by_every_service() {
+    use std::io::Write as _;
+
+    use http_body_util::BodyExt as _;
+    use scalo::http_server::mount;
+    use scalo::transport::InFlightBudget;
+    use scalo::transport::otlp::{OtlpListenConfig, OtlpService};
+    use tower::ServiceExt as _;
+
+    const MOST: usize = 64 * 1024;
+    let frame = |flag: u8, len: usize, message: &[u8]| -> Vec<u8> {
+        let len = u32::try_from(len).expect("a length").to_be_bytes();
+        [&[flag][..], &len, message].concat()
+    };
+    let whole = |flag, message: &[u8]| frame(flag, message.len(), message);
+    let gzip = |plain: &[u8]| {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(plain).expect("in memory");
+        encoder.finish().expect("in memory")
+    };
+    let garbage = [0xff; 64];
+    // A field that says it is 4 GiB long.
+    let too_long = [0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f];
+    let bomb = gzip(&vec![0; 8 << 20]);
+    // (the case, a gRPC body, an HTTP one where it applies, the coding named)
+    let cases: [(&str, Vec<u8>, Option<&[u8]>, Option<&str>); 11] = [
+        ("no message", Vec::new(), None, None),
+        ("half a prefix", vec![0, 0, 0], None, None),
+        ("a message cut short", frame(0, 100, b"{}"), None, None),
+        (
+            "a length of 4 GiB",
+            frame(0, 0xffff_ffff, b"{}"),
+            None,
+            None,
+        ),
+        ("a flag that isn't one", whole(2, b""), None, None),
+        ("compressed with no coding", whole(1, b"{}"), None, None),
+        ("not protobuf", whole(0, &garbage), Some(&garbage), None),
+        ("a long field", whole(0, &too_long), Some(&too_long), None),
+        ("not gzip", whole(1, &garbage), Some(&garbage), Some("gzip")),
+        ("a bomb", whole(1, &bomb), Some(&bomb), Some("gzip")),
+        (
+            "an unknown coding",
+            whole(1, b"{}"),
+            Some(b"{}"),
+            Some("br"),
+        ),
+    ];
+
+    let store = Arc::new(Store::default());
+    let budget = InFlightBudget::new(1 << 20).expect("a budget");
+    let mut limits = ServiceLimits::default();
+    limits.max_body_bytes = MOST;
+    limits.budget = budget.clone();
+    let config = OtlpListenConfig {
+        max_body_bytes: MOST,
+        max_in_flight_bytes: 1 << 20,
+        ..OtlpListenConfig::default()
+    };
+    let otlp = OtlpService::builder(&config, Arc::clone(&store)).expect("a service");
+    let native = RecordService::native(Arc::clone(&store)).with_limits(limits.clone());
+    let vector = RecordService::vector(Arc::clone(&store)).with_limits(limits);
+    let app = mount(native)
+        .merge(mount(vector))
+        .merge(mount(otlp.budget(budget.clone()).build()));
+
+    for (case, by_grpc, by_http, coding) in &cases {
+        for path in [
+            "/scalo.transport.v1.Transport/Push",
+            "/scalo.transport.v1.Transport/RouteBatch",
+            "/vector.Vector/PushEvents",
+            "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+            "/v1/logs",
+        ] {
+            let is_grpc = path != "/v1/logs";
+            let (media, header, body) = if is_grpc {
+                ("application/grpc", "grpc-encoding", by_grpc.clone())
+            } else if let Some(body) = by_http {
+                ("application/x-protobuf", "content-encoding", body.to_vec())
+            } else {
+                continue;
+            };
+            let mut request = http::Request::post(path)
+                .version(http::Version::HTTP_2)
+                .header("content-type", media);
+            if let Some(coding) = coding {
+                request = request.header(header, *coding);
+            }
+            let request = request.body(axum::body::Body::from(body));
+            let request = request.expect("a request");
+            let answer = app.clone().oneshot(request).await.expect("an answer");
+            let status = answer.status().as_u16();
+            let mut code = answer.headers().get("grpc-status").cloned();
+            let rest = answer.into_body().collect().await.expect("the answer");
+            if let Some(trailers) = rest.trailers() {
+                code = code.or_else(|| trailers.get("grpc-status").cloned());
+            }
+            if is_grpc {
+                let code = code.unwrap_or_else(|| panic!("{case} at {path}: no gRPC status"));
+                // 14 has the sender send it again for ever.
+                assert!(code != "0" && code != "14", "{case} at {path}: {code:?}");
+            } else {
+                assert!((400..500).contains(&status), "{case} at {path}: {status}");
+            }
+            drop(rest);
+            assert_eq!(budget.available(), 1 << 20, "{case} at {path}");
+        }
+    }
+    assert!(store.taken.lock().is_empty() && store.others.lock().is_empty());
+}
+
 /// One port, one certificate and one server for gRPC, Vector, OTLP over gRPC
 /// and HTTP, and a route of the app's own, each with scalo's own sender.
 #[cfg(all(feature = "transport-otlp", feature = "transport-http"))]

@@ -63,6 +63,8 @@ pub struct VectorCompatService {
     pending: AssertUnwindSafe<Option<Arc<PendingRegistry>>>,
     /// The native server's queued-byte budget, when it has one.
     queue_bytes: Option<Arc<QueueBytes>>,
+    #[cfg(feature = "governor")]
+    pressure: AssertUnwindSafe<Option<Arc<crate::governor::UnifiedPressure>>>,
 }
 
 impl VectorCompatService {
@@ -71,12 +73,7 @@ impl VectorCompatService {
     /// Uses the same sender/sequence as the native transport server so
     /// both native and Vector-compat events arrive in the same channel.
     pub fn new(sender: mpsc::Sender<Message<GrpcToken>>, sequence: Arc<AtomicU64>) -> Self {
-        Self {
-            sender,
-            sequence,
-            pending: AssertUnwindSafe(None),
-            queue_bytes: None,
-        }
+        Self::with_hold(sender, sequence, None)
     }
 
     /// Like [`new`](Self::new), holding responses in the native server's
@@ -91,12 +88,24 @@ impl VectorCompatService {
             sequence,
             pending: AssertUnwindSafe(pending),
             queue_bytes: None,
+            #[cfg(feature = "governor")]
+            pressure: AssertUnwindSafe(None),
         }
     }
 
     /// Count queued payload bytes against the native server's budget.
     pub(crate) fn with_queue_bytes(mut self, queue_bytes: Arc<QueueBytes>) -> Self {
         self.queue_bytes = Some(queue_bytes);
+        self
+    }
+
+    /// Refuse pushes while `pressure` holds intake.
+    #[cfg(feature = "governor")]
+    pub(crate) fn with_pressure(
+        mut self,
+        pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+    ) -> Self {
+        self.pressure = AssertUnwindSafe(pressure);
         self
     }
 
@@ -250,13 +259,7 @@ impl vector::vector_server::Vector for VectorCompatService {
     ) -> Result<Response<vector::PushEventsResponse>, Status> {
         // Shed before doing any work while the server's governor holds intake.
         #[cfg(feature = "governor")]
-        crate::transport::grpc::shed_if_held(
-            request
-                .extensions()
-                .get::<crate::transport::grpc::InboundGate>()
-                .map(|gate| &gate.0),
-            self.pending.as_deref(),
-        )?;
+        crate::transport::grpc::shed_if_held(self.pressure.as_ref(), self.pending.as_deref())?;
 
         let deadline = sender_deadline(request.metadata());
         let events = request.into_inner().events;
