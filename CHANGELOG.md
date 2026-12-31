@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.5](https://github.com/hyperi-io/scalo-rs/compare/v2.15.4...v2.15.5) (2026-12-31)
+
+### Bug Fixes
+
+* serve HTTP, gRPC and OTLP through one server ([594e18e](https://github.com/hyperi-io/scalo-rs/commit/594e18ec433884da2b41dea03aba05a191104e76))
+
 ## [2.15.4](https://github.com/hyperi-io/scalo-rs/compare/v2.15.3...v2.15.4) (2026-12-31)
 
 ### Bug Fixes
