@@ -42,7 +42,7 @@ NOT mounted here, whatever the feature set: `/metrics`, `/metrics/manifest`,
 `/scaling/pressure`, `/memory/pressure`. Those belong to the metrics server --
 see [../core-pillars/metrics.md](../core-pillars/metrics.md).
 
-Two `HttpServerConfig` fields parse and do nothing, and are `#[deprecated]` until removal at GA. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive because axum's `serve()` has no such setting. `enable_http2: false` serves HTTP/1 only.
+`HttpServerConfig::enable_metrics_endpoint` parses and does nothing until removal at GA. `enable_http2: false` serves HTTP/1 only.
 
 ---
 
@@ -123,7 +123,8 @@ http_server:
   request_timeout_ms: 30000
   max_connections: 10000          # in-flight requests, excess requests queue
   max_open_connections: 10000     # open sockets, excess closed at accept, 0 none
-  header_read_timeout_ms: 30000   # HTTP/1: time to send a request's headers. Any connection: time to sit idle. 0 none
+  header_read_timeout_ms: 30000   # HTTP/1: time to finish a request's headers. 0 none, and no idle limit
+  keep_alive_timeout_ms: 75000    # time to sit with no request, or with a client that reads nothing
   max_body_bytes: 16777216        # 413 past this, 0 turns the cap off
   enable_health_endpoints: true
   enable_config_endpoint: false   # opt-in -- exposes redacted /config
@@ -132,7 +133,21 @@ http_server:
 
 `max_body_bytes` applies to every route, so a handler that takes the body through a custom extractor or streams it is capped too. A declared `Content-Length` over the limit is answered 413 before the handler runs. A `tls` section turns on TLS, see [TLS](#tls).
 
-A connection over `max_open_connections` is closed at accept (after the handshake with TLS) and counted in `http_server_connections_closed_total{server, reason="over_limit"}`. With TLS, up to as many again may be mid-handshake, and one past that counts `reason="handshakes_over_limit"`. An HTTP/1 client that hasn't sent its headers within `header_read_timeout_ms`, the next request's on a kept-alive connection included, is closed, and so is an HTTP/2 connection with no request open for that long.
+A connection over `max_open_connections` is closed at accept and counted in `http_server_connections_closed_total{server, reason="over_limit"}`. A connection in its TLS handshake counts towards the limit. A drain past `shutdown_timeout_ms` cuts the connections left. An HTTP/1 client has `header_read_timeout_ms` to finish a request's headers from their first byte, and can take up to twice that. A connection with no request open closes after `keep_alive_timeout_ms`, and so does one whose client has stopped reading its answer. Keep it longer than the idle time of a load balancer in front (60 s on most), or the balancer can send a request as the server closes. A longer `header_read_timeout_ms` takes its place.
+
+`.connections(..)` changes what the config has no key for:
+
+```rust
+use scalo::http_server::HttpServer;
+
+let server = HttpServer::bind("0.0.0.0:8080").connections(|c| {
+    c.nodelay = false;
+    // Asked before any TLS handshake.
+    c.admit(|address| address.ip().is_loopback());
+});
+```
+
+A connection `admit` turns away counts `reason="not_admitted"`. With client certificates on, each request's extensions have the client's as an `Arc<PeerCertificate>` ([tls.md](tls.md)).
 
 ---
 
@@ -145,6 +160,7 @@ The three `serve` methods differ in what stops the server: a signal, a future or
 | `HttpServer::new(config)` | Build from explicit config |
 | `HttpServer::bind(addr)` | Build with just a bind address |
 | `.with_tls(ServerTls)` | Terminate TLS with a loaded `ServerTls` (`tls` feature) |
+| `.connections(change)` | Change the `Connections` the config gives |
 | `.serve(app)` | Run until SIGTERM or Ctrl-C, merging probe and config routes |
 | `.serve_with_shutdown(app, shutdown)` | Run until the shutdown future resolves |
 | `.serve_with_handle(app)` | Returns (`ShutdownHandle`, `ServerFuture`) |

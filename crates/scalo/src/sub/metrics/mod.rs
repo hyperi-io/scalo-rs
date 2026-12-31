@@ -1743,15 +1743,20 @@ async fn run_axum_server(
     app: axum::Router,
     shutdown_rx: oneshot::Receiver<()>,
 ) {
-    let limits = crate::http_server::serve::Limits {
-        max_open_connections: MAX_CONNECTIONS,
-        header_read_timeout: Some(REQUEST_READ_TIMEOUT),
-        http2: true,
+    let server = crate::http_server::listen::Bound {
+        listener,
+        #[cfg(feature = "tls")]
+        tls: None,
+        connections: crate::http_server::Connections::new(
+            MAX_CONNECTIONS,
+            Some(REQUEST_READ_TIMEOUT),
+        ),
+        server: "metrics",
     };
-    crate::http_server::serve::serve(listener, app, limits, "metrics", async move {
+    let shutdown = async move {
         let _ = shutdown_rx.await;
-    })
-    .await;
+    };
+    server.accept(app, shutdown).await.finished().await;
 }
 
 /// Standard latency histogram buckets.

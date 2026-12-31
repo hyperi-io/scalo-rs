@@ -1152,42 +1152,21 @@ async fn serve_receiver(
     let bound = listener.local_addr().map_err(|e| {
         TransportError::Connection(format!("failed to read bound address for {addr}: {e}"))
     })?;
-    let limits = crate::http_server::serve::Limits {
-        max_open_connections: config.max_connections,
-        header_read_timeout: (config.header_read_timeout_ms > 0)
-            .then(|| std::time::Duration::from_millis(config.header_read_timeout_ms)),
-        http2: true,
+    let server = crate::http_server::listen::Bound {
+        listener,
+        tls,
+        connections: crate::http_server::Connections::new(
+            config.max_connections,
+            crate::http_server::listen::limit(config.header_read_timeout_ms),
+        ),
+        server: "transport",
     };
-    let stopped = async move {
-        shutdown.await.ok();
-    };
-    let handle = match tls {
-        Some(tls) => {
-            let max = config.max_connections;
-            let listener =
-                crate::http_server::TlsListener::serving(listener, tls, max, "transport").map_err(
-                    |e| TransportError::Connection(format!("TLS listener on {addr}: {e}")),
-                )?;
-            tokio::spawn(drive_receiver(listener, app, limits, stopped))
-        }
-        None => tokio::spawn(drive_receiver(listener, app, limits, stopped)),
-    };
+    let handle = tokio::spawn(async move {
+        let draining = server.accept(app, async { drop(shutdown.await) }).await;
+        draining.finished().await;
+        Ok(())
+    });
     Ok((bound, handle))
-}
-
-#[cfg(feature = "http-server")]
-async fn drive_receiver<L>(
-    listener: L,
-    app: axum::Router,
-    limits: crate::http_server::serve::Limits,
-    stopped: impl std::future::Future<Output = ()>,
-) -> std::io::Result<()>
-where
-    L: axum::serve::Listener,
-    L::Addr: Clone + Send + Sync + 'static,
-{
-    crate::http_server::serve::serve(listener, app, limits, "transport", stopped).await;
-    Ok(())
 }
 
 /// The capture `recv_key_param` names, which must be a `{name}` or `{*name}`

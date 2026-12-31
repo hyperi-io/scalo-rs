@@ -52,7 +52,9 @@ pub(super) const CODINGS: &str = if cfg!(feature = "compression") {
 /// [`OtlpReceiver`](super::OtlpReceiver) fills it in. An app that mounts an
 /// [`OtlpService`] behind its own TLS puts one in the request's extensions, as
 /// tonic's `Connected::ConnectInfo` or from a layer, and without one the
-/// address comes from axum's `ConnectInfo<SocketAddr>`.
+/// address comes from axum's `ConnectInfo<SocketAddr>` and the certificate from
+/// an `Arc<PeerCertificate>`, which [`HttpServer`](crate::http_server::HttpServer)
+/// puts there.
 #[derive(Debug, Clone, Default)]
 pub struct OtlpPeer {
     /// The address the connection came from.
@@ -612,7 +614,7 @@ fn peer_of(extensions: &mut http::Extensions) -> OtlpPeer {
         addr: extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(addr)| *addr),
-        certificate: None,
+        certificate: extensions.get::<Arc<PeerCertificate>>().cloned(),
     })
 }
 

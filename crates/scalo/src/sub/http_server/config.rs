@@ -11,6 +11,8 @@
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+use super::Connections;
+use super::listen::limit;
 use crate::tls_config::Removed;
 
 /// HTTP server configuration.
@@ -28,8 +30,9 @@ pub struct HttpServerConfig {
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
 
-    /// Keep-alive timeout in ms (default 75 s), parsed but not read because
-    /// axum 0.8's `serve()` exposes no keep-alive setting.
+    /// How long a connection stays open with no request, in ms. Default 75 s,
+    /// past the 60 s after which most load balancers drop theirs. A longer
+    /// `header_read_timeout_ms` is used in its place, and 0 there sets no limit.
     #[serde(default = "default_keep_alive_timeout_ms")]
     pub keep_alive_timeout_ms: u64,
 
@@ -40,15 +43,14 @@ pub struct HttpServerConfig {
 
     /// Most connections held open at once. Default 10,000, `0` for no limit.
     /// A connection over the cap is closed at accept and counted in
-    /// `http_server_connections_closed_total{reason="over_limit"}`. With TLS,
-    /// as many again may be mid-handshake.
+    /// `http_server_connections_closed_total{reason="over_limit"}`. One in its
+    /// TLS handshake counts.
     #[serde(default = "default_max_connections")]
     pub max_open_connections: usize,
 
-    /// How long a client has to send a request's headers, in ms, the next
-    /// request's on a kept-alive connection included, and how long an HTTP/2
-    /// connection may have no request open. Default 30 s. Past it the
-    /// connection closes. `0` sets none.
+    /// How long an HTTP/1 client has to finish a request's headers, in ms from
+    /// their first byte. Default 30 s. Past it the connection closes. `0` sets
+    /// none, and no idle limit either.
     #[serde(default = "default_header_read_timeout_ms")]
     pub header_read_timeout_ms: u64,
 
@@ -174,10 +176,19 @@ impl HttpServerConfig {
     }
 
     /// Get keep-alive timeout as Duration.
-    #[deprecated(note = "has no effect; removed at GA")]
     #[must_use]
     pub fn keep_alive_timeout(&self) -> Duration {
         Duration::from_millis(self.keep_alive_timeout_ms)
+    }
+
+    /// What the config says of connections. The idle limit is never shorter
+    /// than the header limit, which used to be both.
+    pub(super) fn connections(&self) -> Connections {
+        let headers = limit(self.header_read_timeout_ms);
+        let mut connections = Connections::new(self.max_open_connections, headers);
+        connections.idle = headers.map(|headers| headers.max(self.keep_alive_timeout()));
+        connections.http2 = self.enable_http2;
+        connections
     }
 
     /// The header read timeout as a Duration.
@@ -327,11 +338,32 @@ mod tests {
         assert_eq!(config.shutdown_timeout(), Duration::from_secs(30));
     }
 
-    /// The two deprecated keys still parse from YAML, so existing files keep loading.
+    /// The idle limit is the keep-alive one, never under the header limit, and
+    /// a config that sets no header limit has neither.
+    #[test]
+    fn a_connection_idles_for_the_longer_of_the_two_limits() {
+        for (headers_ms, keep_alive_ms, headers, idle) in [
+            (30_000, 75_000, Some(30), Some(75)),
+            (120_000, 75_000, Some(120), Some(120)),
+            (30_000, 0, Some(30), Some(30)),
+            (0, 75_000, None, None),
+        ] {
+            let config = HttpServerConfig {
+                header_read_timeout_ms: headers_ms,
+                keep_alive_timeout_ms: keep_alive_ms,
+                ..HttpServerConfig::default()
+            };
+            let connections = config.connections();
+            assert_eq!(connections.headers, headers.map(Duration::from_secs));
+            assert_eq!(connections.idle, idle.map(Duration::from_secs));
+        }
+    }
+
+    /// The deprecated key still parses from YAML, so existing files keep loading.
     #[allow(deprecated, reason = "a deprecated name is still accepted")]
     #[cfg(feature = "yaml")]
     #[test]
-    fn the_deprecated_keys_still_parse() {
+    fn the_deprecated_key_still_parses() {
         let cases = [
             ("bind_address: 0.0.0.0:80\n", 75_000, false),
             (

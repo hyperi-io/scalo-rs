@@ -10,7 +10,7 @@
 
 #[cfg(any(
     feature = "metrics",
-    all(feature = "http-server", feature = "tls"),
+    feature = "http-server",
     feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(any(
     feature = "metrics",
-    all(feature = "http-server", feature = "tls"),
+    feature = "http-server",
     feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
@@ -37,7 +37,7 @@ use std::time::Duration;
 
 #[cfg(any(
     feature = "metrics",
-    all(feature = "http-server", feature = "tls"),
+    feature = "http-server",
     feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
@@ -46,7 +46,7 @@ const PAUSE: Duration = Duration::from_secs(1);
 
 #[cfg(any(
     feature = "metrics",
-    all(feature = "http-server", feature = "tls"),
+    feature = "http-server",
     feature = "transport-grpc",
     feature = "transport-syslog"
 ))]
@@ -63,7 +63,11 @@ pub(crate) fn pause_for(kind: io::ErrorKind) -> Option<Duration> {
 }
 
 /// Log a failed accept on `listener` and back off unless it was the client's.
-#[cfg(any(feature = "metrics", feature = "transport-syslog"))]
+#[cfg(any(
+    feature = "metrics",
+    feature = "http-server",
+    feature = "transport-syslog"
+))]
 pub(crate) async fn pause_after_error(listener: &'static str, e: &io::Error) {
     let Some(pause) = pause_for(e.kind()) else {
         return;
@@ -155,7 +159,7 @@ mod tests {
 
     #[cfg(any(
         feature = "metrics",
-        all(feature = "http-server", feature = "tls"),
+        feature = "http-server",
         feature = "transport-grpc",
         feature = "transport-syslog"
     ))]
@@ -175,7 +179,7 @@ mod tests {
 
     #[cfg(any(
         feature = "metrics",
-        all(feature = "http-server", feature = "tls"),
+        feature = "http-server",
         feature = "transport-grpc",
         feature = "transport-syslog"
     ))]

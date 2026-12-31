@@ -14,15 +14,15 @@ use std::time::Duration;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 
 use super::super::OFF_WORKER_BYTES;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpExport, OtlpSignal};
 use super::records::{has_records, log_records, records_cost};
 use super::service::{OtlpAnswer, OtlpHandler, OtlpRequest, OtlpService};
-use crate::http_server::TlsListener;
-use crate::http_server::serve::{Limits, serve};
+use crate::http_server::Connections;
+use crate::http_server::listen::{Bound, limit};
 use crate::tls::{ServerTls, ServerTlsOptions};
 use crate::transport::ack::{AckControl, AcknowledgementsConfig, AcknowledgingReceiver};
 use crate::transport::core::{Lifecycle, Meter};
@@ -58,34 +58,6 @@ impl CommitToken for OtlpToken {}
 impl std::fmt::Display for OtlpToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "otlp:{}", self.seq)
-    }
-}
-
-/// A listener that says when it has gone, and its address with it.
-struct Noted<L> {
-    listener: L,
-    _gone: DropGuard,
-}
-
-impl<L> Noted<L> {
-    fn new(listener: L, gone: &CancellationToken) -> Self {
-        Self {
-            listener,
-            _gone: gone.clone().drop_guard(),
-        }
-    }
-}
-
-impl<L: axum::serve::Listener> axum::serve::Listener for Noted<L> {
-    type Io = L::Io;
-    type Addr = L::Addr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        self.listener.accept().await
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.listener.local_addr()
     }
 }
 
@@ -354,31 +326,24 @@ impl OtlpReceiverBuilder<'_> {
             .await
             .map_err(cannot_bind)?;
         let local_addr = listener.local_addr().map_err(cannot_bind)?;
-        let limits = Limits {
-            max_open_connections: config.max_connections,
-            header_read_timeout: (config.header_read_timeout_ms > 0)
-                .then(|| Duration::from_millis(config.header_read_timeout_ms)),
-            http2: true,
+        let has_tls = tls.is_some();
+        let server = Bound {
+            listener,
+            tls,
+            connections: Connections::new(
+                config.max_connections,
+                limit(config.header_read_timeout_ms),
+            ),
+            server: "otlp",
         };
         let listener_gone = CancellationToken::new();
+        let gone = listener_gone.clone().drop_guard();
         let (shutdown, stopped) = oneshot::channel::<()>();
-        let stopped = async move {
-            stopped.await.ok();
-        };
-        let has_tls = tls.is_some();
-        let task = match tls {
-            None => {
-                let listener = Noted::new(listener, &listener_gone);
-                tokio::spawn(serve(listener, router, limits, "otlp", stopped))
-            }
-            Some(tls) => {
-                let max = config.max_connections;
-                let listener =
-                    TlsListener::serving(listener, tls, max, "otlp").map_err(cannot_bind)?;
-                let listener = Noted::new(listener, &listener_gone);
-                tokio::spawn(serve(listener, router, limits, "otlp", stopped))
-            }
-        }
+        let task = tokio::spawn(async move {
+            let draining = server.accept(router, async { drop(stopped.await) }).await;
+            drop(gone);
+            draining.finished().await;
+        })
         .abort_handle();
         // Nothing from here on fails, so a start tried again adds no source twice.
         #[cfg(feature = "governor")]

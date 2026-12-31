@@ -145,7 +145,7 @@ auth = [
     "reqwest/query",
     "reqwest/form",
 ]
-http-server = ["axum", "tower", "tower-http", "tokio", "tracing", "base64", "dep:aws-lc-rs", "dep:hyper", "hyper/http1", "hyper/server", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/service"]
+http-server = ["axum", "tower", "tower-http", "tokio", "tokio-util", "tracing", "base64", "dep:aws-lc-rs", "dep:hyper", "hyper/http1", "hyper/server", "dep:hyper-util", "hyper-util/server-auto", "hyper-util/service"]
 
 # The zstd, LZ4 and gzip engines behind scalo::compression, and tonic's gzip and zstd: docs/compression.md
 compression = ["zstd", "lz4_flex", "dep:flate2", "tonic?/gzip", "tonic?/zstd"]

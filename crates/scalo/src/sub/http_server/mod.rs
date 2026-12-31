@@ -45,13 +45,15 @@
 mod config;
 mod error;
 pub mod inbound;
-pub(crate) mod serve;
+pub(crate) mod listen;
+mod serve;
 mod server;
 #[cfg(feature = "tls")]
 mod tls;
 
 pub use config::HttpServerConfig;
 pub use error::HttpServerError;
+pub use listen::Connections;
 pub use server::HttpServer;
 #[cfg(feature = "tls")]
 pub use tls::TlsListener;
