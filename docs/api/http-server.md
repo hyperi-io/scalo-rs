@@ -121,7 +121,7 @@ HttpServer::new(config.http_server).with_tls(tls).serve(app).await?;
 http_server:
   bind_address: "0.0.0.0:8080"
   request_timeout_ms: 30000
-  max_connections: 10000          # the app's requests at once, excess requests queue
+  max_connections: 10000          # the app's requests at once, excess requests queue, 0 rejected at startup
   max_open_connections: 10000     # open sockets, excess closed at accept, 0 none
   header_read_timeout_ms: 30000   # HTTP/1: time to finish a request's headers. 0 none, and no idle limit
   keep_alive_timeout_ms: 75000    # time to sit with no request, or with a client that reads nothing
