@@ -8,7 +8,8 @@
 
 //! The folder is anyone's to write, so nothing in it is believed before a key of
 //! the site signed for it. A file is copied once to this side's disk and checked
-//! there, and its records come from that copy. The folder is never written.
+//! there, and its records come from that copy. Nothing is written to the folder, and
+//! files go from it only with `delete_finished`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
@@ -21,6 +22,7 @@ use rustix::fs::{CWD, Mode, OFlags, openat};
 use sha2::{Digest as _, Sha384};
 use uuid::Uuid;
 
+use super::clear::{Leaving, check_deletes};
 use super::format::{Flaw, Hash, List, Manifest, Name, Part, read_line};
 use super::keys::SiteKeys;
 use super::ledger::{HIGHEST, Heard, Ledger, Standing};
@@ -39,6 +41,9 @@ const MOST_ENVELOPE_BYTES: usize = 64 * 1024;
 /// Files of one start of a site taken from one look at the folder.
 const MOST_FROM_ONE: usize = 64;
 
+/// The same where finished ones are deleted, which a folder can have many of.
+const MOST_DELETED: usize = 512;
+
 /// Names of starts nobody has signed for yet, tried from one look.
 const MOST_UNKNOWN: usize = 1024;
 
@@ -46,7 +51,7 @@ const MOST_UNKNOWN: usize = 1024;
 const MOST_TROUBLED: usize = 1024;
 
 /// Waits before a file that failed is tried again. One that changes goes sooner.
-const AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(10));
+pub(super) const AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(10));
 
 /// The same for a file with no room here, which nothing done to it can change.
 const ROOM_AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(1));
@@ -131,13 +136,14 @@ pub(super) struct Settings {
     pub(super) quiet: Duration,
     pub(super) max_open_files: usize,
     pub(super) max_record_bytes: usize,
+    pub(super) delete_finished: bool,
 }
 
 /// One start of a site's sender.
 pub(super) type Origin = (String, Uuid);
 
 /// A file as it was when it failed, so a change shows.
-type Stamp = [Option<(u64, i64, i64, u64)>; 2];
+pub(super) type Stamp = [Option<(u64, i64, i64, u64)>; 2];
 
 #[derive(Debug, Clone, Copy)]
 struct Trouble {
@@ -154,6 +160,7 @@ struct Start {
     trouble: BTreeMap<(bool, u64), Trouble>,
     /// Finished files whose manifest is the one that was read.
     compared: BTreeMap<u64, Stamp>,
+    leaving: Leaving,
     /// The count of missing files last logged.
     logged: u64,
     /// The highest file that failed since the mark last started over, so the
@@ -171,14 +178,15 @@ struct Turn {
 }
 
 impl Turn {
-    fn add(&mut self, file: (bool, u64), mark: Option<(bool, u64)>) {
+    /// Add `file`, of which the `most` lowest stay.
+    fn add(&mut self, file: (bool, u64), mark: Option<(bool, u64)>, most: usize) {
         let is_before = mark.is_some_and(|mark| file <= mark);
         let into = if is_before {
             &mut self.before
         } else {
             &mut self.after
         };
-        keep_lowest(into, file, MOST_FROM_ONE);
+        keep_lowest(into, file, most);
     }
 
     /// Whether the mark has gone past every file, so it starts over.
@@ -270,6 +278,13 @@ impl Reader {
         sync_to_root(&state, sync_dir).map_err(disk)?;
         let lock = lock_dir(&state).map_err(disk)?;
         let lock = lock.ok_or_else(|| fail("another reader has this directory".into()))?;
+        if settings.delete_finished {
+            check_deletes(&settings.folder).map_err(|e| {
+                let folder = settings.folder.display();
+                let why = format!("delete_finished: files can't be deleted from {folder}: {e}");
+                TransportError::Config(format!("signed_files.listen.{why}"))
+            })?;
+        }
         let mut starts = BTreeMap::new();
         for entry in fs::read_dir(&state).map_err(disk)? {
             let name = entry.map_err(disk)?.file_name();
@@ -310,6 +325,12 @@ impl Reader {
             }
         }
         let folder = &self.settings.folder;
+        let most = if self.settings.delete_finished {
+            MOST_DELETED
+        } else {
+            MOST_FROM_ONE
+        };
+        let mut left: BTreeMap<Origin, BTreeSet<u64>> = BTreeMap::new();
         // Files to read, and finished ones to compare.
         let mut found: BTreeMap<&Origin, [Turn; 2]> = BTreeMap::new();
         let mut unknown = BTreeSet::new();
@@ -347,12 +368,15 @@ impl Reader {
             if trouble.is_some_and(|trouble| trouble.state == SignedFileState::NoRoom) {
                 short.insert((origin.clone(), name.number));
             }
+            if file.0 && start.leaving.has(name.number) {
+                left.entry(origin.clone()).or_default().insert(name.number);
+            }
             if start.wants(folder, &name, now) {
                 let [new, done] = found.entry(origin).or_default();
                 if start.is_finished(&name) {
-                    done.add(file, start.seen);
+                    done.add(file, start.seen, most);
                 } else {
-                    new.add(file, start.failed);
+                    new.add(file, start.failed, MOST_FROM_ONE);
                     if name.part == Part::Manifest {
                         waiting.insert(name.site);
                     }
@@ -365,7 +389,7 @@ impl Reader {
             marks.push((origin.clone(), new.is_past_all(), done.is_past_all()));
             let (site, generation) = origin;
             let files = by_turns(new.into_files(), done.into_files());
-            let files = files.take(MOST_FROM_ONE).enumerate();
+            let files = files.take(most).enumerate();
             queue.extend(files.map(|(turn, (is_manifest, number))| {
                 let name = Name {
                     site: site.clone(),
@@ -405,6 +429,11 @@ impl Reader {
         }
         self.short = short;
         self.waiting = waiting;
+        for (origin, start) in &mut self.starts {
+            start
+                .leaving
+                .keep(left.get(origin).unwrap_or(&BTreeSet::new()));
+        }
         for (origin, is_past_new, is_past_done) in marks {
             if let Some(start) = self.starts.get_mut(&origin) {
                 start.failed = start.failed.filter(|_| !is_past_new);
@@ -461,6 +490,11 @@ impl Reader {
         !self.short.is_empty()
     }
 
+    /// Whether a finished file can't be deleted.
+    pub(super) fn has_undeleted(&self) -> bool {
+        self.starts.values().any(|start| start.leaving.has_failed())
+    }
+
     /// Whether files are out, whose copies here go once they are read.
     fn has_copies(&self) -> bool {
         self.starts.values().any(|start| !start.in_hand.is_empty())
@@ -513,6 +547,9 @@ impl Reader {
                 start.compared.insert(number, stamp);
                 start.seen = start.seen.max(Some((true, number)));
                 start.trouble.remove(&(true, number));
+                if self.settings.delete_finished {
+                    self.clear(name, origin, manifest.bytes, stamp);
+                }
                 return Ok(None);
             }
             _ if !has_place => return Ok(None),
@@ -551,6 +588,16 @@ impl Reader {
             records: manifest.records,
             lines,
         }))
+    }
+
+    /// Delete a finished file whose manifest was just read, as it was at `read`.
+    fn clear(&mut self, name: &Name, origin: &Origin, bytes: u64, read: Stamp) {
+        let Settings { folder, settle, .. } = &self.settings;
+        if let Some(start) = self.starts.get_mut(origin)
+            && start.leaving.clear(folder, name, bytes, read, *settle)
+        {
+            start.compared.remove(&name.number);
+        }
     }
 
     /// Failed files remembered, over every start.
@@ -874,6 +921,7 @@ impl Start {
             in_hand: BTreeSet::new(),
             trouble: BTreeMap::new(),
             compared: BTreeMap::new(),
+            leaving: Leaving::default(),
             logged: 0,
             failed: None,
             seen: None,
@@ -887,6 +935,7 @@ impl Start {
             self.in_hand.contains(&name.number)
                 || (self.compared.get(&name.number))
                     .is_some_and(|compared| *compared == stamp(folder, name))
+                    && !self.leaving.is_due(name.number, now)
         } else {
             let heard = self.ledger.list();
             heard.is_some_and(|heard| heard.count >= name.number)
@@ -1071,7 +1120,7 @@ fn open_file(folder: &Path, name: &Name) -> io::Result<File> {
 }
 
 /// The size, time and inode of `name`, and of a manifest's data.
-fn stamp(folder: &Path, name: &Name) -> Stamp {
+pub(super) fn stamp(folder: &Path, name: &Name) -> Stamp {
     let data = (name.part == Part::Manifest).then_some(Part::Data);
     [Some(name.part), data].map(|part| {
         let part = part?;

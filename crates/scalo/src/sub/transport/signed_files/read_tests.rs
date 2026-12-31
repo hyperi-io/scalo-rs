@@ -27,7 +27,7 @@ use super::reader::{Checked, Reader, SITE_HEADER, Settings, SignedFileState};
 use super::receive::{SignedFileReceiver, SignedFileToken};
 use super::tests::block;
 use crate::transport::ack::AcknowledgementsConfig;
-use crate::transport::error::TransportError;
+use crate::transport::error::{TransportError, TransportResult};
 #[cfg(feature = "expression")]
 use crate::transport::filter::{FilterAction, FilterRule};
 use crate::transport::finalizer::DeliveryStatus;
@@ -35,29 +35,29 @@ use crate::transport::traits::{TransportBase as _, TransportReceiver as _};
 use crate::transport::work_batch::WorkBatch;
 
 /// Long enough that nothing is missing yet, and no wait at all.
-const LONG: Duration = Duration::from_hours(1);
-const NONE: Duration = Duration::ZERO;
+pub(super) const LONG: Duration = Duration::from_hours(1);
+pub(super) const NONE: Duration = Duration::ZERO;
 
 /// Senders of some sites, a folder their files are copied to by hand, and a
 /// reader's directory.
-struct Link {
+pub(super) struct Link {
     dir: tempfile::TempDir,
     sites: BTreeMap<&'static str, (String, String)>,
 }
 
 impl Link {
-    fn new(sites: &[&'static str]) -> Self {
+    pub(super) fn new(sites: &[&'static str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("in")).unwrap();
         let sites = sites.iter().map(|site| (*site, pair())).collect();
         Self { dir, sites }
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
-    fn sender(&self, site: &str) -> Outbox {
+    pub(super) fn sender(&self, site: &str) -> Outbox {
         self.sender_in(site, site)
     }
 
@@ -75,7 +75,7 @@ impl Link {
     }
 
     /// Copy the files of `dir` that `is_copied` says into the folder.
-    fn copy(&self, dir: &str, is_copied: impl Fn(&Name) -> bool) {
+    pub(super) fn copy(&self, dir: &str, is_copied: impl Fn(&Name) -> bool) {
         let outbox = self.path(dir).join("outbox");
         for name in names(&outbox)
             .unwrap()
@@ -90,7 +90,7 @@ impl Link {
     }
 
     /// The path in the folder of a part of a site's file.
-    fn arrived(&self, site: &str, number: u64, part: Part) -> PathBuf {
+    pub(super) fn arrived(&self, site: &str, number: u64, part: Part) -> PathBuf {
         let there = names(&self.path(site).join("outbox")).unwrap();
         let mut there = there.iter();
         let name = there.find(|name| name.number == number && name.part == part);
@@ -109,25 +109,40 @@ impl Link {
         fs::write(&path, manifest.seal(&key).unwrap()).unwrap();
     }
 
-    fn reader(&self, settle: Duration) -> Reader {
+    pub(super) fn reader(&self, settle: Duration) -> Reader {
         self.reader_with(settle, LONG, 4)
     }
 
-    fn reader_with(&self, settle: Duration, quiet: Duration, max_open_files: usize) -> Reader {
-        let settings = Settings {
+    pub(super) fn reader_with(
+        &self,
+        settle: Duration,
+        quiet: Duration,
+        max_open_files: usize,
+    ) -> Reader {
+        let mut settings = self.settings(settle);
+        (settings.quiet, settings.max_open_files) = (quiet, max_open_files);
+        self.open(settings).unwrap()
+    }
+
+    pub(super) fn settings(&self, settle: Duration) -> Settings {
+        Settings {
             folder: self.path("in"),
             state_path: self.path("state"),
             settle,
-            quiet,
-            max_open_files,
+            quiet: LONG,
+            max_open_files: 4,
             max_record_bytes: 4096,
-        };
-        let keys = self.sites.iter();
-        let keys = keys.map(|(site, (_, public))| (*site, public.as_bytes()));
-        Reader::open(settings, SiteKeys::from_pem(keys).unwrap()).unwrap()
+            delete_finished: false,
+        }
     }
 
-    fn config(&self) -> SignedFilesListenConfig {
+    pub(super) fn open(&self, settings: Settings) -> TransportResult<Reader> {
+        let keys = self.sites.iter();
+        let keys = keys.map(|(site, (_, public))| (*site, public.as_bytes()));
+        Reader::open(settings, SiteKeys::from_pem(keys).unwrap())
+    }
+
+    pub(super) fn config(&self) -> SignedFilesListenConfig {
         let mut config = SignedFilesListenConfig {
             path: self.path("in"),
             state_path: self.path("state"),
@@ -145,7 +160,7 @@ impl Link {
     }
 }
 
-fn payloads(mut checked: Checked) -> Vec<Bytes> {
+pub(super) fn payloads(mut checked: Checked) -> Vec<Bytes> {
     let mut payloads = Vec::new();
     while let Some((record, _)) = checked.lines.next().unwrap() {
         payloads.push(record.payload);
@@ -154,27 +169,30 @@ fn payloads(mut checked: Checked) -> Vec<Bytes> {
 }
 
 /// What one look at the folder gives out.
-fn look(reader: &mut Reader) -> Vec<Checked> {
+pub(super) fn look(reader: &mut Reader) -> Vec<Checked> {
     reader.scan().unwrap();
     std::iter::from_fn(|| reader.next().unwrap()).collect()
 }
 
-fn numbers(given: &[Checked]) -> Vec<u64> {
+pub(super) fn numbers(given: &[Checked]) -> Vec<u64> {
     let mut numbers: Vec<u64> = given.iter().map(|checked| checked.number).collect();
     numbers.sort_unstable();
     numbers
 }
 
-fn finish(reader: &mut Reader, checked: Checked) {
+pub(super) fn finish(reader: &mut Reader, checked: Checked) {
     let file = (checked.origin, checked.number);
     reader.finish(&file, checked.sha384).unwrap();
 }
 
-/// Read and finish all there is.
-fn drain(reader: &mut Reader) {
-    for checked in look(reader) {
+/// Read and finish all there is, and give the numbers.
+pub(super) fn drain(reader: &mut Reader) -> Vec<u64> {
+    let given = look(reader);
+    let read = numbers(&given);
+    for checked in given {
         finish(reader, checked);
     }
+    read
 }
 
 fn states(reader: &Reader) -> Vec<(u64, u64, SignedFileState)> {
@@ -182,7 +200,7 @@ fn states(reader: &Reader) -> Vec<(u64, u64, SignedFileState)> {
     gaps.map(|gap| (gap.first, gap.last, gap.state)).collect()
 }
 
-fn change(file: &Path, change: impl FnOnce(&mut Vec<u8>)) {
+pub(super) fn change(file: &Path, change: impl FnOnce(&mut Vec<u8>)) {
     let mut bytes = fs::read(file).unwrap();
     change(&mut bytes);
     fs::write(file, bytes).unwrap();
@@ -645,7 +663,7 @@ fn forged_files_of_a_start_hold_up_no_signed_one() {
 /// A site whose sender went back to an old copy of its state after its second
 /// file, and signed another. The reader has finished the first of the two, or has
 /// it in hand.
-fn used_again(is_finished: bool) -> (Link, Reader) {
+pub(super) fn used_again(is_finished: bool) -> (Link, Reader) {
     let link = Link::new(&["a"]);
     let mut sender = link.sender("a");
     sender.put(&block("x")).unwrap();

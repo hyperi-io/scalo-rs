@@ -9,6 +9,9 @@
 //! Records as numbered, signed files, for a link that only takes files one way:
 //! a data diode, removable media, a copy job.
 
+mod clear;
+#[cfg(test)]
+mod clear_tests;
 mod config;
 mod format;
 #[cfg(fuzzing)]

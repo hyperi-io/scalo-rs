@@ -372,7 +372,8 @@ struct Task {
     reader: Shared,
     hands: Arc<Hands>,
     queue: mpsc::Sender<Queued<SignedFileToken, ()>>,
-    /// Set while the folder or this side's disk fails, or a file has no room here.
+    /// Set while the folder or this side's disk fails, a file has no room here, or a
+    /// finished one can't be deleted.
     failing: Arc<AtomicBool>,
 }
 
@@ -426,7 +427,8 @@ impl Task {
             }
             let next = reader.next()?;
             if next.is_none() {
-                failing.store(reader.is_short(), Ordering::Relaxed);
+                let is_failing = reader.is_short() || reader.has_undeleted();
+                failing.store(is_failing, Ordering::Relaxed);
             }
             Ok(next)
         })
