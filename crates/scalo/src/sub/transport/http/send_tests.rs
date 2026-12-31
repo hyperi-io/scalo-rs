@@ -1998,6 +1998,56 @@ async fn a_token_is_read_from_its_file_again() {
     assert_eq!(got(&result), Got::Ok, "read before the send: {result:?}");
 }
 
+/// The app's own reader takes the token out of a file that holds more. One it
+/// turns down fails the build, and later leaves the last token in use.
+#[tokio::test]
+async fn an_app_reads_its_header_files_itself() {
+    use crate::transport::HeaderFile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credential");
+    let wanted = Arc::new(Mutex::new("Bearer a:1"));
+    let is_wanted = Arc::clone(&wanted);
+    let server = Server::start(move |request| {
+        let is_right = request.header("authorization") == Some(*is_wanted.lock().unwrap());
+        reply(if is_right { 200 } else { 401 }, &[])
+    })
+    .await;
+    let file = HeaderFile {
+        path: path.clone(),
+        prefix: "Bearer ".to_string(),
+    };
+    let config = HttpTransportConfig {
+        header_files: BTreeMap::from([("Authorization".to_string(), file)]),
+        reload_interval_secs: 0,
+        ..HttpTransportConfig::sender(&server.url())
+    };
+    let start = || {
+        let read = |path: &std::path::Path| {
+            let text = std::fs::read_to_string(path)?; // allow-sync-in-async: a plain function
+            let token = text.split_once(':').map(|(_, token)| token.to_string());
+            token.ok_or_else(|| std::io::Error::other("it names no credential"))
+        };
+        HttpTransport::builder(&config).header_reader(read).start()
+    };
+
+    tokio::fs::write(&path, "a").await.unwrap();
+    let refused = start().await.err().unwrap().to_string();
+    assert!(refused.contains("it names no credential"), "{refused}");
+    tokio::fs::write(&path, "site:a:1\n").await.unwrap();
+    let sender = start().await.unwrap();
+    let send = async || got(&sender.send("", "{}".into()).await);
+    assert_eq!(send().await, Got::Ok);
+
+    *wanted.lock().unwrap() = "Bearer b:2";
+    assert_eq!(send().await, Got::Hold, "the file hasn't changed");
+    tokio::fs::write(&path, "b").await.unwrap();
+    assert_eq!(send().await, Got::Hold, "the reader turns it down");
+    tokio::fs::write(&path, "site:b:2").await.unwrap();
+    assert_eq!(send().await, Got::Backpressured, "read for the next send");
+    assert_eq!(send().await, Got::Ok);
+}
+
 /// Two sends that are turned down with the old token both go again, though only
 /// one of them finds the file changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

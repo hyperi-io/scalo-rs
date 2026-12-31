@@ -77,6 +77,7 @@ pub const HTTP_ACCEPTS: Accepts = Accepts::new(
 use super::ack::AckControl;
 use super::ack::{AcknowledgementsConfig, AcknowledgingReceiver, SinkConfirmation};
 use super::core::{Lifecycle, Meter};
+use super::credential_files::{HeaderReader, as_text};
 use super::error::{TransportError, TransportResult};
 use super::finalizer::DeliveryStatus;
 use super::in_flight::{BytesKind, InFlight, InFlightBudget, NoRoom};
@@ -635,6 +636,7 @@ pub struct HttpTransportBuilder<'a> {
     #[cfg(feature = "governor")]
     pressure: Option<Arc<crate::governor::UnifiedPressure>>,
     resolver: Option<Arc<dyn super::ConnectResolver>>,
+    read_header: HeaderReader,
 }
 
 impl std::fmt::Debug for HttpTransportBuilder<'_> {
@@ -694,6 +696,19 @@ impl HttpTransportBuilder<'_> {
         self
     }
 
+    /// Read each of `header_files` with `read`, now and at every check for a
+    /// change. An app takes the token out of a file there that holds more, or
+    /// checks who may read it. An error fails [`start`](Self::start), and later
+    /// leaves the last values in use. It is logged, so it must not hold the
+    /// value.
+    pub fn header_reader(
+        mut self,
+        read: impl Fn(&std::path::Path) -> std::io::Result<String> + Send + Sync + 'static,
+    ) -> Self {
+        self.read_header = Arc::new(read);
+        self
+    }
+
     /// Bind the receive server and build the client, as configured.
     ///
     /// # Errors
@@ -728,6 +743,7 @@ impl HttpTransport {
             #[cfg(feature = "governor")]
             pressure: None,
             resolver: None,
+            read_header: as_text(),
         }
     }
 
@@ -803,6 +819,7 @@ impl HttpTransport {
                     endpoint,
                     client_builder,
                     settings,
+                    options.read_header,
                 )?)
             }
             None => None,

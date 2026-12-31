@@ -86,7 +86,7 @@ use tonic_types::StatusExt as _;
 use super::ack::{DeadLetterReason, SinkConfirmation};
 use super::connect_to::ConnectTo;
 use super::core::{Lifecycle, Meter};
-use super::credential_files::{Check, Files, HeaderReader};
+use super::credential_files::{Check, Files, HeaderReader, as_text};
 use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::filter::{TransportFilterEngine, TransportFilterTierConfig};
@@ -470,7 +470,7 @@ impl OtlpTransport {
         OtlpTransportBuilder {
             config,
             resolver: None,
-            read_header: Arc::new(|path| std::fs::read_to_string(path)),
+            read_header: as_text(),
         }
     }
 
