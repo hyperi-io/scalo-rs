@@ -32,9 +32,11 @@ Each request says how many records its body has in `sent_header`. Only a success
 
 A request with `sent_header` is answered with the number of its records in `stored_header` once every one is released as delivered, dropped by a filter or dead-lettered. It doesn't start without `acknowledgements.enabled`, which HTTP has off by default. An app that builds the receiver itself also arms it, or no count is sent and the sender repeats its records for ever. Such an app answers with `release`, because `commit` does nothing over HTTP.
 
-Give both sides the same `framing`. A body that reads as another number of records than `sent_header` says is a 413 and none of it is stored. That happens to several records as `ndjson` whose first line isn't JSON or that have an empty line among them, and to a `json_array` with a bad element. A caller that halves a block on a 413 then sends those records by themselves.
+Give both sides the same `framing`: `single`, the default, or `ndjson`. The receiver starts with no other, because `lf` or `json_array` can read a record with a line break or a bracket in it as other records and still count them right.
 
-By itself a record that isn't JSON is stored as the framing sent it: with a newline after it under `ndjson`, in brackets under `json_array`. An empty one is a 413 by itself too, and so is one of blanks under `ndjson` or `json_array`. `StoreForward` sets those aside. Under `ndjson` one with line breaks in it is stored whole.
+A body that reads as another number of records than `sent_header` says is a 413 and none of it is stored. That happens to several records as `ndjson` whose first line isn't JSON or that have an empty line among them. A caller that halves a block on a 413 then sends those records by themselves.
+
+By itself a record under `ndjson` is stored as it was sent, line breaks and all, with a newline after it. An empty one is a 413 by itself too, and so is one of blanks under `ndjson`. `StoreForward` sets those aside.
 
 ## Related
 

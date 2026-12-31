@@ -84,7 +84,7 @@ impl BodySplit {
             Self::JsonArray => array_parts(body),
             Self::Ndjson => ndjson_parts(body, sent),
             Self::Json => match array_parts(body) {
-                BodyParts::Whole => ndjson_parts(body, sent),
+                BodyParts::Whole => ndjson_parts(body, None),
                 parts => parts,
             },
             Self::Framed(framing) => match framing.decode(body, &LIMITS) {

@@ -486,6 +486,45 @@ fn a_block_that_comes_again_is_whole_after_a_prune() {
     }
 }
 
+/// A block that comes again goes on where the limit took its first files, once
+/// they are copied for pickup.
+#[test]
+fn a_block_that_comes_again_goes_on_from_copied_files() {
+    let records: Vec<Record> = (0..5_u8).map(|n| record(vec![b'a' + n; 30_000])).collect();
+    let want: Vec<&Bytes> = records.iter().map(|record| &record.payload).collect();
+    for steps in 0.. {
+        let site = Site::new();
+        let settings = Settings {
+            max_kept_bytes: Some(1),
+            ..site.settings()
+        };
+        let to = site.path("pickup");
+        fs::create_dir(&to).unwrap();
+        let mut outbox = site.open_with(settings, &Arc::default()).unwrap();
+        let mut pickup = outbox.pickup(to).unwrap();
+        stop_after(Some(steps));
+        let stopped = outbox.put(&records).is_err();
+        stop_after(None);
+        if !stopped {
+            assert!(steps > 10, "{steps} steps for three files");
+            return;
+        }
+        pickup.run().unwrap();
+        // The first try can find a file that has its number and no copy yet.
+        if outbox.put(&records).is_err() {
+            pickup.run().unwrap();
+            outbox.put(&records).unwrap();
+        }
+        pickup.run().unwrap();
+        let got = payloads(&site, "pickup");
+        assert!(
+            got.iter().eq(want.iter().copied()),
+            "stopped at step {steps}: {} records",
+            got.len()
+        );
+    }
+}
+
 /// Old files go before a file that waits for its number, which a disk they fill
 /// has no room for.
 #[test]
@@ -784,8 +823,12 @@ fn a_copy_counts_before_its_mark_is_written() {
     pickup.run().unwrap();
     copied.store(0, Ordering::Relaxed);
     drop(pickup);
-    outbox.pickup(to).unwrap();
+    outbox.pickup(to.clone()).unwrap();
     assert_eq!(copied.load(Ordering::Relaxed), 3, "the mark says so too");
+    let ahead = serde_json::json!({"generation": outbox.generation(), "last": 4});
+    fs::write(&mark, ahead.to_string()).unwrap();
+    outbox.pickup(to).unwrap();
+    assert_eq!(copied.load(Ordering::Relaxed), 0, "one ahead of the files");
 }
 
 /// Stopped at each step, the copies go on where they were, in order, and a file

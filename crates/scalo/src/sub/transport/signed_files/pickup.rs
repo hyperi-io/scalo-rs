@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::format::{Name, Part};
-use super::outbox::{names, remove, step};
+use super::outbox::{State, names, remove, step};
 use crate::io::{same_file, sync_dir, sync_file, write_durable};
 
 const MARK: &str = "picked_up.json";
@@ -48,12 +48,12 @@ pub(super) struct Pickup {
 }
 
 impl Pickup {
-    /// Go on from the mark in `root`. A lost one copies again what is kept.
+    /// Go on from the mark in `root`. A lost or wrong one copies again what is kept.
     pub(super) fn open(
         root: &Path,
         ours: [PathBuf; 3],
         to: PathBuf,
-        generation: Uuid,
+        state: &State,
         last: Arc<AtomicU64>,
         lock: Arc<File>,
     ) -> io::Result<Self> {
@@ -71,13 +71,15 @@ impl Pickup {
             Err(e) if e.kind() == ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let mark = mark.filter(|mark: &Mark| mark.generation == generation);
+        // One ahead of the files would count the next ones as copied.
+        let is_ours = |mark: &Mark| mark.generation == state.generation && mark.last <= state.last;
+        let mark = mark.filter(is_ours);
         last.store(mark.map_or(0, |mark| mark.last), Ordering::Release);
         let pickup = Self {
             ours,
             to,
             mark_file,
-            generation,
+            generation: state.generation,
             last,
             is_marked: true,
             list: 0,

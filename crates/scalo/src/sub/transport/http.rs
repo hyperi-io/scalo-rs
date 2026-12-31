@@ -272,8 +272,9 @@ pub struct HttpTransportConfig {
     /// The headers that make each answer say how many records it stored. Unset
     /// by default, when a success is enough. Set, a send sends its records again
     /// after any answer that doesn't confirm them all, a refusal included. Only a
-    /// 413 is a `Reject`. The receive side answers with the count once a
-    /// request's records are released, and an unarmed one with none.
+    /// 413 is a `Reject`. The receive side takes `framing` `single` or `ndjson`
+    /// with it. It answers with the count once a request's records are released,
+    /// and an unarmed one with none.
     #[serde(default)]
     pub stored_count: Option<super::StoredCount>,
 
@@ -1045,6 +1046,14 @@ fn hold_registry(
         return Err(TransportError::Config(
             "HTTP listen: stored_count needs acknowledgements.enabled".into(),
         ));
+    }
+    // Another can read a record with a line break or a bracket in it as records
+    // that weren't sent, and their count can still be right.
+    let framing = config.framing.framing_type.as_str();
+    if config.stored_count.is_some() && !matches!(framing, "single" | "ndjson") {
+        return Err(TransportError::Config(format!(
+            "HTTP listen: stored_count takes framing `single` or `ndjson`, not `{framing}`"
+        )));
     }
     Ok(PendingRegistry::new(HoldSettings {
         enabled: acknowledgements.enabled,

@@ -85,10 +85,10 @@ fn is_full(error: &io::Error) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct State {
+pub(super) struct State {
     site: String,
-    generation: Uuid,
-    last: u64,
+    pub(super) generation: Uuid,
+    pub(super) last: u64,
     last_sha384: Option<Hash>,
     lists: u64,
 }
@@ -300,7 +300,7 @@ impl Outbox {
         self.make_room()?;
         let (mut filed, mut first) = (0, self.state.last + 1);
         if let Some((count, hash, number)) = self.filed.take()
-            && self.kept.contains_key(&number)
+            && self.is_here_or_copied(number)
             && let Some(records) = records.get(..count)
             && hash_of(records)? == hash
         {
@@ -630,6 +630,12 @@ impl Outbox {
         Vec::new()
     }
 
+    /// Whether file `number` is kept, or went once it was copied for pickup.
+    fn is_here_or_copied(&self, number: u64) -> bool {
+        let picked_up = self.picked_up.load(Ordering::Acquire);
+        self.kept.contains_key(&number) || (picked_up != u64::MAX && number <= picked_up)
+    }
+
     fn oldest_picked_up(&self) -> Option<u64> {
         let (&number, _) = self.kept.first_key_value()?;
         (number <= self.picked_up.load(Ordering::Acquire)).then_some(number)
@@ -768,7 +774,7 @@ impl Outbox {
             root,
             [self.dir(OUTBOX), self.dir(STAGED), root.clone()],
             to,
-            self.state.generation,
+            &self.state,
             last,
             lock,
         )

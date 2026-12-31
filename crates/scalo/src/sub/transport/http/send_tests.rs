@@ -2285,7 +2285,7 @@ async fn a_receiver_confirms_what_its_records_came_to() {
 }
 
 /// A body that doesn't read as the records it was sent as is stored nowhere, or
-/// its sender would never have the count it waits for. An empty array is stored.
+/// its sender would never have the count it waits for.
 #[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_body_that_reads_as_other_records_is_refused() {
@@ -2298,10 +2298,9 @@ async fn a_body_that_reads_as_other_records_is_refused() {
         ("ndjson", "3", "1\n\n2\n", 413, None),
         // `1` with `2` in one record, and an empty record after it.
         ("ndjson", "2", "1\n2\n \n", 413, None),
-        ("json", "2", "1\n2\n\n", 413, None),
         // An empty record by itself.
         ("ndjson", "1", "\n", 413, None),
-        ("json", "1", "\u{feff} \n\n", 413, None),
+        ("ndjson", "1", "\u{feff} \n\n", 413, None),
         ("ndjson", "0", "\n", 200, Some("0")),
         ("ndjson", "0", "1\n\n", 413, None),
         ("ndjson", "two", "1\n2\n", 400, None),
@@ -2311,8 +2310,6 @@ async fn a_body_that_reads_as_other_records_is_refused() {
         ("single", "1", "", 413, None),
         ("single", "0", "", 400, None),
         ("single", "2", "1\n2\n", 413, None),
-        ("json_array", "2", "[1,{]", 413, None),
-        ("json_array", "0", "[]", 200, Some("0")),
     ] {
         let config = HttpTransportConfig {
             listen: Some("127.0.0.1:0".to_string()),
@@ -2342,6 +2339,35 @@ async fn a_body_that_reads_as_other_records_is_refused() {
         );
         let queued = receiver.recv(10).await.unwrap().records;
         assert!(queued.is_empty(), "{name} {body}: {queued:?}");
+    }
+}
+
+/// A counted receiver takes the framings that bring each record back as it was
+/// sent. `lf` reads `a\nb` and an empty record as `a` and `b`, two for two.
+#[cfg(feature = "http-server")]
+#[tokio::test]
+async fn a_counted_receiver_takes_framings_that_keep_a_record_whole() {
+    use crate::transport::{AcknowledgementsConfig, StoredCount};
+
+    for &name in crate::framing::BUILT_IN {
+        let config = HttpTransportConfig {
+            listen: Some("127.0.0.1:0".to_string()),
+            stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
+            framing: framing(name),
+            ..HttpTransportConfig::default()
+        };
+        let built = HttpTransport::builder(&config)
+            .acknowledgements(AcknowledgementsConfig::new(true))
+            .armed(true)
+            .start()
+            .await;
+        let refused = built.err().map(|e| e.to_string());
+        if ["single", "ndjson"].contains(&name) {
+            assert_eq!(refused, None, "{name}");
+        } else {
+            let refused = refused.unwrap_or_else(|| panic!("{name} is taken"));
+            assert!(refused.contains("`single` or `ndjson`"), "{refused}");
+        }
     }
 }
 
