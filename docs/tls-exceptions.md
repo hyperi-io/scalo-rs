@@ -47,7 +47,7 @@ The load fails for a name that isn't built in, for a built-in's name in another 
 - `mozilla-intermediate` is Mozilla's intermediate configuration, from the same file. It adds modern's items, then TLS 1.2, the six ECDHE AES-GCM and ChaCha20 suites and RSA-PSS and RSA PKCS#1 with SHA-256, SHA-384 or SHA-512.
 - `iana-recommended` is every row IANA marks Recommended in the TLS cipher suite, group and signature scheme registries and TLS 1.2. It adds intermediate's items and `ecdsa_secp521r1_sha512` and `ed25519`.
 
-`iana-recommended` names items rustls lacks, which it drops: `TLS_AES_128_CCM_SHA256`, the four ECDHE-PSK suites, `x448`, `ed448` and the three `rsa_pss_pss` schemes. `src/crypto/tlsref/guidelines-6.0.json` is the TLSRef file as published (MPL-2.0) and `tests/fixtures/crypto_profiles_parity.json` holds each entry's items for scalo-py. `<app> tls names` prints what each entry adds on this build.
+`iana-recommended` names items rustls lacks, which it drops: `TLS_AES_128_CCM_SHA256`, the four ECDHE-PSK suites, `x448`, `ed448` and the three `rsa_pss_pss` schemes. `crates/scalo/src/sub/crypto/tlsref/guidelines-6.0.json` is the TLSRef file as published (MPL-2.0) and `crates/scalo/tests/fixtures/crypto_profiles_parity.json` holds each entry's items for scalo-py. `<app> tls names` prints what each entry adds on this build.
 
 ## Setting one
 

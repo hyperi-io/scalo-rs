@@ -55,4 +55,4 @@ An `https://` endpoint runs TLS with the `tls` section every transport reads ([.
 
 ---
 
-Source: [../../src/transport/grpc/](../../src/transport/grpc/).
+Source: [../../crates/scalo/src/sub/transport/grpc/](../../crates/scalo/src/sub/transport/grpc/).

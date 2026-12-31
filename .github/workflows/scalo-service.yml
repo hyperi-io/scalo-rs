@@ -12,19 +12,21 @@ on:
     branches: ["**"]
     paths:
       - "charts/**"
-      - "src/deployment/**"
-      - "examples/schema_breaking.rs"
+      - "crates/scalo/src/sub/deployment/**"
+      - "crates/scalo/examples/schema_breaking.rs"
       - "scripts/schema-breaking-check.sh"
       - "Cargo.toml"
+      - "crates/scalo/Cargo.toml"
       - ".github/workflows/scalo-service.yml"
   pull_request:
     branches: [main]
     paths:
       - "charts/**"
-      - "src/deployment/**"
-      - "examples/schema_breaking.rs"
+      - "crates/scalo/src/sub/deployment/**"
+      - "crates/scalo/examples/schema_breaking.rs"
       - "scripts/schema-breaking-check.sh"
       - "Cargo.toml"
+      - "crates/scalo/Cargo.toml"
       - ".github/workflows/scalo-service.yml"
   workflow_dispatch:
 

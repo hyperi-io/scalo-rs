@@ -58,7 +58,7 @@ released_files="$(git ls-tree --name-only "$ref" -- "$schema_dir/" || true)"
 released_version="$(highest_version <<< "$released_files")"
 current_version="$(find "$schema_dir" -maxdepth 1 -name 'deployment-contract.v*.schema.json' | highest_version)"
 
-cargo build --quiet --example schema_breaking --no-default-features --features deployment
+cargo build --quiet -p scalo --example schema_breaking --no-default-features --features deployment
 compare="${CARGO_TARGET_DIR:-$root/target}/debug/examples/schema_breaking"
 
 work="$(mktemp -d)"

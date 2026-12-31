@@ -52,4 +52,4 @@ In a chain of hops that each hold their sender's answer until the next hop has t
 
 ---
 
-Source: [../../src/transport/grpc/](../../src/transport/grpc/).
+Source: [../../crates/scalo/src/sub/transport/grpc/](../../crates/scalo/src/sub/transport/grpc/).

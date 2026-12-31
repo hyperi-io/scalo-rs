@@ -1,6 +1,6 @@
 # Contributing
 
-This guide covers this repository, which is licensed Apache-2.0 or MIT as its LICENSE file says.
+This guide covers this repository, which is licensed Apache-2.0 as its LICENSE file says.
 
 ## Issues
 
@@ -71,10 +71,11 @@ API. Check its own docs for what it supports.
 
 | Path | What it holds |
 | ------ | --------------- |
-| `src/<module>/` | One directory per module, gated by the feature of the same name |
+| `crates/scalo/` | The published crate. `src/sub/<module>/` holds one directory per module, and `src/lib.rs` names the feature that gates each |
+| `crates/scalo-testkit/` | Test helpers that need none of scalo, never published |
 | `docs/core-pillars/` | config, logging, metrics, health, tracing, shutdown, lifecycle |
 | `docs/pipeline/` | spool, DLQ, tiered sink, worker pool, batch engine, scaling |
-| `benches/` | Criterion benches -- config, logger, engine, strmatch, auth, loadgen |
+| `crates/scalo-bench/` | The benches, never published |
 | `docs/architecture.md` | Layering and the crate dependency graph |
 
 ### Commands that prove a change
@@ -82,7 +83,7 @@ API. Check its own docs for what it supports.
 ```bash
 make quality   # fmt, clippy, audit
 make test      # the suite
-make bench     # criterion
+cargo bench -p scalo-bench --bench config_benchmark --all-features   # one criterion bench
 ```
 
 Read the per-job CI result, never a local summary.

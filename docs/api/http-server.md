@@ -42,7 +42,7 @@ NOT mounted here, whatever the feature set: `/metrics`, `/metrics/manifest`,
 `/scaling/pressure`, `/memory/pressure`. Those belong to the metrics server --
 see [../core-pillars/metrics.md](../core-pillars/metrics.md).
 
-Two `HttpServerConfig` fields parse and do nothing, and are `#[deprecated]` until removal at GA. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive because axum's `serve()` has no such setting. `enable_http2: false` serves HTTP/1 only.
+Two `HttpServerConfig` fields parse and do nothing until removal at GA. `enable_metrics_endpoint` is never read by `build_router`, and `keep_alive_timeout_ms` (75 s) sets no keep-alive: an idle connection closes on `header_read_timeout_ms`. `enable_http2: false` serves HTTP/1 only.
 
 ---
 
@@ -109,7 +109,7 @@ let tls = ServerTls::load_with(&shared_tls, ServerTlsOptions::http()).await?;
 HttpServer::new(config.http_server).with_tls(tls).serve(app).await?;
 ```
 
-`validate()` runs before anything binds, so the server never serves cleartext while its config asks for TLS. It rejects a `tls` section in a build without the `tls` feature, and the section together with `with_tls`. [tls.md](tls.md) covers sources, reload and the handshake metrics.
+`validate()` runs before anything binds, so the server never serves cleartext while its config asks for TLS. It rejects a `tls` section in a build without the `tls` feature. The section together with `with_tls` is rejected before the first connection. [tls.md](tls.md) covers sources, reload and the handshake metrics.
 
 ---
 
@@ -187,4 +187,4 @@ The HTTP transport's `recv_auth` uses the same checks, see [../transport/backend
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- automatic wiring
 - [../pipeline/scaling.md](../pipeline/scaling.md) -- `/scaling/pressure` endpoint
 
-Source: [../../src/http_server/](../../src/http_server/)
+Source: [../../crates/scalo/src/sub/http_server/](../../crates/scalo/src/sub/http_server/)

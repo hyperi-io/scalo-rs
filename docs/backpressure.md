@@ -7,7 +7,7 @@ drains. Do NOT slow the outbound drain. Gating the drain DEADLOCKS: the sink
 stops accepting, the buffer fills, the source keeps pulling (nothing told it to
 stop), the pipeline stops. Backpressure propagates UPSTREAM to the intake.
 
-So the inbound gate (`src/governor/gate.rs`) is INBOUND-only, and `send` is never
+So the inbound gate (`crates/scalo/src/sub/governor/gate.rs`) is INBOUND-only, and `send` is never
 involved. See [self-regulation.md](self-regulation.md) for the governor that
 decides WHEN to gate, [kafka-consumer.md](kafka-consumer.md) for the Kafka brake.
 
@@ -71,7 +71,7 @@ With the gRPC builder's `memory_guard` option set, held bytes are leased on the 
 
 The brake is one half of the at-least-once contract, and the commit token is the
 other. The driver commits source acks ONLY after the whole out-batch is sent
-(`src/worker/engine/driver.rs`). A brake without matching commit discipline
+(`crates/scalo/src/sub/worker/engine/driver.rs`). A brake without matching commit discipline
 would lose or double-count data. The two are designed together:
 
 - **Brake** decides whether to pull the next unit of work.

@@ -64,7 +64,7 @@ The fields use these sources and fallbacks:
 On bare metal `container_id` is `None`, and so are the pod fields unless their env vars are set.
 
 The cgroup v1 fallback for the memory limit lives in
-[`memory/cgroup.rs`](../../src/memory/cgroup.rs) -- the
+[`memory/cgroup.rs`](../../crates/scalo/src/sub/memory/cgroup.rs) -- the
 `RuntimeContext` path only reads cgroup v2. Apps that need v1
 compatibility for the limit value itself go through `MemoryGuard`,
 which checks v2 then v1 then total system memory.
@@ -98,7 +98,7 @@ duplicated cgroup file reads.
 
 ## XDG / container-aware paths
 
-`RuntimePaths` in [`runtime.rs`](../../src/runtime.rs) is the path
+`RuntimePaths` in [`runtime/mod.rs`](../../crates/scalo/src/sub/runtime/mod.rs) is the path
 resolver -- it returns the right directory for config, secrets,
 data, temp, logs, cache, and runtime files for the current
 environment. In a container (K8s, Docker or Container) the paths sit under the base path, and on bare metal they follow XDG:
@@ -133,10 +133,10 @@ let cfg_path = paths.config_dir.join("settings.yaml");
 
 ## API surface
 
-The main public items of `env.rs` and `runtime.rs`:
+The main public items of `scalo::env` and `scalo::runtime`:
 
 <details>
-<summary>The env.rs and runtime.rs items</summary>
+<summary>The scalo::env and scalo::runtime items</summary>
 
 | Item | Purpose |
 | --- | --- |
@@ -181,7 +181,7 @@ environment.
 
 `std::env::set_var` is `unsafe` in edition 2024 and denied in
 this crate (`#![deny(unsafe_code)]`) -- see the `temp-env` pattern in
-[tests/integration/env_parity.rs](../../tests/integration/env_parity.rs).
+[crates/scalo/tests/integration/env_parity.rs](../../crates/scalo/tests/integration/env_parity.rs).
 
 ---
 
@@ -193,8 +193,8 @@ this crate (`#![deny(unsafe_code)]`) -- see the `temp-env` pattern in
 - [../core-pillars/config.md](../core-pillars/config.md) -- `get_app_env()` drives `settings.{env}.yaml` resolution
 - [../architecture.md](../architecture.md) -- pillar overview
 - [../feature-flags.md](../feature-flags.md) -- `runtime` (`env` is always compiled)
-- Source: [../../src/env.rs](../../src/env.rs),
-  [../../src/runtime.rs](../../src/runtime.rs)
+- Source: [../../crates/scalo/src/sub/env/mod.rs](../../crates/scalo/src/sub/env/mod.rs),
+  [../../crates/scalo/src/sub/runtime/mod.rs](../../crates/scalo/src/sub/runtime/mod.rs)
 
 ---
 

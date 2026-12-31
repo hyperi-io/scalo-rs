@@ -36,4 +36,4 @@ Every producer scalo builds (the transport's, `KafkaProducer` and the Kafka DLQ'
 
 ---
 
-Source: [../../src/transport/kafka/](../../src/transport/kafka/).
+Source: [../../crates/scalo/src/sub/transport/kafka/](../../crates/scalo/src/sub/transport/kafka/).

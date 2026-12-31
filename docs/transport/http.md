@@ -102,7 +102,7 @@ Each status maps to an answer, and the answer tells the caller what to do with i
 - `Retry-After` is taken in seconds or as an HTTP date, capped at `max_retry_after_ms`. A past date waits nothing. A `max_retry_after_ms` of 0 leaves the caller's own schedule in charge.
 - A listed 202 counts as stored. Left out of the list, it is sent again, because accepted isn't stored. When no endpoint stores a body, `link_fault()` answers `ProxyRefused` if the proxy rejected a tunnel, else why the first endpoint that turned it down did, such as `StatusNotStored(202)`, or `Misconfigured` for a `Fatal(Config)` status or a failed TLS handshake. A busy endpoint sets no fault. The log names the fault once and a stored send clears it. `is_healthy()` leaves it out, because a service fed by push gets nothing to send once it isn't ready.
 
-`stored_count` makes an endpoint say how many records it stored, and takes no other answer as `Ok` ([http-counted-answer.md](http-counted-answer.md)).
+`stored_count` makes an endpoint say how many records it stored, and takes no other answer as `Ok`. A 400, a 422 and each status that is `Fatal(Config)` above then hold the records to be sent again ([http-counted-answer.md](http-counted-answer.md)).
 
 Each body goes to `endpoint`, then each `failover` endpoint in order, starting from `endpoint` on every send. The first `Ok` or `Reject` is the answer. When every endpoint fails, a busy or unreachable one anywhere makes the answer a retry, with the longest `Retry-After` any gave, and otherwise it is `Fatal(Config)` naming each endpoint and its status. The endpoints are one destination, so a receiver that drops repeats by record id sees the same ids from each.
 
@@ -130,7 +130,7 @@ Each body goes to `endpoint`, then each `failover` endpoint in order, starting f
 
 The gRPC and syslog transports' builders take the same resolver ([backends-grpc.md](backends-grpc.md#connect-resolver), [syslog-failures.md](syslog-failures.md#connect-resolver)).
 
-Source: [../../src/transport/http/send.rs](../../src/transport/http/send.rs), [../../src/transport/http/split.rs](../../src/transport/http/split.rs), [../../src/transport/resolver.rs](../../src/transport/resolver.rs).
+Source: [../../crates/scalo/src/sub/transport/http/send.rs](../../crates/scalo/src/sub/transport/http/send.rs), [../../crates/scalo/src/sub/transport/http/split.rs](../../crates/scalo/src/sub/transport/http/split.rs), [../../crates/scalo/src/sub/transport/resolver.rs](../../crates/scalo/src/sub/transport/resolver.rs).
 
 ---
 

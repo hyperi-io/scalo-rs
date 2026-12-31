@@ -87,6 +87,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.15.2"
       reason: "TransportConfig gains signed_files. AnySender, AnyReceiver, AnyToken and TransportType gain SignedFiles and are non_exhaustive. InFlightBudget::max_bytes is no longer const, and the DLQ's Kafka backend loses entries_written and write_errors. Consumers move in lockstep per docs/migrations/2.15.2.md."
+    - tool: cargo-semver-checks
+      id: "2.15.4"
+      reason: "HttpTransportConfig gains stored_count, header_files and reload_interval_secs, and SignedFilesConfig gains drop_sent_when_full. Consumers move in lockstep per docs/migrations/2.15.4.md."
 test:
   enabled: true
   coverage: false
@@ -115,7 +118,7 @@ test:
       features: *off_linux
       mode: clippy
   # A release runs the full tier: every real-broker and OpenBao test and the
-  # docker builds. tests/TESTING.md says which tests are which.
+  # docker builds. crates/scalo/tests/TESTING.md says which tests are which.
   full:
     required_for_release: true
 build:
@@ -147,10 +150,10 @@ release:
 bench:
   version: 1
   profile: bench
-  fixtures: benches/instr/fixtures
+  fixtures: crates/scalo-bench/benches/instr/fixtures
   sources:
     - kind: gungraun
-      package: scalo
+      package: scalo-bench
       target: instr
-      # The instr target's required-features, as Cargo.toml declares them.
+      # The instr target's required-features, as crates/scalo-bench/Cargo.toml declares them.
       features: [transport-memory, transport-grpc, compression, dlq, tiered-sink, sink-stack]

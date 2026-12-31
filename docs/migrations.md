@@ -711,7 +711,7 @@ When librdkafka refuses a key, a value or a combination of them, `KafkaTransport
 
 `DeploymentContract` gains `hot_paths`, the dotted config paths the app reloads while it runs, left out of the JSON while empty. The scalo-service chart drops them from the pod's `checksum/config`, so an edit there reaches the mounted file without rolling the pods. `validate()` refuses a path that is not dotted letters, digits, `_` and `-`, one listed twice, and any path without a `config_mount_path`. See [deployment/contract.md](deployment/ports.md#hot-paths).
 
-**Consumer adjustment** -- a `DeploymentContract` struct literal names the new field: `hot_paths: vec![]` keeps today's chart. Copy `tests/fixtures/contract-parity/deployment-contract.json` to scalo-py, whose models must carry the field.
+**Consumer adjustment** -- a `DeploymentContract` struct literal names the new field: `hot_paths: vec![]` keeps today's chart. Copy `crates/scalo/tests/fixtures/contract-parity/deployment-contract.json` to scalo-py, whose models must carry the field.
 
 ### `rules` feature: ordered first-match rules (additive)
 

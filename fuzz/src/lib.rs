@@ -338,7 +338,7 @@ pub fn seeds(feed: Feed, root: &Path) -> Vec<Vec<u8>> {
 
 /// The JSONTestSuite cases under `root`, the scalo checkout.
 fn json_corpus(root: &Path) -> Vec<Vec<u8>> {
-    let dir = root.join("tests/fixtures/hostile/jsontestsuite");
+    let dir = root.join("crates/scalo/tests/fixtures/hostile/jsontestsuite");
     let read = std::fs::read_dir(&dir).expect("read the JSON corpus directory");
     let seeds: Vec<_> = read
         .map(|entry| entry.expect("list the JSON corpus").path())

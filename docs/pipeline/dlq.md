@@ -205,14 +205,14 @@ The methods and types of `Dlq`, with the longer notes after the table.
 - [../feature-flags.md](../feature-flags.md) -- `dlq`, `dlq-kafka`, `dlq-http`
 - [../auto-wiring.md](../auto-wiring.md)
 - [../architecture.md](../architecture.md)
-- [`../../src/dlq/mod.rs`](../../src/dlq/mod.rs)
-- [`../../src/dlq/orchestrator.rs`](../../src/dlq/orchestrator.rs) -- `Dlq`, `DlqDrain`, cascade/fan-out dispatch
-- [`../../src/dlq/backend.rs`](../../src/dlq/backend.rs) -- `DlqBackend` enum
-- [`../../src/dlq/config.rs`](../../src/dlq/config.rs)
-- [`../../src/dlq/entry.rs`](../../src/dlq/entry.rs) -- `DlqEntry`, `DlqSource`
-- [`../../src/dlq/file.rs`](../../src/dlq/file.rs)
-- [`../../src/dlq/kafka.rs`](../../src/dlq/kafka.rs)
-- [`../../src/dlq/http.rs`](../../src/dlq/http.rs)
+- [`../../crates/scalo/src/sub/dlq/mod.rs`](../../crates/scalo/src/sub/dlq/mod.rs)
+- [`../../crates/scalo/src/sub/dlq/orchestrator.rs`](../../crates/scalo/src/sub/dlq/orchestrator.rs) -- `Dlq`, `DlqDrain`, cascade/fan-out dispatch
+- [`../../crates/scalo/src/sub/dlq/backend.rs`](../../crates/scalo/src/sub/dlq/backend.rs) -- `DlqBackend` enum
+- [`../../crates/scalo/src/sub/dlq/config.rs`](../../crates/scalo/src/sub/dlq/config.rs)
+- [`../../crates/scalo/src/sub/dlq/entry.rs`](../../crates/scalo/src/sub/dlq/entry.rs) -- `DlqEntry`, `DlqSource`
+- [`../../crates/scalo/src/sub/dlq/file.rs`](../../crates/scalo/src/sub/dlq/file.rs)
+- [`../../crates/scalo/src/sub/dlq/kafka.rs`](../../crates/scalo/src/sub/dlq/kafka.rs)
+- [`../../crates/scalo/src/sub/dlq/http.rs`](../../crates/scalo/src/sub/dlq/http.rs)
 
 ---
 

@@ -11,7 +11,7 @@
 FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 WORKDIR /build
 COPY . .
-RUN cargo build --release --example cpu_loadgen --features worker
+RUN cargo build --release -p scalo --example cpu_loadgen --features worker
 
 FROM ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
 COPY --from=builder /build/target/release/examples/cpu_loadgen /usr/local/bin/cpu_loadgen

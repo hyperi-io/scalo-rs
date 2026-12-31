@@ -116,13 +116,13 @@ Pick the smallest bundle that covers the app. The last one adds tracing to any o
 
 ```bash
 # What does my feature set pull in?
-cargo tree --features "cli-service,transport-kafka,deployment"
+cargo tree -p scalo --features "cli-service,transport-kafka,deployment"
 
 # Which transitive crates does each feature add?
-cargo hack --each-feature --no-dev-deps check --lib
+cargo hack -p scalo --each-feature --no-dev-deps check --lib
 
 # Build with only defaults -- should compile clean
-cargo check --no-default-features --features "config,logger"
+cargo check -p scalo --no-default-features --features "config,logger"
 ```
 
 The third command is the regression: if your patch breaks the defaults-only build, the trim-the-defaults discipline is broken.

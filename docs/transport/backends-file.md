@@ -69,4 +69,4 @@ Missing folders are created with `dir_mode`, and a new file with `file_mode`. Bo
 
 ---
 
-Source: [../../src/transport/file.rs](../../src/transport/file.rs).
+Source: [../../crates/scalo/src/sub/transport/file.rs](../../crates/scalo/src/sub/transport/file.rs).

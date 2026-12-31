@@ -35,7 +35,7 @@ config::registry::on_change("kafka", |new_section| {
 
 `with_change_hook(hook)` calls `hook(&changed, &config)` after a reload that changed a top-level section, where `changed` lists the sections' names, sorted. It compares the old and new config as serialised JSON, so a reload that changed nothing calls no hook. The config type needs `Serialize`.
 
-See [reloader.rs](../../src/config/reloader.rs) and [shared.rs](../../src/config/shared.rs).
+See [reloader.rs](../../crates/scalo/src/sub/config/reloader.rs) and [shared.rs](../../crates/scalo/src/sub/config/shared.rs).
 `scalo::rules::reloader` builds one for a rule set in a section of the config file ([../pipeline/rules.md](../pipeline/rules.md#hot-reload)), and the contract's `hot_paths` keeps an edit there from rolling the pods ([../deployment/ports.md#hot-paths](../deployment/ports.md#hot-paths)).
 
 ---
@@ -45,4 +45,4 @@ See [reloader.rs](../../src/config/reloader.rs) and [shared.rs](../../src/config
 Set `enable_config_endpoint = true` in `HttpServerConfig` to mount `GET /config` on the app's `HttpServer`. It returns JSON with every registered section, its effective values and its defaults. Secrets are redacted by name and by `SensitiveString`'s `Serialize` impl. The metrics server does not serve it and `ServiceRuntime` starts no `HttpServer`.
 
 Opt-in, **off by default** -- it would otherwise expose config on a port reachable
-inside the cluster. See [http_server/config.rs](../../src/http_server/config.rs).
+inside the cluster. See [http_server/config.rs](../../crates/scalo/src/sub/http_server/config.rs).

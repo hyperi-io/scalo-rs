@@ -154,4 +154,4 @@ The mapping from an app's own `geoip_download` module to scalo's is in [geoip-do
 - [http-client.md](http-client.md) -- the client this rides on
 - [secrets.md](secrets.md) -- where the credentials should come from
 - [../feature-flags.md](../feature-flags.md) -- `geoip-download`
-- Source: [../../src/geoip_download/](../../src/geoip_download/)
+- Source: [../../crates/scalo/src/sub/geoip_download/](../../crates/scalo/src/sub/geoip_download/)

@@ -22,7 +22,7 @@ Both profiles on Kafka need librdkafka built on OpenSSL 3.5 or later, because th
 
 librdkafka has no setting for a version floor or TLS 1.3 suites, so both go through the OpenSSL config file `OPENSSL_CONF` names. OpenSSL reads it once, when anything in the process first starts OpenSSL (a SASL client's HMAC, or another library the app links), and skips a file missing then for good. `config::setup` writes it before loading config and `set_openssl_conf()` when it sets the variable, so calling one of them first in `main` is how the floor is sure to take effect. Otherwise the first Kafka client writes it, which takes effect only if nothing in the process started OpenSSL before that client.
 
-scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, and the default profile's `Groups` and `SignatureAlgorithms`, when the file is missing or one scalo wrote. Each client's own lists replace the file's groups and signatures. `tests/fixtures/crypto_profiles_parity.json` holds the file byte for byte.
+scalo writes `MinProtocol = TLSv1.3`, the TLS 1.3 `Ciphersuites`, and the default profile's `Groups` and `SignatureAlgorithms`, when the file is missing or one scalo wrote. Each client's own lists replace the file's groups and signatures. `crates/scalo/tests/fixtures/crypto_profiles_parity.json` holds the file byte for byte.
 
 Any other file is the operator's and left alone, when this process's user or root owns the file, any link to it and the directories both sit in. No one else may write the file, or the directories unless they're sticky. Otherwise `config::setup` and every Kafka client fail, naming the path, owner and mode, since OpenSSL config can load provider modules.
 
@@ -70,7 +70,7 @@ A broker with only TLS 1.2 under the floor fails with `TlsFailure::BrokerNeedsTl
 the broker has no TLS 1.3, which profile cnsa2 needs: give the broker TLS 1.3, or set tls.exception `versions: tls12` with OPENSSL_CONF naming an OpenSSL config of your own
 ```
 
-`tests/kafka_tls_floor.rs` runs the floor rows against Apache Kafka in Docker, with a TLS 1.3 listener on an RSA-2048 chain and the two suites Amazon MSK offers ([tls-kafka-managed.md](tls-kafka-managed.md)).
+`crates/scalo/tests/kafka_tls_floor.rs` runs the floor rows against Apache Kafka in Docker, with a TLS 1.3 listener on an RSA-2048 chain and the two suites Amazon MSK offers ([tls-kafka-managed.md](tls-kafka-managed.md)).
 
 ## Exceptions on Kafka
 

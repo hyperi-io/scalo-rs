@@ -205,8 +205,8 @@ Outside the gates, components are weighted (the weights meant to sum to 1.0, the
 
 Attach `ScalingPressure` to the metrics manager via `MetricsManager::set_scaling_pressure(...)`. The metrics HTTP server then answers `/scaling/pressure` with the current value as plain text, whether `start_server` or `start_server_with_routes` started it, and 404 until a pressure is attached. `ServiceRuntime` attaches its own, so every service built on it serves the route. Each pod answers with its own value. The deployment-side trigger above reads the gauge.
 
-See [../../src/metrics/mod.rs](../../src/metrics/mod.rs) for the attach
-API and [../../src/scaling/mod.rs](../../src/scaling/mod.rs) for the
+See [../../crates/scalo/src/sub/metrics/mod.rs](../../crates/scalo/src/sub/metrics/mod.rs) for the attach
+API and [../../crates/scalo/src/sub/scaling/mod.rs](../../crates/scalo/src/sub/scaling/mod.rs) for the
 pressure pipeline.
 
 ---
@@ -238,12 +238,12 @@ The public KEDA items, each with its job.
 | `KedaContract::default()` | Defaults table above |
 | `KafkaLagTrigger::under(base)` / `::disabled()` | Trigger paths under `base`, or no Kafka trigger |
 | `DeploymentContract::unresolved_values_paths()` | Trigger paths `default_config` never sets |
-
-In a `KedaContract`, `enabled: false` turns KEDA off, as `keda: None` does.
-| `ScalingPressure` | Composite pressure source -- see `scaling/` module |
+| `ScalingPressure` | Composite pressure source -- see `scalo::scaling` |
 | `ScalingPressureConfig` | Gate thresholds (`memory_gate_threshold`, `enabled`), `runtime_feed` |
 | `ScalingComponent` | Single weighted component |
 | `PressureSnapshot` / `ComponentSnapshot` / `GateType` | Introspection types |
+
+In a `KedaContract`, `enabled: false` turns KEDA off, as `keda: None` does.
 
 ---
 
@@ -253,6 +253,6 @@ In a `KedaContract`, `enabled: false` turns KEDA off, as `keda: None` does.
 - [../../charts/scalo-service/README.md](../../charts/scalo-service/README.md) -- every `keda.*` value the chart reads
 - [../core-pillars/metrics.md](../core-pillars/metrics.md) -- metric
   exposition pipeline that powers Prometheus triggers
-- Source: [../../src/deployment/keda.rs](../../src/deployment/keda.rs),
-  [../../src/scaling/mod.rs](../../src/scaling/mod.rs),
-  [../../src/scaling/pressure.rs](../../src/scaling/pressure.rs)
+- Source: [../../crates/scalo/src/sub/deployment/keda.rs](../../crates/scalo/src/sub/deployment/keda.rs),
+  [../../crates/scalo/src/sub/scaling/mod.rs](../../crates/scalo/src/sub/scaling/mod.rs),
+  [../../crates/scalo/src/sub/scaling/pressure.rs](../../crates/scalo/src/sub/scaling/pressure.rs)

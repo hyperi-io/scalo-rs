@@ -242,11 +242,11 @@ The public items of the `transport` module, each with its job.
 
 `TransportType` is `Kafka`, `Grpc`, `Memory`, `File`, `Pipe`, `Http`, `Syslog`, `Udp`, `SignedFiles`, `Otlp` or `Custom(name)`. An app's own sender is built from config by type name with `register_sender(name, constructor)`, as `AnySender::Custom` over `DynTransportSender` ([custom.md](custom.md)).
 
-Source: [../../src/transport/](../../src/transport/) -- particularly
-[mod.rs](../../src/transport/mod.rs),
-[traits.rs](../../src/transport/traits.rs),
-[factory.rs](../../src/transport/factory.rs),
-[routed.rs](../../src/transport/routed.rs).
+Source: [../../crates/scalo/src/sub/transport/](../../crates/scalo/src/sub/transport/) -- particularly
+[mod.rs](../../crates/scalo/src/sub/transport/mod.rs),
+[traits.rs](../../crates/scalo/src/sub/transport/traits.rs),
+[factory.rs](../../crates/scalo/src/sub/transport/factory.rs),
+[routed.rs](../../crates/scalo/src/sub/transport/routed.rs).
 
 ---
 
@@ -273,7 +273,7 @@ Source: [../../src/transport/](../../src/transport/) -- particularly
 - [syslog-receiving.md](syslog-receiving.md) -- the syslog listeners, who they let in, UDP loss
 - [grpc.md](grpc.md) -- gRPC `send_batch` blocks joined into one call
 - [http.md](http.md) -- HTTP sending: credentials, framing, failover, proxy, status answers
-- [http-counted-answer.md](http-counted-answer.md) -- HTTP answers that say how many records they stored
+- [http-counted-answer.md](http-counted-answer.md) -- HTTP answers that count the records delivered, dropped by a filter or dead-lettered
 - [otlp.md](otlp.md) -- OTLP log records and metrics to a collector
 - [otlp-receiving.md](otlp-receiving.md) -- OTLP over gRPC and HTTP on one port, as a transport or a service
 - [udp.md](udp.md) -- records one way over UDP, what repair covers and what was lost

@@ -21,10 +21,10 @@ How a batch gets from a caller to its destinations, and why. We benched four way
 
 ## Method
 
-The harness is `benches/delivery_path`. Each approach is one type behind one trait, picked by name. Each (approach, load, run) cell runs in a separate child process, so each cell's peak RSS and CPU stand alone.
+The harness is `crates/scalo-bench/benches/delivery_path`. Each approach is one type behind one trait, picked by name. Each (approach, load, run) cell runs in a separate child process, so each cell's peak RSS and CPU stand alone.
 
 ```text
-cargo bench --bench delivery_path --features transport-test-support -- \
+cargo bench -p scalo-bench --bench delivery_path --features transport-test-support -- \
     --approaches inline_sequential,per_record_futures --loads W1,W4 \
     --tier 1 --seconds 5 --runs 5 --control
 ```
@@ -39,7 +39,7 @@ cargo bench --bench delivery_path --features transport-test-support -- \
 
 ## Loads and the rule
 
-The loads live in `benches/delivery_path/loads.rs`.
+The loads live in `crates/scalo-bench/benches/delivery_path/loads.rs`.
 
 | Id | Pattern |
 | --- | --- |
@@ -62,7 +62,7 @@ A difference inside the run-to-run spread decides nothing. Where a call was clos
 
 ## Four approaches
 
-Differences from the inline send (`inline_sequential`), 10 rounds a cell. "ns" is inside the spread. The in-tree harness has `inline_sequential` and `per_record_futures`. The others ran from a harness branch.
+Differences from the inline send (`inline_sequential`), 10 rounds a cell. "ns" is inside the spread.
 
 The first table covers the closed-loop loads.
 

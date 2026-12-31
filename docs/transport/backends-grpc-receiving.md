@@ -43,4 +43,4 @@ transport:
 
 ---
 
-Source: [../../src/transport/grpc/](../../src/transport/grpc/).
+Source: [../../crates/scalo/src/sub/transport/grpc/](../../crates/scalo/src/sub/transport/grpc/).

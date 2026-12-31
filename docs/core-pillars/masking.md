@@ -12,7 +12,7 @@ Two cases differ. A trailing qualifier such as `value`, `header`, `pem`, `hash` 
 
 Letters in any script count, case-folded, so `ПАРОЛЬ` matches `пароль`. A name matches in the letters it is written in. `"p\u0061ssword":` in JSON text reads as `password`, but `pa\x73sword=`, `%70assword=`, `api\_key=` and `password` spelled with a Cyrillic or accented letter keep their values. List a name in another script as a sensitive field. A field with no letter or digit can match no name: `setup` rejects it with `LoggerError::SensitiveField`, and `MaskingLayer` and `mask_sensitive_string` skip it with one warning.
 
-The default list covers passwords, tokens, API keys, secrets, keys a qualifying word makes a credential (`signing_key`, `tls_key`, `ssh_key` and the rest, where `routing_key` is not one), auth and session values, certificates, connection strings, and personal data (`ssn`, `credit_card`, `card_number`, `cvv`, `pin`, `email`, `phone`). `tfn` and `medicare` are not on it, and `logger.scrub.pii.regions: [au]` masks them by value. scalo-py's logger uses the same list and the same rule, and both are checked against one corpus, `tests/fixtures/credential_masking_parity.json`.
+The default list covers passwords, tokens, API keys, secrets, keys a qualifying word makes a credential (`signing_key`, `tls_key`, `ssh_key` and the rest, where `routing_key` is not one), auth and session values, certificates, connection strings, and personal data (`ssn`, `credit_card`, `card_number`, `cvv`, `pin`, `email`, `phone`). `tfn` and `medicare` are not on it, and `logger.scrub.pii.regions: [au]` masks them by value. scalo-py's logger uses the same list and the same rule, and both are checked against one corpus, `crates/scalo/tests/fixtures/credential_masking_parity.json`.
 
 JSON mode walks the object tree, and a key naming a credential masks its whole value at any depth. A bare `key` or `value` is judged with its parent's name, so `"tls": {"key": ...}` and `"accepted_headers": [{"values": [...]}]` mask while `"partitioner": {"key": ...}` does not. Inside an array, a two-item array whose first item names a credential, the form a header list takes, masks its second item. A two-item array directly under a key is a list. Under a key holding the word `headers`, such as `request_headers`, every pair's value is masked whatever the header's name. That includes `["accept", "application/json"]`. Every string, the message included, is then masked by gitleaks' secret rules and as text, as below.
 
@@ -43,7 +43,7 @@ A quoted value runs to its closing quote, past escaped quotes. One that no unesc
 
 A `Name(...)` value such as `Some("...")` goes whole: the name is letters, digits and `_`, parentheses nest, and a quoted string inside may hold `)`, span lines, and close at its next quote when no unescaped one follows. One that does not close within 4096 bytes is masked to the end of the text, short of a line break that ends it. An unquoted value runs on across digit groups, so `pin: 1234 5678` goes whole. For `key::value` and Rust paths, see [Double-colon keys](#double-colon-keys).
 
-All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line holding a credential is written without its colour, since its escapes split `name=value` apart.
+All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line keeps its colour.
 
 | Input | Output |
 | --- | --- |
@@ -113,7 +113,7 @@ After any other credential key, a value whose first word is an authentication sc
 
 ### Double-colon keys
 
-A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A word after `::` with a single `:` behind it ends a path, such as the log target `app::auth:`, and isn't read as a key. A path such as `aws_sdk_secretsmanager::client` is left in clear, since `secretsmanager` isn't a credential word. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
+A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A word after `::` isn't read as a key when a colon follows it, as in the log target `app::auth:`, so the value in `app::password::abc` is left in clear. A path such as `aws_sdk_secretsmanager::client` is left in clear, since `secretsmanager` isn't a credential word. A JSON line's root `target` is never masked, since it is the module path tracing writes. Keep user data out of a target the code sets itself.
 
 A Hiera-style key such as `profile::db::password: x` is left in clear, here and in scalo-py, because in text it reads exactly like a log target. The `=` form, `profile::db::password=x`, is masked.
 

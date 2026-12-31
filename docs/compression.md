@@ -89,4 +89,4 @@ const SINK: Accepts = Accepts::new("sink.compression", &[Codec::None, Codec::Zst
 
 `Accepts::without_level()` refuses a level, and `Accepts::external()` takes a codec a dependency applies without scalo's engine. `Accepts::schema()` (with `config-schema`) gives the narrowed schema for a `schema_with` field.
 
-Source: [../src/compression/](../src/compression/).
+Source: [../crates/scalo/src/sub/compression/](../crates/scalo/src/sub/compression/).

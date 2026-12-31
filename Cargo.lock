@@ -6137,18 +6137,15 @@ version = "0.0.0"
 dependencies = [
  "aes-gcm",
  "arc-swap",
- "async-trait",
  "aws-config",
  "aws-lc-rs",
  "aws-sdk-secretsmanager",
  "axum",
  "backon",
  "base64 0.23.1",
- "bench-harness",
  "bytes",
  "clap",
  "crc32c",
- "criterion",
  "crossbeam-epoch",
  "dashmap",
  "dirs",
@@ -6209,6 +6206,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-platform-verifier",
+ "scalo-testkit",
  "schemars 1.2.3",
  "semver",
  "serde",
@@ -6217,7 +6215,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sigstore-verify",
- "sketches-ddsketch 0.4.2",
  "snap",
  "socket2",
  "sonic-rs",
@@ -6254,6 +6251,41 @@ dependencies = [
  "zeroize",
  "zstd",
 ]
+
+[[package]]
+name = "scalo-bench"
+version = "0.0.0"
+dependencies = [
+ "bench-harness",
+ "bytes",
+ "criterion",
+ "flate2",
+ "libc",
+ "metrics",
+ "metrics-exporter-prometheus",
+ "parking_lot 0.13.0",
+ "prost",
+ "rayon",
+ "rcgen",
+ "rdkafka",
+ "rustix",
+ "rustls",
+ "scalo",
+ "serde",
+ "serde_json",
+ "sketches-ddsketch 0.4.2",
+ "sonic-rs",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic",
+ "zstd",
+]
+
+[[package]]
+name = "scalo-testkit"
+version = "0.0.0"
 
 [[package]]
 name = "schannel"

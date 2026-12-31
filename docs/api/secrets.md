@@ -155,7 +155,7 @@ The `openbao` block's options, its `auth.method` fields, the TLS rules for an `h
 
 ## API surface
 
-`.get()`, `.get_file()`, `.refresh_all()`, `.health_check()`, `resolve()` and `resolve_optional()` are async. The rest are plain calls.
+`.get()`, `.get_file()`, `.refresh_all()`, `.health_check()`, `resolve()`, `resolve_optional()` and `resolve_reference()` are async. The rest are plain calls.
 
 <details>
 <summary>Methods, functions and types</summary>
@@ -203,4 +203,4 @@ The `openbao` block's options, its `auth.method` fields, the TLS rules for an `h
 - [../core-pillars/health.md](../core-pillars/health.md) -- wiring backend health into `/readyz`
 - [../auto-wiring.md](../auto-wiring.md) -- singleton model
 - [../feature-flags.md](../feature-flags.md) -- `secrets`, `secrets-vault`, `secrets-aws`, `secrets-all`
-- Source: [../../src/secrets/](../../src/secrets/)
+- Source: [../../crates/scalo/src/sub/secrets/](../../crates/scalo/src/sub/secrets/)

@@ -2,7 +2,7 @@
 
 A Kafka stage is sized by a byte budget with a time bound, so one config serves a laptop and a large cluster without re-tuning. This page covers the three batch sizes, the sizing profiles, the librdkafka property names the code uses, how the byte budget moves and wire compression.
 
-The sizing surface is `src/transport/kafka/config.rs`. Group behaviour is in [kafka-consumer.md](kafka-consumer.md), and the clients a transport builds and the raw librdkafka overrides are in [kafka-clients.md](kafka-clients.md). The governor and brake over this path are in [self-regulation.md](self-regulation.md) and [backpressure.md](backpressure.md).
+The sizing surface is `crates/scalo/src/sub/transport/kafka/config.rs`. Group behaviour is in [kafka-consumer.md](kafka-consumer.md), and the clients a transport builds and the raw librdkafka overrides are in [kafka-clients.md](kafka-clients.md). The governor and brake over this path are in [self-regulation.md](self-regulation.md) and [backpressure.md](backpressure.md).
 
 ## The three batch sizes
 
@@ -15,7 +15,7 @@ There are three batch sizes on the Kafka path, each on a different hop, and mixi
 | 3 | SEND, the producer | bytes the producer gathers per MessageSet | `batch.size` and `linger.ms` |
 
 - GET is accumulation on the broker: it waits up to `fetch.wait.max.ms` to fill `fetch.min.bytes` before it replies, within `fetch.max.bytes` and `max.partition.fetch.bytes`. Bigger GET batches mean fewer round trips and more throughput, at the cost of latency when traffic is thin.
-- PROCESS is the one that self-regulates. It's the byte budget (`src/governor/budget.rs`) the governed driver sizes sub-blocks by ([backpressure.md](backpressure.md)). GET and SEND are static librdkafka settings.
+- PROCESS is the one that self-regulates. It's the byte budget (`crates/scalo/src/sub/governor/budget.rs`) the governed driver sizes sub-blocks by ([backpressure.md](backpressure.md)). GET and SEND are static librdkafka settings.
 - SEND mirrors GET on the producer: `linger.ms` is the time bound and `batch.size` the byte bound. Records only batch when queued together. `KafkaTransport::send_batch` queues the whole block before it awaits a delivery report, and a loop that awaits each `send` pays one `linger.ms` window a record.
 
 The poll-safety cap (`max_poll_records`) is a fourth limit, by count, and no librdkafka property sets it. `KafkaTransport` reads `KafkaSizingConfig::effective_poll_cap()` when it's built and holds every `recv` and `recv_limited` to it, so a `max` or `max_chunk_size` above the cap returns the cap. A bigger batch needs `sizing.consumer.max_poll_records` raised. A receiving transport rejects a cap of 0 when it's built, because a receive always takes its first record.

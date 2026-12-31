@@ -115,14 +115,14 @@ Each wake reads every datagram ready, up to `udp_batch_size`, with `recvmmsg` on
 
 A datagram the kernel drops because the socket's receive buffer is full is lost before any read sees it. On Linux the receiver reads the socket's own count from `/proc/net/udp` and `/proc/net/udp6` every 10 s into `transport_dropped_total{reason="kernel"}`. A rising count wants a larger `udp_recv_buffer_bytes`, a larger `net.core.rmem_max`, or a faster `recv`. Elsewhere nothing reads it.
 
-`tests/syslog_udp_rate.rs` measures the datagrams a second `recv` hands over on loopback, ignored by default:
+`crates/scalo/tests/syslog_udp_rate.rs` measures the datagrams a second `recv` hands over on loopback, ignored by default:
 
 ```sh
-cargo nextest run --release --features transport-syslog --run-ignored only --no-capture -E 'test(syslog_udp_rate)'
+cargo nextest run -p scalo --release --features transport-syslog --run-ignored only --no-capture -E 'test(syslog_udp_rate)'
 ```
 
 To compare listeners, run the same flood against each. `syslog_udp_sender <host:port>` sends 200-byte datagrams from 4 threads for 5 s and prints what it sent. `syslog_udp_listener <ip:port>` runs scalo's listener and prints the datagrams it received. For another listener, read its received counter and the socket's `drops` column in `/proc/net/udp`. Pin the sender and the listener to separate CPU sets with `taskset -c`.
 
 ```sh
-cargo build --release --features transport-syslog --example syslog_udp_sender --example syslog_udp_listener
+cargo build -p scalo --release --features transport-syslog --example syslog_udp_sender --example syslog_udp_listener
 ```

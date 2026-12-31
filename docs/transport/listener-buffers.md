@@ -28,4 +28,4 @@ let listener = bind_tcp(addr, Some(GUARDED_RECV_BUFFER_BYTES)).await?;
 
 ---
 
-Source: [../../src/transport/listener.rs](../../src/transport/listener.rs).
+Source: [../../crates/scalo/src/sub/transport/listener.rs](../../crates/scalo/src/sub/transport/listener.rs).

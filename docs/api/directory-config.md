@@ -164,4 +164,4 @@ Every row down to `.delete_key()` is async. The last four are plain calls.
 
 - [../core-pillars/config.md](../core-pillars/config.md) -- app config cascade
 - [../feature-flags.md](../feature-flags.md) -- `directory-config`, `directory-config-git`
-- Source: [../../src/directory_config/](../../src/directory_config/)
+- Source: [../../crates/scalo/src/sub/directory_config/](../../crates/scalo/src/sub/directory_config/)

@@ -32,4 +32,4 @@ A `StatsContext` on a consumer of your own that takes partitions by `assign()` s
 
 ---
 
-Source: [../../src/transport/kafka/](../../src/transport/kafka/).
+Source: [../../crates/scalo/src/sub/transport/kafka/](../../crates/scalo/src/sub/transport/kafka/).

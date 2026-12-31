@@ -5,7 +5,7 @@
 #
 # License:   Apache-2.0
 # Copyright: (c) 2026 HYPERI PTY LIMITED
-"""Write benches/instr/fixtures/records.ndjson and benches/instr/digests.rs.
+"""Write crates/scalo-bench/benches/instr/fixtures/records.ndjson and crates/scalo-bench/benches/instr/digests.rs.
 
 The fixture is 64 JSON log lines, 136 B to 2.6 KiB. The seed is fixed, so every run
 writes the same bytes. Changing the output changes every arm's input fingerprint,
@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-INSTR = Path(__file__).resolve().parent.parent / "benches/instr"
+INSTR = Path(__file__).resolve().parent.parent / "crates/scalo-bench/benches/instr"
 FIXTURE = INSTR / "fixtures/records.ndjson"
 DIGESTS = INSTR / "digests.rs"
 MASK = (1 << 64) - 1
@@ -130,7 +130,7 @@ def digests(text: str) -> str:
     ]
     out = [
         "// Project:   scalo",
-        "// File:      benches/instr/digests.rs",
+        "// File:      crates/scalo-bench/benches/instr/digests.rs",
         "// Purpose:   Each arm's committed one-batch digest, from the fixture alone",
         "// Language:  Rust",
         "//",

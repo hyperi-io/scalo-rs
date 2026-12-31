@@ -86,7 +86,7 @@ At start the loop sets `pipeline_delivery_guarantee{guarantee, reason}` to 1:
 | `source_cannot_ack` | `best_effort` | Pipe, memory, syslog or UDP source, or file with no section |
 | `unarmed` | `best_effort` | Push source, acks on, loop does not arm it |
 
-A remote confirmation is `SinkConfirmation::Remote`: Kafka, gRPC, OTLP, and a `RoutedSender` whose routes all confirm remotely. `sink_cannot_confirm` includes a pipeline with neither `.sender(&sender)` nor `.sink_confirms(..)`, and `.sink_confirms(..)` declares a custom sink that does confirm. For `unarmed` the source answers at enqueue because its loop does not arm it.
+A remote confirmation is `SinkConfirmation::Remote`: Kafka, gRPC, OTLP, HTTP with `stored_count`, and a `RoutedSender` whose routes all confirm remotely. `sink_cannot_confirm` includes a pipeline with neither `.sender(&sender)` nor `.sink_confirms(..)`, and `.sink_confirms(..)` declares a custom sink that does confirm. For `unarmed` the source answers at enqueue because its loop does not arm it.
 
 A write to a sink that cannot confirm still counts as delivered: the metric reports the weaker guarantee rather than refusing to run. The other run loops set only the `unarmed` row.
 
@@ -147,9 +147,9 @@ The release waits up to `sync_interval_ms` (500 ms) plus the flush. Declare the 
 - [batch-engine-run-loops.md](batch-engine-run-loops.md) -- the run loops
 - [dlq-delivery.md](dlq-delivery.md) -- the DLQ's `flush` barrier and confirmed writes
 - [../transport/README.md](../transport/README.md) -- `release` and the receive traits
-- [`../../src/worker/engine/pipeline.rs`](../../src/worker/engine/pipeline.rs)
-- [`../../src/transport/ack.rs`](../../src/transport/ack.rs)
-- [`../../src/transport/kafka/acks.rs`](../../src/transport/kafka/acks.rs)
+- [`../../crates/scalo/src/sub/worker/engine/pipeline.rs`](../../crates/scalo/src/sub/worker/engine/pipeline.rs)
+- [`../../crates/scalo/src/sub/transport/ack.rs`](../../crates/scalo/src/sub/transport/ack.rs)
+- [`../../crates/scalo/src/sub/transport/kafka/acks.rs`](../../crates/scalo/src/sub/transport/kafka/acks.rs)
 
 ---
 

@@ -20,7 +20,7 @@ That OpenSSL is built with `--openssldir=/etc/ssl`, so it reads CA certificates 
 
 A local dev build with none of those set links the system `librdkafka-dev` dynamically.
 
-macOS has no prefix. There rdkafka-sys runs with `cmake-build` instead, building librdkafka (SSL, zstd, zlib), OpenSSL and zstd from source and linking them statically, so the build host needs `cmake` and the binary needs no Homebrew librdkafka. zlib is the system `libz`. The two features never meet on one target: `Cargo.toml` declares `rdkafka` once per target. That holds only under Cargo resolver 2 or later in the consuming workspace, which edition 2021 and 2024 packages get by default. A virtual workspace must set `resolver = "2"` or `"3"` itself, or resolver 1 merges the macOS features into the Linux build.
+macOS has no prefix. There rdkafka-sys runs with `cmake-build` instead, building librdkafka (SSL, zstd, zlib), OpenSSL and zstd from source and linking them statically, so the build host needs `cmake` and the binary needs no Homebrew librdkafka. zlib is the system `libz`. The two features never meet on one target: `crates/scalo/Cargo.toml` declares `rdkafka` once per target. That holds only under Cargo resolver 2 or later in the consuming workspace, which edition 2021 and 2024 packages get by default. A virtual workspace must set `resolver = "2"` or `"3"` itself, or resolver 1 merges the macOS features into the Linux build.
 
 librdkafka, OpenSSL, `rdkafka` and `rdkafka-sys` take each release with no 7-day cooldown: they are mature, very widely used libraries, and staying current outweighs the delay. The versions are still pinned with checksums.
 
@@ -192,9 +192,9 @@ packages on the runner.
 
 scalo links glibc dynamically, so the rule is **glibc(runtime image)
 >= glibc(build host)**. A binary built against a newer glibc fails at
-startup on an older one (`version 'GLIBC_x.yz' not found`). The default `base_image` is [`DEFAULT_BASE_IMAGE`](../../src/deployment/registry.rs), pinned by digest, and its glibc is newer than the Debian trixie CI builders', so a binary built there runs on the default.
+startup on an older one (`version 'GLIBC_x.yz' not found`). The default `base_image` is [`DEFAULT_BASE_IMAGE`](../../crates/scalo/src/sub/deployment/registry.rs), pinned by digest, and its glibc is newer than the Debian trixie CI builders', so a binary built there runs on the default.
 
-`tier_a_dockerfile_with_native_deps_builds` (`tests/e2e/contract_artefacts.rs`) builds a generated Dockerfile for the default base with a distro package and a signed third-party repo, then checks both libraries are in the image.
+`tier_a_dockerfile_with_native_deps_builds` (`crates/scalo/tests/e2e/contract_artefacts.rs`) builds a generated Dockerfile for the default base with a distro package and a signed third-party repo, then checks both libraries are in the image.
 
 If you OVERRIDE `deployment.base_image`, keep its glibc >= the build
 host's (Debian trixie, glibc 2.41):
@@ -270,4 +270,4 @@ The public native-deps items, each with its job.
 - [contract.md](contract.md) -- `native_deps` field on the contract
 - [artefacts.md](artefacts.md) -- the generated APT block in `Dockerfile.runtime`
 - [../feature-flags.md](../feature-flags.md) -- which features pull which deps
-- Source: [../../src/deployment/native_deps.rs](../../src/deployment/native_deps.rs)
+- Source: [../../crates/scalo/src/sub/deployment/native_deps.rs](../../crates/scalo/src/sub/deployment/native_deps.rs)

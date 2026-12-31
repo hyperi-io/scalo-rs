@@ -62,4 +62,4 @@ An entry naming a codec this build lacks (snappy without `compression-snappy`), 
 - [tiered-sink-spill.md](tiered-sink-spill.md) -- what the drain reads, and how it is sized and synced
 - [tiered-sink-metrics.md](tiered-sink-metrics.md) -- `tiered_sink_drain_held`, `tiered_sink_drain_stalled` and the dead-letter series
 - [dlq.md](dlq.md) -- the DLQ the drain writes to
-- [`../../src/tiered_sink/drainer.rs`](../../src/tiered_sink/drainer.rs)
+- [`../../crates/scalo/src/sub/tiered_sink/drainer.rs`](../../crates/scalo/src/sub/tiered_sink/drainer.rs)

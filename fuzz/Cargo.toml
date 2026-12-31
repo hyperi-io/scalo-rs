@@ -16,7 +16,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
-scalo = { path = "..", default-features = false, features = [
+scalo = { path = "../crates/scalo", default-features = false, features = [
     "transport",
     "worker-batch",
     "compression",

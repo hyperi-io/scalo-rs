@@ -116,7 +116,7 @@ pushes via OTLP. With **both** `metrics` and `otel-metrics`, a `metrics-util`
 `FanoutBuilder` composes the two recorders so every macro records to both --
 `/metrics` for scrape, OTLP for push. Call `mgr.shutdown_otel()` before exit to
 flush the batch exporter, or lose the last interval's data. See
-[`OtelMetricsConfig`](../../src/metrics/otel_types.rs) for endpoint / protocol /
+[`OtelMetricsConfig`](../../crates/scalo/src/sub/metrics/otel_types.rs) for endpoint / protocol /
 batching config.
 
 The endpoint (`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, then `OTEL_EXPORTER_OTLP_ENDPOINT`, then `metrics.otel.endpoint`) is `http://localhost` by default. `http://` naming no port takes 4317 under `grpc` and 4318 under `http`, `https://` naming none keeps 443, and a named port is used as given. On `http`, `/v1/metrics` is appended unless the endpoint ends in it.
@@ -208,4 +208,4 @@ The global recorder installs once per process. The first `MetricsManager` instal
 - [tracing.md](tracing.md) -- OTel tracing, which is configured apart from OTel metrics
 - [../runtime/service-runtime.md](../runtime/service-runtime.md) -- `ServiceRuntime` wiring the manager
 - [../auto-wiring.md](../auto-wiring.md), [../feature-flags.md](../feature-flags.md)
-- Source: [`src/metrics/mod.rs`](../../src/metrics/mod.rs), [`src/metrics/manifest.rs`](../../src/metrics/manifest.rs) and [`src/metrics/service.rs`](../../src/metrics/service.rs)
+- Source: [`crates/scalo/src/sub/metrics/mod.rs`](../../crates/scalo/src/sub/metrics/mod.rs), [`crates/scalo/src/sub/metrics/manifest.rs`](../../crates/scalo/src/sub/metrics/manifest.rs) and [`crates/scalo/src/sub/metrics/service.rs`](../../crates/scalo/src/sub/metrics/service.rs)

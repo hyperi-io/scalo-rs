@@ -111,7 +111,7 @@ The drift check fails, one line per field, when:
 
 `enum_values` is a closed set a consumer validates against. `suggested_values` is a list a UI offers while still taking any value, and needs no `schema_path`. A field with neither list and no `schema_path` isn't checked: a knob read from a free-form map has no schema option to name. Rust runs this as `check_catalogue_against_schema`.
 
-`tests/fixtures/reflectable-config/` is a reference pair emitted from a small config: an undocumented enum (`enum`), a documented enum (`oneOf` of `const`), an `Option` of an enum, a nested struct, an array of structs and a map of structs holding an array of enums, with every catalogue field joined.
+`crates/scalo/tests/fixtures/reflectable-config/` is a reference pair emitted from a small config: an undocumented enum (`enum`), a documented enum (`oneOf` of `const`), an `Option` of an enum, a nested struct, an array of structs and a map of structs holding an array of enums, with every catalogue field joined.
 
 ## Secret marker
 

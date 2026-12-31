@@ -35,7 +35,7 @@ When the shutdown token fires, the loop closes the source and runs every block i
 - A permanent sink error stops the drain at once and is returned as the run's error, as it is before shutdown.
 - A source that returns nothing for 5 s without reporting `Closed` ends the drain.
 
-The source is closed when the method returns, so the app's own final flush comes after it. Source: [`driver.rs`](../../src/worker/engine/driver.rs).
+The source is closed when the method returns, so the app's own final flush comes after it. Source: [`driver.rs`](../../crates/scalo/src/sub/worker/engine/driver.rs).
 
 ---
 
@@ -65,4 +65,4 @@ An app that runs several pipelines names each with `.listener(name)`, so each pu
 - [batch-engine.md](batch-engine.md) -- the engine, its phases, configuration and API surface
 - [acknowledgements.md](acknowledgements.md) -- pieces, release and the guarantee metric
 - [tiered-sink.md](tiered-sink.md) -- common sink target for the run loops
-- [`../../src/worker/engine/driver.rs`](../../src/worker/engine/driver.rs)
+- [`../../crates/scalo/src/sub/worker/engine/driver.rs`](../../crates/scalo/src/sub/worker/engine/driver.rs)

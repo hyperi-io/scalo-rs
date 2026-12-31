@@ -14,7 +14,7 @@ wiring.
 
 It installs the resulting `SdkTracerProvider` as the **global** OTel tracer
 provider. This matters: the transport propagation layer
-([`transport::propagation`](../../src/transport/propagation.rs)) reads
+([`transport::propagation`](../../crates/scalo/src/sub/transport/propagation.rs)) reads
 `opentelemetry::Context::current()` to format outgoing `traceparent` headers.
 Without a global provider there is no current context to read, and the
 distributed trace breaks at every transport hop.
@@ -187,4 +187,4 @@ The scrub reads `logger.max_line_bytes` (16,000) of text in one span: its name a
 - [logging.md](logging.md) -- `tracing::info!` inside a span attaches the log to the span
 - [../transport/README.md](../transport/README.md) -- per-transport propagation
 - [../auto-wiring.md](../auto-wiring.md), [../feature-flags.md](../feature-flags.md)
-- Source: [`src/otel_tracing/mod.rs`](../../src/otel_tracing/mod.rs), [`src/transport/propagation.rs`](../../src/transport/propagation.rs)
+- Source: [`crates/scalo/src/sub/otel_tracing/mod.rs`](../../crates/scalo/src/sub/otel_tracing/mod.rs), [`crates/scalo/src/sub/transport/propagation.rs`](../../crates/scalo/src/sub/transport/propagation.rs)

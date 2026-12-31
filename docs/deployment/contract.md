@@ -403,4 +403,4 @@ hook that exposes the contract to the CLI. These pages sit around the contract.
 - [../auto-wiring.md](../auto-wiring.md) -- singleton pattern
 - [../integration.md](../integration.md) -- `ServiceApp` trait
 - [../feature-flags.md](../feature-flags.md) -- `deployment`, `cli`
-- [contract.rs](../../src/deployment/contract.rs) -- the `DeploymentContract` source
+- [contract.rs](../../crates/scalo/src/sub/deployment/contract.rs) -- the `DeploymentContract` source

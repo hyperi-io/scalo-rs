@@ -21,4 +21,4 @@ transport:
 - Limits: `in_flight` or `max_batch_bytes` of 0 is refused at build, unless `enabled` is false.
 - Counters: `transport_coalesced_calls_total`, and the `_blocks_total` and `_records_total` they carried. `transport_coalesced_timeouts_total` counts blocks withdrawn at the deadline. A failed call counts once, however many blocks it carried.
 
-Source: [../../src/transport/grpc/coalesce.rs](../../src/transport/grpc/coalesce.rs).
+Source: [../../crates/scalo/src/sub/transport/grpc/coalesce.rs](../../crates/scalo/src/sub/transport/grpc/coalesce.rs).

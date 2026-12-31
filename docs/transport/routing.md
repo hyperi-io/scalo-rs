@@ -212,7 +212,7 @@ That holds for `send` and `send_to`. The block and fan-out forms (`send_batch`, 
 
 </details>
 
-Source: [../../src/transport/routed.rs](../../src/transport/routed.rs).
+Source: [../../crates/scalo/src/sub/transport/routed.rs](../../crates/scalo/src/sub/transport/routed.rs).
 
 ---
 

@@ -13,9 +13,11 @@
 # MAX_REGRESSION slower (default 0.05, five percent). CRITERION_DIR defaults to
 # $CARGO_TARGET_DIR/criterion, else target/criterion.
 #
-#   git switch <base>   && cargo bench --features rules --bench rules_benchmark -- --save-baseline base
-#   git switch <change> && cargo bench --features rules --bench rules_benchmark -- --baseline base
+#   git switch <base>   && cargo bench -p scalo-bench --features rules --bench rules_benchmark -- --save-baseline base
+#   git switch <change> && cargo bench -p scalo-bench --features rules --bench rules_benchmark -- --baseline base
 #   scripts/bench-gate.sh
+#
+# A <base> older than crates/ has no scalo-bench: leave `-p scalo-bench` out there.
 #
 # Needs jq.
 
