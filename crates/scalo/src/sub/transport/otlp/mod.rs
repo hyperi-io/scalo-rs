@@ -502,6 +502,7 @@ impl OtlpTransport {
             Duration::from_secs(config.reload_interval_secs),
         );
         let wire = source.wire()?;
+        let files = files.built();
         let filter_engine = TransportFilterEngine::new(
             &[],
             &config.filters_out,

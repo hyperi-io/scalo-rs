@@ -24,7 +24,7 @@ The last two share one Kafka and one OpenBao container per run. `kafka_tls_floor
 
 Full adds the rest of the real-broker tests (`kafka_send_batch`, `kafka_recv_runtime`, `kafka_pause_gate`, `kafka_consumer_outage`, `dlq_kafka_durable`, `kafka_tls`, the `e2e::kafka` modules), the OpenBao rotation tests in `secrets_refresh`, the `e2e::contract_artefacts` docker builds, and the ignored OTLP collector, Prometheus and operational tests.
 
-The proofs are the `#[cfg(kani)]` modules beside the decoders. Each covers every input up to a size. `[workspace.metadata.kani]` in the root `Cargo.toml` names their features, so a proof behind another feature needs it added there. A proof through `format!` or a value built on the heap takes over 5 minutes, so stub the first with `crate::no_text` and prove the reader rather than what it builds.
+The proofs are the `#[cfg(kani)]` modules beside the decoders. Each covers every input within the bounds its harness sets. `[workspace.metadata.kani]` in the root `Cargo.toml` names their features, so a proof behind another feature needs it added there. A proof through `format!` or a value built on the heap is too slow to run, so stub the first with `crate::no_text` and prove the reader rather than what it builds.
 
 ## Services, one instance each per run
 

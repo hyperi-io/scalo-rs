@@ -43,7 +43,7 @@ A quoted value runs to its closing quote, past escaped quotes. One that no unesc
 
 A `Name(...)` value such as `Some("...")` goes whole: the name is letters, digits and `_`, parentheses nest, and a quoted string inside may hold `)`, span lines, and close at its next quote when no unescaped one follows. One that does not close within 4096 bytes is masked to the end of the text, short of a line break that ends it. An unquoted value runs on across digit groups, so `pin: 1234 5678` goes whole. For `key::value` and Rust paths, see [Double-colon keys](#double-colon-keys).
 
-All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line holding a credential is written without its colour, since its escapes split `name=value` apart.
+All of it writes `[CREDENTIAL_FIELD_REDACTED]` in place. A coloured text line keeps its colour.
 
 | Input | Output |
 | --- | --- |
@@ -113,7 +113,7 @@ After any other credential key, a value whose first word is an authentication sc
 
 ### Double-colon keys
 
-A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A word after `::` with a single `:` behind it ends a path, such as the log target `app::auth:`, and isn't read as a key. A path such as `aws_sdk_secretsmanager::client` is left in clear, since `secretsmanager` isn't a credential word. A JSON line's root `target` is never masked, since it is the module path tracing writes and holds no user data.
+A key may be joined to its value by `::`, so `password::abc` becomes `password::[CREDENTIAL_FIELD_REDACTED]`. A word after `::` isn't read as a key when a colon follows it, as in the log target `app::auth:`, so the value in `app::password::abc` is left in clear. A path such as `aws_sdk_secretsmanager::client` is left in clear, since `secretsmanager` isn't a credential word. A JSON line's root `target` is never masked, since it is the module path tracing writes. Keep user data out of a target the code sets itself.
 
 A Hiera-style key such as `profile::db::password: x` is left in clear, here and in scalo-py, because in text it reads exactly like a log target. The `=` form, `profile::db::password=x`, is masked.
 

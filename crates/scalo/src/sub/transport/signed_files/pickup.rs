@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::format::{Name, Part};
 use super::outbox::{names, remove, step};
-use crate::io::{sync_dir, sync_file, write_durable};
+use crate::io::{same_file, sync_dir, sync_file, write_durable};
 
 const MARK: &str = "picked_up.json";
 
@@ -32,7 +32,8 @@ struct Mark {
 }
 
 pub(super) struct Pickup {
-    outbox: PathBuf,
+    /// The sender's folders, `outbox` the first.
+    ours: [PathBuf; 3],
     to: PathBuf,
     mark_file: PathBuf,
     generation: Uuid,
@@ -50,7 +51,7 @@ impl Pickup {
     /// Go on from the mark in `root`. A lost one copies again what is kept.
     pub(super) fn open(
         root: &Path,
-        outbox: PathBuf,
+        ours: [PathBuf; 3],
         to: PathBuf,
         generation: Uuid,
         last: Arc<AtomicU64>,
@@ -72,8 +73,8 @@ impl Pickup {
         };
         let mark = mark.filter(|mark: &Mark| mark.generation == generation);
         last.store(mark.map_or(0, |mark| mark.last), Ordering::Release);
-        Ok(Self {
-            outbox,
+        let pickup = Self {
+            ours,
             to,
             mark_file,
             generation,
@@ -81,15 +82,33 @@ impl Pickup {
             is_marked: true,
             list: 0,
             _lock: lock,
-        })
+        };
+        pickup.is_apart().map(|()| pickup)
+    }
+
+    /// Refuse a `to` that is one of the sender's folders, by any path: a file
+    /// copied onto itself counts as a copy, which lets a full disk drop it.
+    fn is_apart(&self) -> io::Result<()> {
+        // One that isn't there yet can be mounted later.
+        let Ok(to) = fs::metadata(&self.to) else {
+            return Ok(());
+        };
+        for ours in &self.ours {
+            if same_file(&fs::metadata(ours)?, &to) {
+                let why = format!("pickup_path is {}, the sender's folder", ours.display());
+                return Err(io::Error::new(ErrorKind::InvalidInput, why));
+            }
+        }
+        Ok(())
     }
 
     /// Copy every file after the mark, then the newest list. A mark that can't be
     /// written stops neither: each file copied is one a full disk can lose.
     pub(super) fn run(&mut self) -> io::Result<()> {
+        self.is_apart()?;
         let mut marked = if self.is_marked { Ok(()) } else { self.mark() };
         let last = self.last.load(Ordering::Acquire);
-        let (files, newest_list) = look(last, || names(&self.outbox))?;
+        let (files, newest_list) = look(last, || names(&self.ours[0]))?;
         for manifest in &files {
             let data = Name {
                 part: Part::Data,
@@ -122,7 +141,7 @@ impl Pickup {
         let name = name.to_string();
         let temp = self.to.join(format!(".{name}.tmp"));
         let copy = || {
-            let mut from = File::open(self.outbox.join(&name))?;
+            let mut from = File::open(self.ours[0].join(&name))?;
             // Made new, since another user can put a link here for the write to follow.
             remove(&temp)?;
             let mut to = File::create_new(&temp)?;

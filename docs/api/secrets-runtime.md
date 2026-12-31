@@ -14,7 +14,7 @@ An entry is keyed on the source's name and a digest of what it reads and the log
 
 An AWS login is told apart by `AWS_ROLE_ARN`, `AWS_PROFILE` or a long-lived `AKIA` key id. Two apps on temporary keys or an instance role with none of those set share entries, so give each its own `secrets.cache.directory`. That is the file's absolute path, the OpenBao address, namespace, path and key, or the AWS region, endpoint, secret id and key. Two apps sharing a cache directory with a same-named source that points elsewhere never read each other's entry.
 
-`SecretsError::is_authoritative()` is true for `NotFound`, `Forbidden` and `PendingDeletion`: the backend said the secret is gone or refused. No cached copy is served. For OpenBao that means a 404, or a 403 to a token that can read its own lookup. A 403 to a token that can't is a bad token, served stale. For AWS it means `ResourceNotFoundException`, `AccessDeniedException` or `InvalidRequestException` for a secret scheduled for deletion. scalo-py shares the table, [`secrets_stale_parity.json`](../../crates/scalo/tests/fixtures/secrets_stale_parity.json).
+`SecretsError::is_authoritative()` is true for `NotFound`, `Forbidden` and `PendingDeletion`: the backend said the secret is gone or refused. No cached copy is served. For OpenBao that means a 404, or a 403 to a token that can read its own lookup. A 403 to a token that can't is a bad token: AppRole and Kubernetes log in again and read once more, and if that fails too the value is served stale. For AWS it means `ResourceNotFoundException`, `AccessDeniedException` or `InvalidRequestException` for a secret scheduled for deletion. scalo-py shares the table, [`secrets_stale_parity.json`](../../crates/scalo/tests/fixtures/secrets_stale_parity.json).
 
 ---
 

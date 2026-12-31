@@ -910,6 +910,8 @@ impl<S: Sender + 'static> Task<S> {
         let count = records.len();
         self.holds = match sent {
             Sent::Held(_) => self.holds.saturating_add(1),
+            // Part of a block, whose rest goes on in halves at the next hold.
+            Sent::Stored if self.search.is_some() => self.holds,
             Sent::Stored | Sent::Refused(_) => 0,
         };
         match sent {
@@ -920,6 +922,9 @@ impl<S: Sender + 'static> Task<S> {
                 self.note_link(true);
                 self.failures = 0;
                 self.note_stored(count, bytes, took);
+                if self.search.is_none() {
+                    self.holds = 0;
+                }
                 self.finish(count).await;
             }
             Sent::Held(asked) => {

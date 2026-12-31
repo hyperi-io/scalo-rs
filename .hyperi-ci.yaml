@@ -87,6 +87,9 @@ quality:
     - tool: cargo-semver-checks
       id: "2.15.2"
       reason: "TransportConfig gains signed_files. AnySender, AnyReceiver, AnyToken and TransportType gain SignedFiles and are non_exhaustive. InFlightBudget::max_bytes is no longer const, and the DLQ's Kafka backend loses entries_written and write_errors. Consumers move in lockstep per docs/migrations/2.15.2.md."
+    - tool: cargo-semver-checks
+      id: "2.15.4"
+      reason: "HttpTransportConfig gains stored_count, header_files and reload_interval_secs, and SignedFilesConfig gains drop_sent_when_full. Consumers move in lockstep per docs/migrations/2.15.4.md."
 test:
   enabled: true
   coverage: false

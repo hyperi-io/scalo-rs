@@ -17,7 +17,7 @@
 //! - Components register a closure that returns their current [`HealthStatus`]
 //! - [`is_healthy`](HealthRegistry::is_healthy) requires ALL components healthy
 //! - [`is_ready`](HealthRegistry::is_ready) requires NO components unhealthy
-//!   (degraded is acceptable for readiness)
+//!   (degraded is acceptable for readiness), bar those in `health.report_only`
 //! - Empty registry is considered healthy (vacuously true)
 
 use std::collections::BTreeSet;

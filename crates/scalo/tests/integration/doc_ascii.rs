@@ -1,13 +1,13 @@
 // Project:   scalo
 // File:      crates/scalo/tests/integration/doc_ascii.rs
-// Purpose:   Keep every doc comment under src/, tests/, benches/ ASCII
+// Purpose:   Keep every doc comment of the workspace's crates ASCII
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Doc comments ship in rustdoc and in every config schema derived from
-//! them, so they stay ASCII. tests/ and benches/ are held to the same bar.
+//! them, so they stay ASCII. Tests and benches are held to the same bar.
 
 use std::path::{Path, PathBuf};
 

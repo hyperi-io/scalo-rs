@@ -6286,9 +6286,6 @@ dependencies = [
 [[package]]
 name = "scalo-testkit"
 version = "0.0.0"
-dependencies = [
- "tempfile",
-]
 
 [[package]]
 name = "schannel"

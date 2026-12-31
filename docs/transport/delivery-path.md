@@ -62,7 +62,7 @@ A difference inside the run-to-run spread decides nothing. Where a call was clos
 
 ## Four approaches
 
-Differences from the inline send (`inline_sequential`), 10 rounds a cell. "ns" is inside the spread. The in-tree harness has `inline_sequential` and `per_record_futures`. The others ran from a harness branch.
+Differences from the inline send (`inline_sequential`), 10 rounds a cell. "ns" is inside the spread.
 
 The first table covers the closed-loop loads.
 

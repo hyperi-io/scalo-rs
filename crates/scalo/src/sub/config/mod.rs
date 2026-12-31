@@ -1050,7 +1050,7 @@ mod tests {
 
     /// Which env vars reach the cascade, from the shared table scalo-py runs
     /// too. `P__DATABASE__HOST` is the spelling the contract's secret groups
-    /// use, and it once landed at `_database.host`, a key nothing reads.
+    /// use.
     #[test]
     fn env_vars_reach_the_cascade_per_the_shared_table() {
         let table: serde_json::Value = serde_json::from_str(include_str!(

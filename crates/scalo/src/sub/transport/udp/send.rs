@@ -213,7 +213,7 @@ impl UdpTransport {
             Some(encode())
         };
         let Some((Some(packets), sent)) = made else {
-            return misfit(&self.address, "a message doesn't fit its packets");
+            return misfit(&self.address, datagram, "a message doesn't fit its packets");
         };
         let (done, answer) = oneshot::channel();
         let job = Job {
@@ -250,16 +250,20 @@ impl UdpTransport {
     }
 }
 
-fn misfit(address: &str, what: &str) -> SendResult {
+fn misfit(address: &str, datagram_bytes: usize, what: &str) -> SendResult {
     UdpTransport::count_send_error();
-    tracing::error!(address, "one-way UDP: {what}");
+    tracing::error!(address, datagram_bytes, "one-way UDP: {what}");
     SendResult::Fatal(TransportError::Config(format!("udp {address}: {what}")))
 }
 
 /// Count and log a message the socket didn't take whole.
-fn not_sent(address: &str, error: &io::Error) -> SendResult {
+fn not_sent(address: &str, datagram_bytes: usize, error: &io::Error) -> SendResult {
     if is_too_long(error) {
-        return misfit(address, "datagram_bytes is over what the path takes");
+        return misfit(
+            address,
+            datagram_bytes,
+            "datagram_bytes is over what the path takes",
+        );
     }
     tracing::warn!(address, error = %error, "one-way UDP can't send");
     UdpTransport::count_backpressured();
@@ -541,7 +545,7 @@ impl Task {
         drop(sent);
         // Counted here, since a caller that went away counts nothing.
         let result = result.map_or_else(
-            |error| not_sent(&self.setup.address, &error),
+            |error| not_sent(&self.setup.address, size, &error),
             |()| SendResult::Ok,
         );
         let _ = job.done.send(result);
@@ -855,7 +859,10 @@ mod tests {
         .unwrap();
         let capture = Capture::default();
         let recording = metrics::set_default_local_recorder(&capture);
-        std::assert_matches!(misfit(&sender.address, "too long"), SendResult::Fatal(_));
+        std::assert_matches!(
+            misfit(&sender.address, 1400, "too long"),
+            SendResult::Fatal(_)
+        );
         assert_eq!(counted(&capture), (1, 0));
         // No task takes the message.
         let link = Link {

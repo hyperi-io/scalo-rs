@@ -55,7 +55,7 @@ impl Tokens {
         Ok(Some(Self {
             accepted: Arc::new(ArcSwap::from_pointee(accepted)),
             configured: Arc::new(configured.to_vec()),
-            files,
+            files: files.built(),
         }))
     }
 

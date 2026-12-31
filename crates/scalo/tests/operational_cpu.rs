@@ -7,7 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Operational CPU test (CRITICAL). Not a code-block test -- it drives the real harness
-//! ([`examples/cpu_loadgen.rs`]) under a genuine cgroup `--cpus` cap via docker
+//! (`crates/scalo/examples/cpu_loadgen.rs`) under a genuine cgroup `--cpus` cap via docker
 //! and asserts the KERNEL outcome with a with/without control:
 //!
 //! - cap=on  -> parks idle workers, burns ~only the burst's CPU

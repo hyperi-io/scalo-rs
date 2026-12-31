@@ -11,9 +11,7 @@
 //!
 //! Validates the design assumptions:
 //!
-//! - `BackgroundSink::try_push` is ~100 ns happy path (the consumer hot
-//!   path target -- slower than this means we've regressed the headline
-//!   guarantee).
+//! - `BackgroundSink::try_push` takes ~100 ns when the queue has room.
 //! - `ActorHandle::try_send` is in the same ballpark (~100 ns).
 //! - Both stay below 500 ns p99 under contention from many concurrent
 //!   producers.

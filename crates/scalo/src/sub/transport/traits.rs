@@ -366,9 +366,9 @@ pub trait TransportSender: TransportBase {
 
     /// What this sender's `Ok` proves about delivery.
     ///
-    /// Drives the `pipeline_delivery_guarantee` metric only: a sink that
-    /// cannot confirm still counts its `Ok` as delivered. The default is
-    /// [`SinkConfirmation::None`]; Kafka, gRPC, OTLP and HTTP with
+    /// The `pipeline_delivery_guarantee` metric reads it, and a store-and-forward
+    /// relay warns at open about `None`. An `Ok` counts as delivered either way.
+    /// The default is [`SinkConfirmation::None`]. Kafka, gRPC, OTLP and HTTP with
     /// `stored_count` confirm [`Remote`](SinkConfirmation::Remote).
     fn confirms_delivery(&self) -> SinkConfirmation {
         SinkConfirmation::None

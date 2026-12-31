@@ -1,6 +1,6 @@
 // Project:   scalo
 // File:      crates/scalo-bench/benches/parse_guard.rs
-// Purpose:   JSON depth guard cost against the byte-at-a-time guard it replaced
+// Purpose:   JSON depth guard cost against a byte-at-a-time guard
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -8,8 +8,7 @@
 
 //! JSON depth guard benchmarks.
 //!
-//! Every input runs through the byte-at-a-time guard the block scan replaced,
-//! through [`json_depth_within`], and through a `sonic_rs::Value` parse of the
+//! Every input runs through a byte-at-a-time guard, through [`json_depth_within`], and through a `sonic_rs::Value` parse of the
 //! same bytes for scale. Each iteration guards every record of the input once.
 //!
 //! - `identity_events`: 24 generated records shaped like an identity
@@ -37,7 +36,7 @@ const IDENTITY_EVENTS: usize = 24;
 /// Nesting of the deep input, four levels inside the default bound.
 const DEEP: usize = 60;
 
-/// The byte-at-a-time guard the block scan replaced, the baseline it is measured against.
+/// The baseline: a guard that reads a byte at a time.
 #[inline(never)]
 fn byte_guard(payload: &[u8], max: usize) -> bool {
     let mut depth: usize = 0;

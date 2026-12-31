@@ -334,7 +334,7 @@ socket2 = { version = ">=0.6.7, <0.7", optional = true }
 # recvmmsg batching for the UDP listeners and GSO for the one-way sender, one read per datagram where the OS has no batch call.
 quinn-udp = { version = ">=0.6.3, <0.7", default-features = false, optional = true }
 
-# `default-features = false` drops native-tls and OpenSSL, and `rustls-tls` keeps HTTPS.
+# `default-features = false` drops native-tls and OpenSSL, and `rustls` keeps HTTPS.
 reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["json", "rustls"], optional = true }
 backon = { version = ">=1.7.1, <2", optional = true }
 # The HTTP-date form of `Retry-After`. A finished fixed-format parser with no dependencies.

@@ -156,7 +156,7 @@ impl Files {
     pub(crate) const LONGEST_WAIT: Duration = Duration::from_secs(5);
 
     /// The files as they are now. Call it before the client is built from
-    /// them, so a change during the build is seen by the next check.
+    /// them, then [`built`](Self::built).
     pub(crate) fn new(transport: &'static str, watched: Vec<Watched>, interval: Duration) -> Self {
         let digest = Some(digest(&watched));
         Self {
@@ -169,6 +169,17 @@ impl Files {
                 checked: Instant::now(),
             })),
         }
+    }
+
+    /// The client has been built. The next check builds it again when a file
+    /// changed meanwhile, though it may have been put back since.
+    pub(crate) fn built(mut self) -> Self {
+        let now = digest(&self.watched);
+        if let Some(seen) = Arc::get_mut(&mut self.seen) {
+            let seen = seen.get_mut();
+            seen.digest = seen.digest.filter(|before| *before == now);
+        }
+        self
     }
 
     /// Run `rebuild` off the runtime's workers when a file changed since the
@@ -274,6 +285,22 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    /// The first client was built from a file that has been put back since.
+    #[tokio::test]
+    async fn a_file_that_changes_under_the_first_build_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        tokio::fs::write(&path, "first").await.unwrap();
+        let files = Files::new("test", vec![path.clone().into()], Duration::ZERO);
+        tokio::fs::write(&path, "second").await.unwrap();
+        let files = files.built();
+        tokio::fs::write(&path, "first").await.unwrap();
+        for is_new in [true, false] {
+            let has_changed = files.check(Check::Now, Files::LONGEST_WAIT, || Ok(()));
+            assert_eq!(has_changed.await, is_new);
+        }
+    }
 
     /// Files put back while a client was being built from them are read again,
     /// though they are what the client before it was built from.

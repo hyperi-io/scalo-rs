@@ -464,7 +464,6 @@ impl Sender {
             .collect::<TransportResult<Vec<StatusCode>>>()?;
 
         let count = check_headers(config, &targets)?;
-        // Before the first read, so a change during it is seen.
         let files = Files::new(
             "http",
             config
@@ -475,6 +474,7 @@ impl Sender {
             Duration::from_secs(config.reload_interval_secs),
         );
         let file_headers = file_headers(&config.header_files)?;
+        let files = files.built();
 
         let builder = builder
             .redirect(redirect_policy(config.follow_redirects))
@@ -622,6 +622,8 @@ impl Sender {
     /// What `status` and the headers with it say about a body of `records`.
     fn answer(&self, status: StatusCode, headers: &HeaderMap, records: usize) -> Answer {
         match (classify(status, &self.success), &self.count) {
+            // A refusal of the body's size, which halving answers.
+            (_, Some(_)) if status == StatusCode::PAYLOAD_TOO_LARGE => Answer::Reject,
             // Accepted isn't stored, unless the config lists it.
             (Answer::Delivered, Some(_))
                 if status == StatusCode::ACCEPTED && self.success.is_empty() =>
@@ -631,10 +633,7 @@ impl Sender {
             (Answer::Delivered, Some(count)) if !count.confirms(headers, records) => {
                 Answer::Unstored(LinkFault::Unconfirmed)
             }
-            // A size stays a refusal of the body, which halving answers.
-            (Answer::Reject, Some(_)) if status != StatusCode::PAYLOAD_TOO_LARGE => {
-                Answer::Unstored(LinkFault::Refused)
-            }
+            (Answer::Reject, Some(_)) => Answer::Unstored(LinkFault::Refused),
             (answer, _) => answer,
         }
     }

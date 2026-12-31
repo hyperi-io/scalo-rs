@@ -35,7 +35,7 @@ Each `AuthError` variant is below, with whether the failure is transient.
 | `Shared` | A failure another caller's acquisition already reported | as the failure it reports |
 | `Refused` | The endpoint answered with a non-2xx status | 408, 429 and 5xx yes, any other status no |
 | `Malformed` | A 2xx answer that is not a credential | no |
-| `Endpoint` | The token URL is neither https nor loopback | no |
+| `Endpoint` | The token URL doesn't parse, or is neither `https` nor `http` on loopback | no |
 | `Client` | The exchange's HTTP client could not be built | no |
 | `Unavailable` | The consumer could not supply the credential | no |
 

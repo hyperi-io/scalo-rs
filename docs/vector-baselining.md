@@ -11,4 +11,4 @@
 cargo bench -p scalo-bench --bench baseline --features transport
 ```
 
-The bench needs the `transport` feature (`required-features` in `Cargo.toml`). App-level comparisons on the same records live in the app repos.
+The bench needs the `transport` feature (`required-features` in `crates/scalo-bench/Cargo.toml`). App-level comparisons on the same records live in the app repos.

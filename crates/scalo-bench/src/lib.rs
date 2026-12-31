@@ -6,7 +6,7 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! What more than one bench uses.
+//! The scaling loops, and the folder a bench runs in.
 
 use std::path::Path;
 
@@ -15,8 +15,8 @@ pub mod scaling;
 #[cfg(feature = "testcontainers")]
 pub use rdkafka;
 
-/// Go to the repo's root when cargo started this bench in its crate's folder, so
-/// a relative path is the caller's.
+/// Go to the repo's root when cargo started this bench in its crate's folder. A
+/// relative path is then read from the root.
 ///
 /// # Panics
 ///

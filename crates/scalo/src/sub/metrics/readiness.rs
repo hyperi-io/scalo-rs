@@ -23,8 +23,8 @@
 //!   feature, which `cli-service` pulls: no registered component may be
 //!   `Unhealthy`.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use super::ReadinessFn;
 
@@ -79,8 +79,10 @@ impl ReadyAnswer {
 pub(crate) struct Readiness {
     check: RwLock<Option<ReadinessFn>>,
     phase: AtomicU8,
-    /// Whether the app's check failed when it was last read.
-    check_failed: AtomicBool,
+    /// The reads of the app's check begun, and the last to end with whether it
+    /// failed.
+    reads: AtomicU64,
+    last_read: Mutex<(u64, bool)>,
 }
 
 impl Readiness {
@@ -111,8 +113,19 @@ impl Readiness {
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
+        let read = self.reads.fetch_add(1, Ordering::Relaxed);
         let is_ready = check.is_none_or(|check| check());
-        let had_failed = self.check_failed.swap(!is_ready, Ordering::Relaxed);
+        let had_failed = {
+            let mut last = self
+                .last_read
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // One that began earlier can end later, with an older answer.
+            if read < last.0 {
+                return is_ready;
+            }
+            std::mem::replace(&mut *last, (read, !is_ready)).1
+        };
         match (had_failed, is_ready) {
             (false, false) => tracing::warn!("not ready: the app's readiness check fails"),
             (true, true) => tracing::info!("the app's readiness check passes again"),
@@ -154,6 +167,8 @@ pub(crate) type ReadinessSlot = Arc<Readiness>;
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicBool;
+
     use super::*;
 
     fn state(phase: ServicePhase, check: Option<bool>) -> Readiness {
@@ -205,6 +220,23 @@ mod tests {
         assert_eq!(readiness.answer(), ReadyAnswer::NotReady);
         drop(failing);
         assert_eq!(readiness.answer(), ReadyAnswer::Ready);
+    }
+
+    /// A read that began before another and ended after it changes nothing.
+    #[test]
+    fn an_older_answer_of_the_app_check_is_not_the_last() {
+        let readiness = Arc::new(Readiness::default());
+        let (weak, is_first) = (Arc::downgrade(&readiness), AtomicBool::new(true));
+        readiness.set_check(Arc::new(move || {
+            let is_older = is_first.swap(false, Ordering::Relaxed);
+            if is_older {
+                let newer = weak.upgrade().expect("in use").app_ready();
+                assert!(!newer);
+            }
+            is_older
+        }));
+        assert!(readiness.app_ready());
+        assert_eq!(*readiness.last_read.lock().unwrap(), (1, true));
     }
 
     /// The app's check is named once when it begins to fail and once when it's

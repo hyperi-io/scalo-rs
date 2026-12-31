@@ -36,11 +36,11 @@ Each profile is a row of lists in one table, by IANA name, and an exception's na
 
 `public-web` replaces the exception a client used to need for a public site. It still sends ML-KEM-1024 first, so a site with X25519MLKEM768 or classical groups costs one more round trip. Its client handshakes count in `tls_client_handshakes_total` under `exception="public-web"` when no exception is set. A server, a listener's `tls:` section and a Kafka connection reject it at load.
 
-rustls has no SecP384r1MLKEM1024, so scalo builds it from rustls's own P-384 and ML-KEM-1024 groups as RFC 10024 lays it out: codepoint 0x11ED, the P-384 share before the ML-KEM-1024 key or ciphertext, and the ECDHE secret before the ML-KEM secret. `crates/scalo/src/sub/tls/hybrid.rs` holds it, and `crates/scalo/src/sub/tls/openssl_interop_tests.rs` agrees it with OpenSSL 3.5 in both directions. `cnsa2` lists ML-KEM-1024 first, because CNSA 2.0 prefers it and `cnsa2` connections are mostly scalo to scalo.
+SecP384r1MLKEM1024 is rustls's own, laid out as RFC 10024 says: codepoint 0x11ED, the P-384 share before the ML-KEM-1024 key or ciphertext, and the ECDHE secret before the ML-KEM secret. `crates/scalo/src/sub/tls/openssl_interop_tests.rs` agrees it with OpenSSL 3.5 in both directions. `cnsa2` lists ML-KEM-1024 first, because CNSA 2.0 prefers it and `cnsa2` connections are mostly scalo to scalo.
 
 The Go releases that agree each group are in [tls-profiles-peers.md](tls-profiles-peers.md#go-peers).
 
-A client sends a key share for its first group. A server takes the first group in the client's list that it has, and asks for that share in one more round trip when the client didn't send it. Two `cnsa2` ends agree ML-KEM-1024 on TLS 1.3 and AES-256-GCM. `cnsa2-strict` agrees only with a peer that has ML-KEM-1024 and an ML-DSA-87 chain, and refuses a P-384 server. `crates/scalo/src/sub/tls/matrix_tests.rs` runs each pair, and each exception axis, through the one builder on each side.
+A client sends a key share for its first group. A server takes the first group in the client's list that it has, and asks for that share in one more round trip when the client didn't send it. Two `cnsa2` ends agree ML-KEM-1024 on TLS 1.3 and AES-256-GCM. `cnsa2-strict` agrees only with a peer that has ML-KEM-1024, and its client only with a server on an ML-DSA-87 chain. Its server asks for no client certificate until `client_auth` does. `crates/scalo/src/sub/tls/matrix_tests.rs` runs each pair, and each exception axis, through the one builder on each side.
 
 ## TLS 1.2 and the key share
 

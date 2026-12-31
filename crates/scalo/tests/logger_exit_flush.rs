@@ -31,7 +31,7 @@ const LINES: usize = 8_000;
 
 /// Reads with a pause after each, enough to back the queue up while the child
 /// logs. The rest run at full speed, so draining stays inside the exit flush's
-/// one-second deadline on a loaded host.
+/// two-second deadline on a loaded host.
 const PAUSED_READS: usize = 32;
 
 fn log_lines(format: LogFormat) {

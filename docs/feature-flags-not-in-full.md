@@ -15,7 +15,7 @@ These features are left out of `full` because they are diagnostic, smoke-test or
 
 `wasm` is the runtime and the other two add test guests and an OCI pull on top of it.
 
-- `wasm` -- `scalo::wasm`: WebAssembly component plugins on the wasmtime LTS that [`Cargo.toml`](../Cargo.toml) pins, under CPU, memory, table, stack and import caps, loaded only when a trusted signer signed them. Pulls `wasmtime` with Cranelift, `wasmtime-wasi`, `sigstore-verify`, `sha2`, `arc-swap` and `metrics-core`. Out of `full` because it adds a compiler to the build. See [api/wasm.md](api/wasm.md).
+- `wasm` -- `scalo::wasm`: WebAssembly component plugins on the wasmtime LTS that [`Cargo.toml`](../crates/scalo/Cargo.toml) pins, under CPU, memory, table, stack and import caps, loaded only when a trusted signer signed them. Pulls `wasmtime` with Cranelift, `wasmtime-wasi`, `sigstore-verify`, `sha2`, `arc-swap` and `metrics-core`. Out of `full` because it adds a compiler to the build. See [api/wasm.md](api/wasm.md).
 - `wasm-test-support` -- `wasm` plus `wat` so tests can write guests as WAT. Never in a shipping build.
 - `wasm-oci` -- `wasm` plus `scalo::wasm::oci`, which pulls a plugin's `.wasm` and signature layers from an OCI registry over HTTPS. Pulls `oci-client` and its reqwest TLS stack on the aws-lc-rs provider. Out of `full`. Nothing calls the pull by default. See [api/wasm.md](api/wasm.md#pulling-from-a-registry).
 
@@ -44,7 +44,7 @@ These features give tests a real broker, a real proxy or send-path fixtures.
 
 ## Logging and grippo
 
-`Cargo.toml`'s `full` list leaves these five out.
+The `full` list in `crates/scalo/Cargo.toml` leaves these five out.
 
 - `logger-phone` -- `logger` + phone numbers masked by value in log lines, through grippo's `scrub-phone`. Its `rlibphonenumber` crate needs `protoc` at build time.
 - `grippo-format-http` -- grippo's HTTP request and response parser.

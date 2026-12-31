@@ -326,7 +326,4 @@ mod tests {
             assert_eq!(error.is_authoritative(), forget, "{row}: {error}");
         }
     }
-
-    // Integration tests would require LocalStack or real AWS credentials
-    // They should be in tests/integration/
 }

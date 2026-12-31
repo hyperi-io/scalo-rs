@@ -17,6 +17,8 @@
 #   git switch <change> && cargo bench -p scalo-bench --features rules --bench rules_benchmark -- --baseline base
 #   scripts/bench-gate.sh
 #
+# A <base> older than crates/ has no scalo-bench: leave `-p scalo-bench` out there.
+#
 # Needs jq.
 
 set -euo pipefail

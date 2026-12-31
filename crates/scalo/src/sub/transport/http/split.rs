@@ -76,15 +76,15 @@ impl BodySplit {
         })
     }
 
-    /// `body`'s records.
-    pub(super) fn parts<'a>(&self, body: &'a [u8]) -> BodyParts<'a> {
+    /// `body`'s records, of which its sender says there are `sent`.
+    pub(super) fn parts<'a>(&self, body: &'a [u8], sent: Option<usize>) -> BodyParts<'a> {
         let body = crate::framing::without_bom(body);
         match self {
             Self::Single => BodyParts::Whole,
             Self::JsonArray => array_parts(body),
-            Self::Ndjson => ndjson_parts(body),
+            Self::Ndjson => ndjson_parts(body, sent),
             Self::Json => match array_parts(body) {
-                BodyParts::Whole => ndjson_parts(body),
+                BodyParts::Whole => ndjson_parts(body, sent),
                 parts => parts,
             },
             Self::Framed(framing) => match framing.decode(body, &LIMITS) {
@@ -117,25 +117,39 @@ fn array_parts(body: &[u8]) -> BodyParts<'_> {
 }
 
 /// An NDJSON body's lines, when there are two or more and the first is one
-/// whole JSON value, which a pretty-printed object's `{` line is not. None when
-/// every line is blank.
-fn ndjson_parts(body: &[u8]) -> BodyParts<'_> {
+/// whole JSON value, which a pretty-printed object's `{` line is not.
+///
+/// A body of `sent` records has none when every line is blank. Of two or more it
+/// has none with any blank line, which can stand for an empty record and make up
+/// for one that holds a line break.
+fn ndjson_parts(body: &[u8], sent: Option<usize>) -> BodyParts<'_> {
     let first = body
         .split(|&b| b == b'\n')
         .map(<[u8]>::trim_ascii)
         .find(|line| !line.is_empty());
     let Some(first) = first else {
-        return BodyParts::Each(Vec::new());
+        return match sent {
+            Some(_) => BodyParts::Each(Vec::new()),
+            None => BodyParts::Whole,
+        };
     };
     if !(json_depth_within(first, MAX_PARSE_DEPTH) && parses(first)) {
         return BodyParts::Whole;
     }
     match Ndjson.decode(body, &LIMITS) {
         Err(FramingError::TooManyRecords { max }) => BodyParts::TooMany(max),
+        Ok(decoded) if sent > Some(1) && decoded.records.len() != line_count(body) => {
+            BodyParts::Each(Vec::new())
+        }
         Ok(decoded) if decoded.records.len() >= 2 => BodyParts::Each(decoded.records),
         // One line is one record, sent as it came.
         Ok(_) | Err(_) => BodyParts::Whole,
     }
+}
+
+/// The lines of `body`, blank ones included.
+fn line_count(body: &[u8]) -> usize {
+    memchr::memchr_iter(b'\n', body).count() + usize::from(body.last() != Some(&b'\n'))
 }
 
 /// Whether `json` is one whole JSON value. The parse recurses per level, so

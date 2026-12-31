@@ -11,12 +11,12 @@ No baseline is recorded yet. The counts come once `hyperi-ci bench table` builds
 Run it on a quiet Linux host with `perf` access, one job at a time.
 
 1. Check the 1-minute load is under 0.1 (`uptime`).
-2. Build unpinned: `hyperi-ci bench install-runner`, then `cargo bench -p scalo-bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack --no-run`.
-3. Pick a P-core on a hybrid CPU (CPU 0 below), and warm it for 45 s (`taskset -c 0 timeout 45 sh -c 'while :; do :; done'`).
-4. Run pinned: `env GLIBC_TUNABLES=glibc.malloc.tcache_count=4096 taskset -c 0 cargo bench -p scalo-bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack -- --default-tool=perf`.
+2. Build unpinned: `hyperi-ci bench install-runner`, `GUNGRAUN_RUNNER` exported as the path it prints, then `cargo bench -p scalo-bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack --no-run`.
+3. Pick two physical cores, P-cores on a hybrid CPU (CPUs 0 and 2 below), and warm each for 45 s (`taskset -c 0 timeout 45 sh -c 'while :; do :; done'`). W7 and W8 run a worker on the second.
+4. Run pinned: `env GLIBC_TUNABLES=glibc.malloc.tcache_count=4096 taskset -c 0,2 cargo bench -p scalo-bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack -- --default-tool=perf`.
 5. To run one workload, add a filter. It matches the whole `FILE::GROUP::FUNCTION::ID` path, so W4 is `'*::dlq_entry::*'`.
 
-The bench fails when a count isn't N x B, a batch digest differs from the arm's entry in `crates/scalo-bench/benches/instr/digests.rs`, or a thread starts or ends during the run. With `BENCH_ROWS_FILE` set, each arm's teardown appends one `BENCH_ROW` JSON line to it. A plain `cargo bench` runs the checks and records no row.
+The bench fails when a count isn't N x B, a batch digest differs from the arm's entry in `crates/scalo-bench/benches/instr/digests.rs`, or a thread starts or ends during the run. With `BENCH_ROWS_FILE` set, each arm's teardown appends one `BENCH_ROW` JSON line to it. Without it, step 4 runs the checks and records no row.
 
 The target compiles on Windows and macOS to an empty `main`, because Gungraun is Linux only.
 
@@ -52,7 +52,7 @@ W2 is the routed sender over two memory transports as custom routes `a` and `b`.
 | `one_route_b64` | every record to `a`, one sender, one call |
 | `two_routes_b64` | records alternating `a` and `b`, grouped by sender |
 
-W3 is what the gRPC sender does to a batch before the wire. It enters `crates/scalo/src/sub/transport/grpc/batch.rs`, the prost encode and `crates/scalo/src/sub/compression/engine.rs`. Setup checks each encoded arm's output decodes back to the fixture with prost, flate2 and zstd. `gzip_b64` and `zstd_b64` are an A/B pair.
+W3 turns a batch into its protobuf message. It enters `crates/scalo/src/sub/transport/grpc/batch.rs`, the prost encode and `crates/scalo/src/sub/compression/engine.rs`. The gRPC sender frames its records itself and leaves compression to tonic, so W3 doesn't cover it. Setup checks each encoded arm's output decodes back to the fixture with prost, flate2 and zstd. `gzip_b64` and `zstd_b64` are an A/B pair.
 
 | Arm | Adds |
 | --- | --- |

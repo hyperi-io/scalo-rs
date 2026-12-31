@@ -7,7 +7,7 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 //! Operational memory test (CRITICAL). This is NOT a code-block test -- it drives the real harness
-//! ([`examples/mem_loadgen.rs`]) under a genuine cgroup `--memory` limit via
+//! (`crates/scalo/examples/mem_loadgen.rs`) under a genuine cgroup `--memory` limit via
 //! docker and asserts the KERNEL outcome with a with/without control:
 //!
 //! - cap=on  -> survives and backpressures (rejected > 0)

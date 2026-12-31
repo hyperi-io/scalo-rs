@@ -98,7 +98,7 @@ duplicated cgroup file reads.
 
 ## XDG / container-aware paths
 
-`RuntimePaths` in [`runtime.rs`](../../crates/scalo/src/sub/runtime/mod.rs) is the path
+`RuntimePaths` in [`runtime/mod.rs`](../../crates/scalo/src/sub/runtime/mod.rs) is the path
 resolver -- it returns the right directory for config, secrets,
 data, temp, logs, cache, and runtime files for the current
 environment. In a container (K8s, Docker or Container) the paths sit under the base path, and on bare metal they follow XDG:
@@ -133,10 +133,10 @@ let cfg_path = paths.config_dir.join("settings.yaml");
 
 ## API surface
 
-The main public items of `env.rs` and `runtime.rs`:
+The main public items of `scalo::env` and `scalo::runtime`:
 
 <details>
-<summary>The env.rs and runtime.rs items</summary>
+<summary>The scalo::env and scalo::runtime items</summary>
 
 | Item | Purpose |
 | --- | --- |

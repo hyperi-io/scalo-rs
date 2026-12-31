@@ -409,6 +409,33 @@ async fn a_refused_record_does_not_send_those_before_it_for_ever() {
     assert_eq!(all[stored.len()..], ["bad", "c", "d"]);
 }
 
+/// Once part of a block was stored, the rest goes on in halves at the next hold,
+/// so a long block isn't stored many times over.
+#[tokio::test]
+async fn each_part_before_a_refused_record_is_stored_few_times() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    far.takes_each.store(true, Ordering::Relaxed);
+    *far.forbids.lock() = Some("5".into());
+    let relay = StoreForward::open(&patient(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let block: Vec<Record> = (0..8).map(|n| record(&n.to_string())).collect();
+    relay.store(&block).await.unwrap();
+    let tries = HALVE_AFTER as usize + 20;
+    until(|| far.tries.load(Ordering::Relaxed) > tries).await;
+    let stored = far.stored.lock().clone();
+    let times = |n: usize| {
+        stored
+            .iter()
+            .filter(|payload| **payload == *n.to_string())
+            .count()
+    };
+    let whole = HALVE_AFTER as usize;
+    let want = [1, 1, 1, 1, 2, 0, 0, 0].map(|more| if more == 0 { 0 } else { whole + more });
+    assert_eq!(std::array::from_fn(times), want);
+}
+
 /// After an outage long enough for single records, the blocks are as large as
 /// they were before it.
 #[tokio::test]

@@ -1821,7 +1821,7 @@ async fn only_a_full_count_is_a_delivery() {
         // A count on a refusal confirms nothing.
         (400, &["2"], Got::Reject, held.clone(), refused),
         (422, &[], Got::Reject, held.clone(), refused),
-        (413, &[], Got::TooLarge, Got::TooLarge, None),
+        (413, &["2"], Got::TooLarge, Got::TooLarge, None),
         (401, &[], Got::Hold, held.clone(), misconfigured),
         (404, &[], Got::Hold, held.clone(), misconfigured),
         (500, &["2"], held.clone(), held.clone(), None),
@@ -1854,6 +1854,23 @@ async fn only_a_full_count_is_a_delivery() {
             assert!(request.body.ends_with(b"\n"), "{case}: the last line ends");
         }
     }
+}
+
+/// A counted sender halves a body its endpoint finds too large, whatever
+/// `success_status` lists.
+#[tokio::test]
+async fn a_counted_413_is_a_refusal_when_listed_as_success() {
+    let server = Server::start(|_| reply(413, &[("x-records-stored", "1")])).await;
+    let config = HttpTransportConfig {
+        stored_count: Some(crate::transport::StoredCount::new(
+            "x-records-sent",
+            "x-records-stored",
+        )),
+        success_status: vec![200, 413],
+        ..HttpTransportConfig::sender(&server.url())
+    };
+    let result = sender(&config).await.send_batch(&[record(None, "1")]).await;
+    assert_eq!(got(&result), Got::TooLarge, "{result:?}");
 }
 
 /// An endpoint that doesn't confirm a body leaves it to the next one, and each
@@ -2272,6 +2289,9 @@ async fn a_body_that_reads_as_other_records_is_refused() {
     for (name, sent, body, status, stored) in [
         ("ndjson", "2", "hello\n{\"a\":1}\n", 413, None),
         ("ndjson", "3", "1\n\n2\n", 413, None),
+        // `1` with `2` in one record, and an empty record after it.
+        ("ndjson", "2", "1\n2\n \n", 413, None),
+        ("json", "2", "1\n2\n\n", 413, None),
         ("ndjson", "1", "1\n2\n", 413, None),
         // An empty record by itself.
         ("ndjson", "1", "\n", 413, None),

@@ -306,8 +306,8 @@ async fn records_outlive_kills_behind_a_proxy_that_lies() {
 }
 
 /// Over HTTP, an ingest that turns blocks down every way it can, then takes them.
-/// Only a block it calls too large is halved. The rest wait whole, and no record
-/// is lost or set aside.
+/// Only a block it calls too large is halved, with fewer than ten refusals in a
+/// row, and no record is lost or set aside.
 #[cfg(feature = "transport-http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_http_ingest_gets_every_record_whatever_it_answers() {

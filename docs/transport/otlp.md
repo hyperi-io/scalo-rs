@@ -101,7 +101,7 @@ A collector's success often means "in memory", and a proxy can answer success by
 - a size still halves the block, and a record too big by itself is the one `Reject`
 - an outbound `drop` filter is rejected at build, because it answers `Ok` for a record that was never sent. A `dlq` filter is allowed
 
-`link_fault()` says why the last answer took nothing: `Unconfirmed`, `StatusNotStored(202)`, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. Each start and end is logged once. Logs and metrics have a fault each, and `link_fault()` gives the logs' first. A collector that refuses one block for good holds everything behind it, so alert on it.
+`link_fault()` says why the last answer took nothing: `Unconfirmed`, `StatusNotStored` with any 2xx but 200, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. Each start and end is logged once. Logs and metrics have a fault each, and `link_fault()` gives the logs' first. A collector that refuses one block for good holds everything behind it, so alert on it.
 
 ## Metrics
 

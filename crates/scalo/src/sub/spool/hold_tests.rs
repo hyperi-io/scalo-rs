@@ -979,6 +979,9 @@ async fn a_pop_leaves_what_no_peek_returned() {
         }
         // Reads into the next segment, so the first is opened again.
         assert_eq!(spool.peek_many(4, u64::MAX).await.unwrap().len(), 4);
+        // Neither removes anything, so `pop` still expects the item in front.
+        spool.pop_many(0).await.unwrap();
+        assert!(spool.pop_many(5).await.is_err(), "{policy:?}");
         remove(&path.join("0.q"));
         for _ in 0..2 {
             std::assert_matches!(spool.pop().await, Err(SpoolError::Queue(_)), "{policy:?}");

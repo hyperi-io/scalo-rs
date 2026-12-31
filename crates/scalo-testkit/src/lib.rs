@@ -18,8 +18,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use tempfile::TempDir;
-
 /// A password for test configs and refused-credential cases: random per test
 /// process, so no credential sits in the source.
 pub fn test_password() -> &'static str {
@@ -101,7 +99,8 @@ const DLQ_FILE: &str = "dlq.ndjson";
 
 /// Every line a file DLQ wrote under `path` for `service`, oldest first: the
 /// files a rotation moved aside, then the current file. A daily rotation can
-/// fall between two writes, so the current file alone can miss entries.
+/// fall between two writes, so the current file alone can miss entries. A directory
+/// that can't be listed has none.
 pub fn dlq_file_lines(path: &Path, service: &str) -> Vec<String> {
     let Ok(listing) = std::fs::read_dir(path.join(service)) else {
         return Vec::new();
@@ -128,43 +127,4 @@ pub fn dlq_file_lines(path: &Path, service: &str) -> Vec<String> {
             body.lines().map(str::to_owned).collect::<Vec<_>>()
         })
         .collect()
-}
-
-/// Create a temporary directory with config files for testing.
-pub fn create_test_config_dir() -> (TempDir, PathBuf) {
-    let dir = TempDir::new().expect("failed to create temp dir");
-    let path = dir.path().to_path_buf();
-
-    std::fs::write(
-        path.join("defaults.yaml"),
-        r#"
-log_level: debug
-database:
-  host: localhost
-  port: 5432
-"#,
-    )
-    .expect("failed to write defaults.yaml");
-
-    std::fs::write(
-        path.join("settings.yaml"),
-        r#"
-app_name: test_app
-database:
-  username: testuser
-"#,
-    )
-    .expect("failed to write settings.yaml");
-
-    std::fs::write(
-        path.join("settings.development.yaml"),
-        r#"
-debug: true
-database:
-  password: devpassword
-"#,
-    )
-    .expect("failed to write settings.development.yaml");
-
-    (dir, path)
 }

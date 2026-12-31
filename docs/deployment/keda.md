@@ -238,12 +238,12 @@ The public KEDA items, each with its job.
 | `KedaContract::default()` | Defaults table above |
 | `KafkaLagTrigger::under(base)` / `::disabled()` | Trigger paths under `base`, or no Kafka trigger |
 | `DeploymentContract::unresolved_values_paths()` | Trigger paths `default_config` never sets |
-
-In a `KedaContract`, `enabled: false` turns KEDA off, as `keda: None` does.
-| `ScalingPressure` | Composite pressure source -- see `scaling/` module |
+| `ScalingPressure` | Composite pressure source -- see `scalo::scaling` |
 | `ScalingPressureConfig` | Gate thresholds (`memory_gate_threshold`, `enabled`), `runtime_feed` |
 | `ScalingComponent` | Single weighted component |
 | `PressureSnapshot` / `ComponentSnapshot` / `GateType` | Introspection types |
+
+In a `KedaContract`, `enabled: false` turns KEDA off, as `keda: None` does.
 
 ---
 

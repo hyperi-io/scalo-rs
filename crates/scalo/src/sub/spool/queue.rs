@@ -631,7 +631,6 @@ impl Spool {
     /// once the front has moved. An I/O error leaves the rest in the queue, and so
     /// does a segment file of theirs that has gone, or come back, since.
     pub async fn pop_many(&mut self, items: usize) -> Result<()> {
-        self.peeked = None;
         let peeked = self.peeked_many.take();
         let peeked =
             peeked.filter(|(front, count)| Some(*front) == self.front() && items <= *count);
@@ -664,6 +663,9 @@ impl Spool {
             self.finish_many(records);
             left = left.saturating_sub(records);
             self.taken_many(records, written);
+        }
+        if items > 0 {
+            self.peeked = None;
         }
         self.release_drained();
         self.peeked_many = self.front().map(|front| (front, count - items));

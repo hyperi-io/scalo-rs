@@ -993,6 +993,40 @@ async fn a_pickup_folder_that_is_away_fails_no_send() {
     assert_eq!(payloads(&site, "medium"), ["a0", "a1", "a2"]);
 }
 
+/// A file copied onto itself is no copy, whichever path leads there and whenever.
+#[tokio::test]
+async fn a_pickup_folder_of_the_senders_own_is_refused() {
+    let site = Site::new();
+    SignedFileSender::open(&site.config())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let link = site.path("link");
+    std::os::unix::fs::symlink(site.path("files/outbox"), &link).unwrap();
+    for own in ["files", "files/outbox", "files/staged", "link"] {
+        let config = SignedFilesConfig {
+            pickup_path: Some(site.path(own)),
+            ..site.config()
+        };
+        let error = SignedFileSender::open(&config).await.err();
+        std::assert_matches!(error, Some(TransportError::Config(why)) if why.contains("pickup_path"), "{own}");
+    }
+
+    fs::remove_file(&link).unwrap(); // allow-sync-in-async: one link
+    let config = SignedFilesConfig {
+        pickup_path: Some(link.clone()),
+        ..site.config()
+    };
+    let sender = SignedFileSender::open(&config).await.unwrap();
+    std::os::unix::fs::symlink(site.path("files/outbox"), &link).unwrap();
+    assert!(sender.send_batch(&block("a")).await.is_ok());
+    sender.close().await.unwrap();
+    let list = site.newest_list(&site.path("files/outbox"));
+    assert_eq!((list.last, list.not_picked_up), (1, 1));
+}
+
 /// A send told to try again counts as that and as no error.
 #[cfg(feature = "metrics")]
 #[tokio::test]

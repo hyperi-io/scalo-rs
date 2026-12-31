@@ -132,7 +132,7 @@ own default.
 
 `read_timeout_secs` ends a response whose next bytes take longer than that to arrive, and each read resets it. Unset, only `timeout_secs` bounds a stalled body.
 
-`tls` is the client section every scalo TLS client reads ([tls.md](tls.md), [../tls-profiles.md](../tls-profiles.md)), minus `server_name`: the URL's host is the name checked. The client builds it when created, so it needs a root store, or `trust: bundle` with CA files.
+`tls` is the client section every scalo TLS client reads ([tls.md](tls.md), [../tls-profiles.md](../tls-profiles.md)), minus `server_name`: the URL's host is the name checked. The client builds it when created, so `trust: bundle` needs its CA files by then. With no root store the client still builds, and every `https` server is untrusted.
 
 The client takes the machine's proxy from `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY` as reqwest does, except that a loopback address (`127.0.0.0/8`, `::1` or `localhost`) is always reached directly, never through a proxy.
 
@@ -176,7 +176,7 @@ Every request method but `.client()` keeps the retry loop and the request metric
 
 `SendOptions` holds the hooks of `.send_signed_with`, each off by default, and `.send_signed` is the call with none. `.observe` is called after each attempt sent, with its number, time, and status and headers or error. `.classify` is called with the status, headers and first `body_limit` bytes (16 KiB) of every non-2xx answer, and answers `Retry`, `Stop` or `Default`: `Retry` follows the same backoff, `Retry-After`, replay rule and `max_retries` as any retry, and an answer it lets through carries only that much body. `.ignore_statuses` lists statuses returned at once, never retried or classified, and counted as a success in `http_client_requests_total`. A rate limit is awaited before the call, and a header's metric is set in the observer.
 
-`require_secure_url` accepts `https`, or `http` on `localhost`, 127.0.0.0/8 or `::1`, and returns `InsecureEndpoint` for anything else. The error never holds the URL, so a credential in the query stays out of the log.
+`require_secure_url` accepts `https`, or `http` on `localhost`, 127.0.0.0/8 or `::1`, and returns `InsecureEndpoint` for anything else. With `allow_insecure` it takes any URL that parses. The error never holds the URL, so a credential in the query stays out of the log.
 
 ---
 

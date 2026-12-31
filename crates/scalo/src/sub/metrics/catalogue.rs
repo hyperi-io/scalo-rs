@@ -932,12 +932,12 @@ mod tests {
             .collect()
     }
 
-    /// A series scalo's source writes is in the manifest, and a series in the
-    /// manifest is one the source writes.
     /// Series grippo writes under scalo's `metrics` feature, which no scalo
     /// source names.
     const GRIPPO_WRITES: &[&str] = &["grippo_strmatch_regex_fallback_total"];
 
+    /// A series scalo's source writes is in the manifest, and a series in the
+    /// manifest is one the source writes.
     #[test]
     fn every_series_scalo_writes_is_in_the_manifest() {
         let census = metric_names();

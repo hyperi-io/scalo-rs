@@ -766,7 +766,7 @@ impl Outbox {
         let lock = Arc::clone(&self.lock);
         Pickup::open(
             root,
-            self.dir(OUTBOX),
+            [self.dir(OUTBOX), self.dir(STAGED), root.clone()],
             to,
             self.state.generation,
             last,

@@ -1467,7 +1467,8 @@ async fn ingest(
     };
 
     let body_len = body.len();
-    let (parts, in_flight) = split_body(state.split.clone(), body, in_flight).await;
+    let sent = count.and_then(|(_, sent)| sent);
+    let (parts, in_flight) = split_body(state.split.clone(), body, sent, in_flight).await;
     let records = match &parts {
         Split::Whole(_) => 1,
         Split::Each(records) => records.len(),
@@ -1549,11 +1550,12 @@ const SPLIT_OFF_WORKER_BYTES: usize = 64 * 1024;
 async fn split_body(
     split: split::BodySplit,
     body: bytes::Bytes,
+    sent: Option<usize>,
     in_flight: InFlight,
 ) -> (Split, InFlight) {
     let len = body.len();
     let run = move || {
-        let parts = match split.parts(&body) {
+        let parts = match split.parts(&body, sent) {
             split::BodyParts::Whole => Split::Whole(body.clone()),
             split::BodyParts::Each(records) => Split::Each(
                 records
