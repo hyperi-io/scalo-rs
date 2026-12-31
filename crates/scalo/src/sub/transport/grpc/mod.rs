@@ -70,10 +70,15 @@ pub(crate) use super::pending;
 mod incoming;
 mod passing;
 pub mod proto;
+mod receive;
 pub mod token;
 
 pub use super::hold::{HoldLadder, HoldLadderError, Rung, hold_budget};
 pub use config::{CoalesceConfig, GRPC_ACCEPTS, GrpcConfig};
+pub use receive::RecordRequest;
+pub(crate) use receive::Take;
+#[cfg(feature = "http-server")]
+pub use receive::{RecordHandler, RecordService};
 pub use token::GrpcToken;
 
 use super::ack::{
@@ -86,7 +91,7 @@ use super::proxy::Refusals;
 use super::queue_bytes::{QueueBytes, record_bytes};
 use super::tonic_channel::{ChannelTls, Channels};
 use super::traits::{RecvBatch, TransportBase, TransportReceiver, TransportSender, send_in_turn};
-use super::types::{Message, PayloadFormat, SendResult};
+use super::types::{Message, SendResult};
 use super::work_batch::{Record, WorkBatch};
 use crate::backoff::Backoff;
 use batch::{BlockId, Body, Framed, Sample};
@@ -277,11 +282,11 @@ pub(crate) fn admit(
 
 /// Answer a held request from its outcome: `OK` once every record was
 /// delivered, dropped by policy or dead-lettered, `Unavailable` otherwise.
-pub(crate) fn answer<T>(outcome: Outcome, response: T) -> Result<Response<T>, Status> {
+pub(crate) fn answer(outcome: Outcome) -> Result<(), Status> {
     match outcome {
         Outcome::Released(
             DeliveryStatus::Delivered | DeliveryStatus::Dropped | DeliveryStatus::Rejected,
-        ) => Ok(Response::new(response)),
+        ) => Ok(()),
         Outcome::Released(DeliveryStatus::Errored) => Err(Status::unavailable(
             "records not delivered downstream -- retry",
         )),
@@ -656,21 +661,6 @@ fn server_builder(config: &GrpcConfig) -> tonic::transport::Server {
     builder
 }
 
-/// The native service, reading and answering in every encoding this build
-/// compiles, within `max_message_size` both ways.
-fn native_server(
-    service: TransportServiceImpl,
-    max_message_size: usize,
-) -> proto::transport_server::TransportServer<TransportServiceImpl> {
-    let mut server = proto::transport_server::TransportServer::new(service)
-        .max_decoding_message_size(max_message_size)
-        .max_encoding_message_size(max_message_size);
-    for &encoding in super::tonic_channel::ACCEPTED_ENCODINGS {
-        server = server.accept_compressed(encoding).send_compressed(encoding);
-    }
-    server
-}
-
 /// A `Transport` service method: its name and its request path.
 struct Method {
     name: &'static str,
@@ -878,7 +868,7 @@ impl GrpcTransport {
             let (sd_tx, sd_rx) = oneshot::channel();
 
             // Native service
-            let transport_svc = TransportServiceImpl {
+            let queue = ReceiveQueue {
                 sender: tx.clone(),
                 sequence: sequence.clone(),
                 oversize: Arc::clone(&oversize),
@@ -888,7 +878,7 @@ impl GrpcTransport {
                 pressure: pressure.clone(),
             };
 
-            let transport_server = native_server(transport_svc, config.max_message_size);
+            let transport_server = receive::native_server(queue, config.max_message_size);
 
             // Build server with optional Vector compat
             let mut builder = server_builder(config);
@@ -901,15 +891,10 @@ impl GrpcTransport {
                     pending.clone(),
                 )
                 .with_queue_bytes(Arc::clone(&queue_bytes));
-                let mut vector_server =
-                    super::vector_compat::proto::vector::vector_server::VectorServer::new(
-                        vector_svc,
-                    )
-                    .max_decoding_message_size(config.max_message_size)
-                    .send_compressed(tonic::codec::CompressionEncoding::Gzip);
-                for &encoding in super::tonic_channel::ACCEPTED_ENCODINGS {
-                    vector_server = vector_server.accept_compressed(encoding);
-                }
+                let vector_server = super::vector_compat::source::vector_server(
+                    vector_svc,
+                    config.max_message_size,
+                );
 
                 // Hand the governor to the Vector-compat pushes, which shed on it
                 // as the native handlers do.
@@ -2184,15 +2169,8 @@ impl Drop for GrpcTransport {
     }
 }
 
-// --- Transport gRPC service implementation ---
-
-/// A request with fewer bytes than this is copied off the buffer it came in,
-/// which is 8 KiB at least and stays whole while any slice of it is held.
-const OWN_BELOW: usize = 4096;
-
-/// Internal service implementation that receives Push RPCs
-/// and forwards messages into the transport's mpsc channel.
-struct TransportServiceImpl {
+/// The transport's own queue, which `recv` takes from.
+struct ReceiveQueue {
     sender: mpsc::Sender<Message<GrpcToken>>,
     sequence: Arc<AtomicU64>,
     /// Where a `RouteBatch` too large for `sender` waits for `recv`.
@@ -2201,34 +2179,12 @@ struct TransportServiceImpl {
     queue_bytes: Arc<QueueBytes>,
     /// Responses held until their records are released.
     pending: Option<Arc<PendingRegistry>>,
-    /// Optional pressure governor (`governor` feature). `None` -> handlers
-    /// never consult it. `Some` rejects an inbound Push / batch record with
-    /// `Status::unavailable` while `UnifiedPressure::should_hold` holds --
-    /// pressure-driven shedding on top of the channel-full rejection.
+    /// Sheds requests while it holds intake, on top of a full queue.
     #[cfg(feature = "governor")]
     pressure: Option<Arc<crate::governor::UnifiedPressure>>,
 }
 
-impl TransportServiceImpl {
-    /// Wrap one `RouteBatch` record for `recv` under sequence number `seq`.
-    fn message(record: Record, seq: u64) -> Message<GrpcToken> {
-        // Auto means the sender did not pin a format. Detect from the lead
-        // byte so the receiver gets a concrete hint. Does NOT parse/decode.
-        let format = if record.metadata.format == PayloadFormat::Auto {
-            PayloadFormat::detect(&record.payload)
-        } else {
-            record.metadata.format
-        };
-        Message {
-            key: record.key,
-            payload: record.payload,
-            token: GrpcToken::new(seq),
-            timestamp_ms: record.metadata.timestamp_ms,
-            format,
-            headers: record.headers,
-        }
-    }
-
+impl ReceiveQueue {
     /// Count a refusal of a push while responses are held: `closed` for a
     /// closed receiver, `full` for a receive queue with no room.
     fn refused(&self, status: Status) -> Status {
@@ -2239,217 +2195,94 @@ impl TransportServiceImpl {
         }
         status
     }
+
+    /// Queue all of `messages` or none, so a retry of the whole request
+    /// repeats nothing.
+    fn queue(
+        &self,
+        count: usize,
+        messages: impl Iterator<Item = Message<GrpcToken>>,
+    ) -> Result<(), Status> {
+        // More than the channel can ever hold wait whole in their own slot.
+        if count > self.sender.max_capacity() {
+            return self.oversize.admit(messages.collect());
+        }
+        let permits = self.sender.try_reserve_many(count).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(()) => receiver_full(),
+            mpsc::error::TrySendError::Closed(()) => receiver_closed(),
+        })?;
+        for (permit, message) in permits.zip(messages) {
+            permit.send(message);
+        }
+        #[cfg(feature = "metrics")]
+        metrics::gauge!("transport_queue_size", "transport" => "grpc").set(
+            self.sender
+                .max_capacity()
+                .saturating_sub(self.sender.capacity()) as f64,
+        );
+        Ok(())
+    }
 }
 
-#[tonic::async_trait]
-impl proto::transport_server::Transport for TransportServiceImpl {
-    async fn push(
-        &self,
-        request: Request<proto::PushRequest>,
-    ) -> Result<Response<proto::PushResponse>, Status> {
-        // Shed before doing any work while the governor holds intake.
+impl Take for ReceiveQueue {
+    fn shed(&self) -> Result<(), Status> {
         #[cfg(feature = "governor")]
         shed_if_held(self.pressure.as_ref(), self.pending.as_deref())?;
-
-        let deadline = sender_deadline(request.metadata());
-        let req = request.into_inner();
-        let key: Option<Arc<str>> = req.metadata.get("topic").map(|s| Arc::from(s.as_str()));
-        let bytes = record_bytes(key.as_deref(), &req.payload, &[]);
-        let (seq, held) = admit(
-            self.pending.as_ref(),
-            &self.sequence,
-            deadline,
-            1,
-            bytes,
-            DeliveryStatus::Delivered,
-        )?;
-
-        // Extract W3C traceparent from incoming gRPC metadata.
-        #[cfg(feature = "transport-trace")]
-        if let Some(tp) = req.metadata.get(super::propagation::TRACEPARENT_HEADER)
-            && super::propagation::is_valid_traceparent(tp)
-        {
-            tracing::Span::current().record("traceparent", tp.as_str());
-        }
-
-        let format = if req.format == i32::from(proto::Format::Auto) {
-            PayloadFormat::detect(&req.payload)
-        } else {
-            batch::format_from_proto(req.format)
-        };
-
-        // Capture wire size before `req.payload` moves into the message.
-        let payload_len = req.payload.len();
-
-        // `req.payload` is prost `Bytes` (`.bytes(".")`) -- zero-copy decode,
-        // so one that is most of its request moves with no copy. A smaller one
-        // would keep the rest of the buffer, which isn't counted.
-        let is_minor =
-            payload_len < OWN_BELOW || payload_len < prost::Message::encoded_len(&req) / 2;
-        let msg = Message {
-            key,
-            payload: if is_minor {
-                bytes::Bytes::copy_from_slice(&req.payload)
-            } else {
-                req.payload
-            },
-            token: GrpcToken::new(seq),
-            timestamp_ms: None,
-            format,
-            headers: Vec::new(),
-        };
-
-        if !self.queue_bytes.admit(bytes) {
-            return Err(self.refused(receiver_full()));
-        }
-        match self.sender.try_send(msg) {
-            Ok(()) => {
-                GrpcTransport::count_received(1, payload_len as u64);
-                #[cfg(feature = "metrics")]
-                {
-                    metrics::gauge!("transport_queue_size", "transport" => "grpc").set(
-                        self.sender
-                            .max_capacity()
-                            .saturating_sub(self.sender.capacity()) as f64,
-                    );
-                }
-            }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                self.queue_bytes.release(bytes);
-                return Err(self.refused(receiver_full()));
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                self.queue_bytes.release(bytes);
-                return Err(self.refused(receiver_closed()));
-            }
-        }
-
-        let response = proto::PushResponse { accepted: 1 };
-        match held {
-            Some(mut held) => {
-                held.queued();
-                answer(held.outcome().await, response)
-            }
-            None => Ok(Response::new(response)),
-        }
+        Ok(())
     }
 
-    async fn route_batch(
-        &self,
-        request: Request<proto::Batch>,
-    ) -> Result<Response<proto::BatchAck>, Status> {
-        // Shed the whole batch while the governor holds intake.
-        #[cfg(feature = "governor")]
-        shed_if_held(self.pressure.as_ref(), self.pending.as_deref())?;
-
-        // Extract W3C traceparent BEFORE consuming the request body.
-        #[cfg(feature = "transport-trace")]
-        if let Some(tp) = request
-            .metadata()
-            .get(super::propagation::TRACEPARENT_HEADER)
-            .and_then(|v| v.to_str().ok())
-            && super::propagation::is_valid_traceparent(tp)
-        {
-            tracing::Span::current().record("traceparent", tp);
-        }
-
-        let deadline = sender_deadline(request.metadata());
-        let proto_batch = request.into_inner();
-
-        // Decode proto Batch -> scalo Records (payloads zero-copy `Bytes`,
-        // codec NOT invoked). recv() delivers them unchanged, from the channel
-        // the single-message Push path uses or from the oversize slot.
-        let mut records = batch::proto_batch_to_records(proto_batch);
+    async fn take(&self, request: RecordRequest) -> Result<(), Status> {
+        let RecordRequest {
+            records,
+            bytes,
+            sender_deadline,
+            ..
+        } = request;
         let count = records.len();
-        let accepted = count as u64;
         // Nothing to hold or queue, but a closed receiver still says so.
-        if records.is_empty() {
+        if count == 0 {
             if self.sender.is_closed() {
                 return Err(self.refused(receiver_closed()));
             }
-            return Ok(Response::new(proto::BatchAck { accepted }));
+            return Ok(());
         }
-        // Sum raw wire bytes BEFORE the records move into the channel below.
-        let batch_bytes: usize = records.iter().map(|r| r.payload.len()).sum();
-        let held_bytes = records
-            .iter()
-            .map(|r| record_bytes(r.key.as_deref(), &r.payload, &r.headers))
-            .sum();
-        if held_bytes < OWN_BELOW as u64 {
-            for record in &mut records {
-                record.payload = bytes::Bytes::copy_from_slice(&record.payload);
-                for (_, value) in &mut record.headers {
-                    *value = bytes::Bytes::copy_from_slice(value);
-                }
-            }
-        }
+        let payload_bytes: usize = records.iter().map(|r| r.payload.len()).sum();
         // One contiguous sequence range per request, so a held request is
         // found from any of its tokens.
         let (base, held) = admit(
             self.pending.as_ref(),
             &self.sequence,
-            deadline,
-            accepted,
-            held_bytes,
+            sender_deadline,
+            count as u64,
+            bytes,
             DeliveryStatus::Delivered,
         )?;
         let messages = records
             .into_iter()
             .zip(base..)
-            .map(|(record, seq)| Self::message(record, seq));
-
-        if !self.queue_bytes.admit(held_bytes) {
+            .map(|(record, seq)| Message {
+                key: record.key,
+                payload: record.payload,
+                token: GrpcToken::new(seq),
+                timestamp_ms: record.metadata.timestamp_ms,
+                format: record.metadata.format,
+                headers: record.headers,
+            });
+        if !self.queue_bytes.admit(bytes) {
             return Err(self.refused(receiver_full()));
         }
-        let refused = |status| {
-            self.queue_bytes.release(held_bytes);
+        self.queue(count, messages).map_err(|status| {
+            self.queue_bytes.release(bytes);
             self.refused(status)
-        };
-        // A batch the channel can never hold at once waits whole in its own
-        // slot, admitted in one step or refused, like one that fits.
-        if count > self.sender.max_capacity() {
-            self.oversize.admit(messages.collect()).map_err(refused)?;
-        } else {
-            // ATOMICITY: reserve channel capacity for the WHOLE batch via
-            // `try_reserve_many` BEFORE enqueuing ANY record. Cannot fit ->
-            // reject all-or-nothing, so a retry re-sends the full block with no
-            // partial-acceptance / duplicate window. A per-record `try_send`
-            // loop could enqueue some then fail mid-batch, stranding a prefix.
-            let permits = match self.sender.try_reserve_many(count) {
-                Ok(permits) => permits,
-                Err(mpsc::error::TrySendError::Full(())) => {
-                    return Err(refused(receiver_full()));
-                }
-                Err(mpsc::error::TrySendError::Closed(())) => {
-                    return Err(refused(receiver_closed()));
-                }
-            };
-
-            // Capacity now held for every record -- enqueuing is infallible.
-            for (permit, message) in permits.zip(messages) {
-                permit.send(message);
-            }
-        }
-
-        GrpcTransport::count_received(accepted, batch_bytes as u64);
-
-        let response = proto::BatchAck { accepted };
+        })?;
+        GrpcTransport::count_received(count as u64, payload_bytes as u64);
         match held {
             Some(mut held) => {
                 held.queued();
-                answer(held.outcome().await, response)
+                answer(held.outcome().await)
             }
-            None => Ok(Response::new(response)),
+            None => Ok(()),
         }
-    }
-
-    async fn health_check(
-        &self,
-        _request: Request<proto::HealthCheckRequest>,
-    ) -> Result<Response<proto::HealthCheckResponse>, Status> {
-        Ok(Response::new(proto::HealthCheckResponse {
-            status: proto::ServingStatus::Serving.into(),
-        }))
     }
 }
 
@@ -2540,8 +2373,10 @@ pub(crate) mod test_peers {
 
 #[cfg(test)]
 mod tests {
+    use super::receive::OWN_BELOW;
     use super::*;
     use crate::compression::{Codec, Compression};
+    use crate::transport::types::PayloadFormat;
 
     #[test]
     fn grpc_token_display() {

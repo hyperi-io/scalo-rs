@@ -23,7 +23,6 @@ counter transport_backpressured_total transport="http" reason="in_flight_bytes"
 counter transport_backpressured_total transport="http" reason="pressure"
 counter transport_backpressured_total transport="kafka"
 counter transport_backpressured_total transport="otlp"
-counter transport_backpressured_total transport="otlp" reason=<reason>
 counter transport_backpressured_total transport="signed-files"
 counter transport_backpressured_total transport="syslog"
 counter transport_backpressured_total transport="udp"
@@ -50,7 +49,6 @@ counter transport_filtered_total direction=<dir> action=<act>
 counter transport_message_too_large_total transport="file"
 counter transport_message_too_large_total transport="grpc"
 counter transport_message_too_large_total transport="kafka"
-counter transport_message_too_large_total transport="otlp" reason=<reason>
 counter transport_message_too_large_total transport="signed-files"
 counter transport_message_too_large_total transport="syslog"
 counter transport_message_too_large_total transport="udp"

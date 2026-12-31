@@ -143,8 +143,10 @@ pub enum Cause {
 
 /// A request turned down, which its service puts in its own form.
 ///
-/// A handler returns one as its error, and a check does the same.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A handler returns one as its error, and a check does the same. In a tonic
+/// service `?` makes a `tonic::Status` of it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
 #[must_use = "a refusal does nothing until it is returned"]
 pub struct Refusal {
     cause: Cause,
@@ -224,7 +226,7 @@ impl Refusal {
     }
 
     /// The gRPC status code and the HTTP one.
-    pub(crate) const fn codes(&self) -> (u16, StatusCode) {
+    pub(crate) const fn codes(&self) -> (u8, StatusCode) {
         match self.cause {
             Cause::Busy => (14, StatusCode::SERVICE_UNAVAILABLE),
             // OUT_OF_RANGE is sent again for ever.
@@ -248,7 +250,7 @@ impl Refusal {
         let mut response = Response::new(Body::empty());
         let headers = response.headers_mut();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
-        headers.insert("grpc-status", HeaderValue::from(code));
+        headers.insert("grpc-status", HeaderValue::from(u16::from(code)));
         if let Ok(message) = HeaderValue::from_str(&percent_encoded(&self.message)) {
             headers.insert("grpc-message", message);
         }
@@ -316,6 +318,27 @@ impl IntoResponse for Refusal {
         response.extensions_mut().insert(self);
         response
     }
+}
+
+/// The refusal goes along as the status's source, for the service in front.
+#[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
+impl From<Refusal> for tonic::Status {
+    fn from(refusal: Refusal) -> Self {
+        let code = tonic::Code::from_i32(i32::from(refusal.codes().0));
+        let mut status = Self::new(code, refusal.message());
+        status.set_source(Arc::new(refusal));
+        status
+    }
+}
+
+/// The refusal `response` is, from an HTTP handler or a tonic one.
+fn refusal_of(response: &mut Response) -> Option<Refusal> {
+    let extensions = response.extensions_mut();
+    #[cfg(any(feature = "transport-grpc", feature = "transport-otlp"))]
+    if let Some(status) = extensions.get::<tonic::Status>() {
+        return std::error::Error::source(status)?.downcast_ref().cloned();
+    }
+    extensions.remove()
 }
 
 /// `text` as `grpc-message` has it.
@@ -424,7 +447,7 @@ async fn check<S: Service>(
         checks.pressure()?;
         head.extensions.insert(Arc::clone(&checks.limits));
         let mut response = next.run(Request::from_parts(head, body)).await;
-        match response.extensions_mut().remove::<Refusal>() {
+        match refusal_of(&mut response) {
             Some(refusal) => Err(refusal),
             None => Ok(response),
         }

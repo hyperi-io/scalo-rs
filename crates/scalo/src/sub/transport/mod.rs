@@ -238,7 +238,9 @@ pub use kafka::KafkaTransport;
 pub use kafka::{KafkaConfig, KafkaToken};
 
 #[cfg(feature = "transport-grpc")]
-pub use grpc::{GrpcConfig, GrpcToken, GrpcTransport, GrpcTransportBuilder};
+pub use grpc::{GrpcConfig, GrpcToken, GrpcTransport, GrpcTransportBuilder, RecordRequest};
+#[cfg(all(feature = "transport-grpc", feature = "http-server"))]
+pub use grpc::{RecordHandler, RecordService};
 
 #[cfg(feature = "transport-grpc-vector-compat")]
 pub use vector_compat::{VectorCompatClient, VectorCompatService};

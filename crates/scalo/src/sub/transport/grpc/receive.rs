@@ -1,0 +1,352 @@
+// Project:   scalo
+// File:      crates/scalo/src/sub/transport/grpc/receive.rs
+// Purpose:   Records over gRPC, into the transport's queue or an app's own handler
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use http::HeaderMap;
+use tonic::metadata::MetadataMap;
+use tonic::{Extensions, Request, Response, Status};
+
+use super::{batch, proto, sender_deadline};
+use crate::transport::queue_bytes::record_bytes;
+use crate::transport::types::PayloadFormat;
+use crate::transport::work_batch::{Record, RecordMeta};
+
+/// A request with fewer bytes than this is copied off the buffer it came in,
+/// which is 8 KiB at least and stays whole while any slice of it is held.
+pub(super) const OWN_BELOW: usize = 4096;
+
+/// The records of one request, whichever protocol brought them.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RecordRequest {
+    /// The records, in the order they were sent.
+    pub records: Vec<Record>,
+    /// What they hold in memory: payloads, keys and headers.
+    pub bytes: u64,
+    /// The request's own headers.
+    pub headers: HeaderMap,
+    /// What a sign-in or a layer left for the handler.
+    pub extensions: Extensions,
+    /// How long the sender waits for an answer, by its `grpc-timeout`.
+    pub sender_deadline: Option<Duration>,
+}
+
+impl RecordRequest {
+    pub(crate) fn new(records: Vec<Record>, metadata: MetadataMap, extensions: Extensions) -> Self {
+        let held = |r: &Record| record_bytes(r.key.as_deref(), &r.payload, &r.headers);
+        Self {
+            bytes: records.iter().map(held).sum(),
+            records,
+            sender_deadline: sender_deadline(&metadata),
+            headers: metadata.into_headers(),
+            extensions,
+        }
+    }
+
+    /// Copy a small request's bytes off the buffer it came in.
+    fn owned(mut self) -> Self {
+        if self.bytes < OWN_BELOW as u64 {
+            for record in &mut self.records {
+                record.payload = Bytes::copy_from_slice(&record.payload);
+                for (_, value) in &mut record.headers {
+                    *value = Bytes::copy_from_slice(value);
+                }
+            }
+        }
+        self
+    }
+}
+
+/// Where a protocol's service puts its requests.
+pub(crate) trait Take: Send + Sync + 'static {
+    /// Turn a request down before its records are made.
+    fn shed(&self) -> Result<(), Status> {
+        Ok(())
+    }
+
+    /// `Ok` once the sender can forget the records.
+    fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Status>> + Send;
+
+    /// What a health check is told.
+    fn is_ready(&self) -> bool {
+        true
+    }
+}
+
+/// The native service, reading and answering in every encoding this build
+/// compiles, within `max_message_size` both ways.
+pub(super) fn native_server<T: Take>(
+    to: T,
+    max_message_size: usize,
+) -> proto::transport_server::TransportServer<Native<T>> {
+    let mut server = proto::transport_server::TransportServer::new(Native(to))
+        .max_decoding_message_size(max_message_size)
+        .max_encoding_message_size(max_message_size);
+    for &encoding in crate::transport::tonic_channel::ACCEPTED_ENCODINGS {
+        server = server.accept_compressed(encoding).send_compressed(encoding);
+    }
+    server
+}
+
+/// The native protocol, `scalo.transport.v1.Transport`.
+pub(super) struct Native<T>(T);
+
+#[tonic::async_trait]
+impl<T: Take> proto::transport_server::Transport for Native<T> {
+    async fn push(
+        &self,
+        request: Request<proto::PushRequest>,
+    ) -> Result<Response<proto::PushResponse>, Status> {
+        self.0.shed()?;
+        let (metadata, extensions, mut push) = request.into_parts();
+        #[cfg(feature = "transport-trace")]
+        trace(
+            push.metadata
+                .get(crate::transport::propagation::TRACEPARENT_HEADER)
+                .map(String::as_str),
+        );
+        // A payload that is little of its request would keep the rest, which
+        // isn't counted.
+        if push.payload.len() < prost::Message::encoded_len(&push) / 2 {
+            push.payload = Bytes::copy_from_slice(&push.payload);
+        }
+        let format = if push.format == i32::from(proto::Format::Auto) {
+            PayloadFormat::detect(&push.payload)
+        } else {
+            batch::format_from_proto(push.format)
+        };
+        let record = Record {
+            key: push.metadata.get("topic").map(|s| Arc::from(s.as_str())),
+            payload: push.payload,
+            headers: Vec::new(),
+            metadata: RecordMeta {
+                timestamp_ms: None,
+                format,
+            },
+        };
+        let request = RecordRequest::new(vec![record], metadata, extensions);
+        self.0.take(request.owned()).await?;
+        Ok(Response::new(proto::PushResponse { accepted: 1 }))
+    }
+
+    async fn route_batch(
+        &self,
+        request: Request<proto::Batch>,
+    ) -> Result<Response<proto::BatchAck>, Status> {
+        self.0.shed()?;
+        let (metadata, extensions, batch) = request.into_parts();
+        #[cfg(feature = "transport-trace")]
+        trace(
+            metadata
+                .get(crate::transport::propagation::TRACEPARENT_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        );
+        // The payloads are slices of the message, and none is parsed.
+        let mut records = batch::proto_batch_to_records(batch);
+        for record in &mut records {
+            // Auto is a sender that named no format.
+            if record.metadata.format == PayloadFormat::Auto {
+                record.metadata.format = PayloadFormat::detect(&record.payload);
+            }
+        }
+        let accepted = records.len() as u64;
+        let request = RecordRequest::new(records, metadata, extensions);
+        self.0.take(request.owned()).await?;
+        Ok(Response::new(proto::BatchAck { accepted }))
+    }
+
+    async fn health_check(
+        &self,
+        _request: Request<proto::HealthCheckRequest>,
+    ) -> Result<Response<proto::HealthCheckResponse>, Status> {
+        let status = if self.0.is_ready() {
+            proto::ServingStatus::Serving
+        } else {
+            proto::ServingStatus::NotServing
+        };
+        Ok(Response::new(proto::HealthCheckResponse {
+            status: status.into(),
+        }))
+    }
+}
+
+/// Put a sender's W3C trace context on the request's span.
+#[cfg(feature = "transport-trace")]
+fn trace(traceparent: Option<&str>) {
+    let is_valid = crate::transport::propagation::is_valid_traceparent;
+    if let Some(traceparent) = traceparent.filter(|value| is_valid(value)) {
+        tracing::Span::current().record("traceparent", traceparent);
+    }
+}
+
+#[cfg(feature = "http-server")]
+pub use service::{RecordHandler, RecordService};
+
+#[cfg(feature = "http-server")]
+mod service {
+    use std::future::Future;
+    use std::sync::Arc;
+
+    use axum::Router;
+    use tonic::Status;
+
+    use super::{RecordRequest, Take, native_server};
+    use crate::http_server::{Asked, Cause, Refusal, Service, ServiceLimits};
+
+    /// Takes the records of each request, whichever protocol brought them.
+    ///
+    /// One handler can serve several [`RecordService`]s, each given an `Arc` of
+    /// it.
+    pub trait RecordHandler: Send + Sync + 'static {
+        /// Take the records, of which there is at least one. `Ok` tells the
+        /// sender to forget them, so return it once they are safe. A
+        /// [`Refusal`] says what the sender does with them instead.
+        fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send;
+
+        /// What a sender's health check is told. Default `true`.
+        fn is_ready(&self) -> bool {
+            true
+        }
+    }
+
+    impl<H: RecordHandler> RecordHandler for Arc<H> {
+        fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send {
+            H::take(self, request)
+        }
+
+        fn is_ready(&self) -> bool {
+            H::is_ready(self)
+        }
+    }
+
+    /// A gRPC protocol of records, as a [`Service`] that hands them to an app's
+    /// [`RecordHandler`].
+    ///
+    /// ```rust,ignore
+    /// let handler = Arc::new(Store::new());
+    /// HttpServer::new(config)
+    ///     .service(RecordService::native(Arc::clone(&handler)))
+    ///     .service(RecordService::vector(handler))
+    ///     .serve(Router::new())
+    ///     .await?;
+    /// ```
+    ///
+    /// It lets anyone in. To sign senders in, wrap it: pass `name`, `limits` and
+    /// `refuse` on, and give `Arc::new(self.0.clone()).routes()` as the routes.
+    pub struct RecordService<H> {
+        handler: Arc<H>,
+        protocol: Protocol,
+        limits: ServiceLimits,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum Protocol {
+        Native,
+        #[cfg(feature = "transport-grpc-vector-compat")]
+        Vector,
+    }
+
+    impl<H> Clone for RecordService<H> {
+        fn clone(&self) -> Self {
+            Self {
+                handler: Arc::clone(&self.handler),
+                protocol: self.protocol,
+                limits: self.limits.clone(),
+            }
+        }
+    }
+
+    impl<H: RecordHandler> RecordService<H> {
+        /// Records from a [`GrpcTransport`](crate::transport::GrpcTransport).
+        pub fn native(handler: H) -> Self {
+            Self::new(handler, Protocol::Native)
+        }
+
+        /// Events from Vector's own `vector` sink, each as JSON. Metric events
+        /// are skipped and counted.
+        #[cfg(feature = "transport-grpc-vector-compat")]
+        pub fn vector(handler: H) -> Self {
+            Self::new(handler, Protocol::Vector)
+        }
+
+        fn new(handler: H, protocol: Protocol) -> Self {
+            Self {
+                handler: Arc::new(handler),
+                protocol,
+                limits: ServiceLimits {
+                    max_body_bytes: 16 * 1024 * 1024,
+                    ..ServiceLimits::default()
+                },
+            }
+        }
+
+        /// In place of 16 MiB a message and the other defaults. `budget` and
+        /// `body_timeout` do nothing here, because tonic reads the body.
+        #[must_use]
+        pub fn with_limits(mut self, limits: ServiceLimits) -> Self {
+            self.limits = limits;
+            self
+        }
+    }
+
+    impl<H: RecordHandler> Service for RecordService<H> {
+        fn name(&self) -> &'static str {
+            match self.protocol {
+                Protocol::Native => "grpc",
+                #[cfg(feature = "transport-grpc-vector-compat")]
+                Protocol::Vector => "vector",
+            }
+        }
+
+        fn routes(self: Arc<Self>) -> Router {
+            let max = self.limits.max_body_bytes;
+            let to = Self::clone(&self);
+            let routes = tonic::service::Routes::from(Router::new());
+            let routes = match self.protocol {
+                Protocol::Native => routes.add_service(native_server(to, max)),
+                #[cfg(feature = "transport-grpc-vector-compat")]
+                Protocol::Vector => {
+                    use crate::transport::vector_compat::source::{Events, vector_server};
+                    routes.add_service(vector_server(Events(to), max))
+                }
+            };
+            routes.into_axum_router()
+        }
+
+        fn limits(&self) -> ServiceLimits {
+            self.limits.clone()
+        }
+
+        fn refuse(&self, asked: &Asked, refusal: &Refusal) -> axum::response::Response {
+            let mut response = refusal.answer(asked);
+            if refusal.cause() == Cause::TooLarge && asked.is_grpc() {
+                // Both senders send the same records again after RESOURCE_EXHAUSTED.
+                let code = http::HeaderValue::from(tonic::Code::OutOfRange as i32);
+                response.headers_mut().insert("grpc-status", code);
+            }
+            response
+        }
+    }
+
+    impl<H: RecordHandler> Take for RecordService<H> {
+        async fn take(&self, request: RecordRequest) -> Result<(), Status> {
+            if request.records.is_empty() {
+                return Ok(());
+            }
+            Ok(self.handler.take(request).await?)
+        }
+
+        fn is_ready(&self) -> bool {
+            self.handler.is_ready()
+        }
+    }
+}
