@@ -2022,10 +2022,17 @@ async fn an_app_reads_its_header_files_itself() {
         reload_interval_secs: 0,
         ..HttpTransportConfig::sender(&server.url())
     };
+    let is_split_last = Arc::new(AtomicBool::new(false));
     let start = || {
-        let read = |path: &std::path::Path| {
+        let is_split_last = Arc::clone(&is_split_last);
+        let read = move |path: &std::path::Path| {
             let text = std::fs::read_to_string(path)?; // allow-sync-in-async: a plain function
-            let token = text.split_once(':').map(|(_, token)| token.to_string());
+            let split = if is_split_last.load(Ordering::Relaxed) {
+                text.rsplit_once(':')
+            } else {
+                text.split_once(':')
+            };
+            let token = split.map(|(_, token)| token.to_string());
             token.ok_or_else(|| std::io::Error::other("it names no credential"))
         };
         HttpTransport::builder(&config).header_reader(read).start()
@@ -2044,6 +2051,12 @@ async fn an_app_reads_its_header_files_itself() {
     tokio::fs::write(&path, "b").await.unwrap();
     assert_eq!(send().await, Got::Hold, "the reader turns it down");
     tokio::fs::write(&path, "site:b:2").await.unwrap();
+    assert_eq!(send().await, Got::Backpressured, "read for the next send");
+    assert_eq!(send().await, Got::Ok);
+
+    // The same file, read as another token.
+    *wanted.lock().unwrap() = "Bearer 2";
+    is_split_last.store(true, Ordering::Relaxed);
     assert_eq!(send().await, Got::Backpressured, "read for the next send");
     assert_eq!(send().await, Got::Ok);
 }

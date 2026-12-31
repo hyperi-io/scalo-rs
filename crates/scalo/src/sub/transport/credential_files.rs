@@ -110,13 +110,16 @@ impl Watched {
         Self { path, read }
     }
 
-    fn digest(&self) -> Option<[u8; 32]> {
+    /// Of what the file reads as, or of why it can't be read.
+    fn digest(&self) -> [u8; 32] {
         let bytes = match &self.read {
             Some(read) => read(&self.path).map(String::into_bytes),
             None => std::fs::read(&self.path),
         };
-        let bytes = bytes.map(zeroize::Zeroizing::new).ok()?;
-        Some(Sha256::digest(&*bytes).into())
+        match bytes.map(zeroize::Zeroizing::new) {
+            Ok(bytes) => Sha256::digest(&*bytes).into(),
+            Err(error) => Sha256::digest(format!("unreadable: {error}")).into(),
+        }
     }
 }
 
@@ -278,10 +281,7 @@ impl Files {
 fn digest(files: &[Watched]) -> [u8; 32] {
     let mut all = Sha256::new();
     for file in files {
-        match file.digest() {
-            Some(digest) => all.update(digest),
-            None => all.update(b"unreadable"),
-        }
+        all.update(file.digest());
     }
     all.finalize().into()
 }
@@ -314,6 +314,30 @@ mod tests {
             let has_changed = files.check(Check::Now, Files::LONGEST_WAIT, || Ok(()));
             assert_eq!(has_changed.await, is_new);
         }
+    }
+
+    /// A file that fails for another reason is logged again.
+    #[tokio::test]
+    async fn each_reason_a_file_fails_is_a_failure_of_its_own() {
+        let why = Arc::new(Mutex::new("gone"));
+        let asked = Arc::clone(&why);
+        let read: HeaderReader =
+            Arc::new(move |_| Err(std::io::Error::other(*asked.lock().unwrap())));
+        let read = Some(read);
+        let watched = Watched {
+            path: PathBuf::new(),
+            read,
+        };
+        let files = Files::new("test", vec![watched], Duration::ZERO);
+        let mut failed = Vec::new();
+        for reason in ["not text", "not text", "gone"] {
+            *why.lock().unwrap() = reason;
+            let rebuild = || Err("can't be read".to_string());
+            assert!(!files.check(Check::Now, Files::LONGEST_WAIT, rebuild).await);
+            failed.push(files.seen.lock().await.failed.unwrap());
+        }
+        assert_eq!(failed[0], failed[1]);
+        assert_ne!(failed[1], failed[2]);
     }
 
     /// Files put back while a client was being built from them are read again,
