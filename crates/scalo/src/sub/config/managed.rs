@@ -147,10 +147,7 @@ fn map(tree: Tree, prefix: &str, out: &mut Mapped) -> Result<Dict, ConfigError> 
 /// The config value of `raw`, or `None` when there is nothing to set.
 fn value_of(raw: Raw, key: &str, out: &mut Mapped) -> Result<Option<Value>, ConfigError> {
     Ok(match raw {
-        Raw::Text(text) => {
-            let Ok(value) = text.parse::<Value>();
-            Some(value)
-        }
+        Raw::Text(text) => Some(super::env_text::parse(&text)),
         Raw::Scalar(value) => Some(value),
         Raw::List(items) => {
             let mut list: Vec<Value> = Vec::new();
@@ -453,9 +450,11 @@ mod tests {
                     ("Port", text("8080")),
                     ("Enabled", text("true")),
                     ("Brokers", text("[a, b]")),
+                    ("Folders", text(r#"["Données\\In", "D:\\"]"#)),
                     ("Outputs", text(r#"[{url="https://a"}, {url="https://b"}]"#)),
                 ],
                 json!({"name": "from-policy", "port": 8080, "enabled": true, "brokers": ["a", "b"],
+                       "folders": ["Données\\In", "D:\\"],
                        "outputs": [{"url": "https://a"}, {"url": "https://b"}]}),
                 vec![],
             ),

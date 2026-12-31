@@ -103,6 +103,31 @@ fn alias_of<T: DeserializeOwned>(config: &Dict, path: &[String], key: &str) -> O
     found.map(|(field, _)| field.clone())
 }
 
+/// Move `field`'s value in `config`'s section at `path` to the alias of it that
+/// `merged` also has there. False when it has none.
+pub(super) fn put_under_alias<T: DeserializeOwned>(
+    config: &mut Dict,
+    merged: &Dict,
+    path: &[String],
+    field: &str,
+) -> bool {
+    let Some(section) = at(merged, path) else {
+        return false;
+    };
+    let is_alias = |key: &&String| {
+        at(config, path).is_some_and(|ours| !ours.contains_key(*key))
+            && alias_of::<T>(config, path, key).as_deref() == Some(field)
+    };
+    let Some(alias) = section.keys().find(is_alias).cloned() else {
+        return false;
+    };
+    let Some(ours) = at_mut(config, path) else {
+        return false;
+    };
+    let value = ours.remove(field);
+    value.is_some_and(|value| ours.insert(alias, value).is_none())
+}
+
 /// Each section of `read` that `T` reads as neither a struct nor a map.
 fn taken_whole<T: DeserializeOwned>(read: &Dict) -> Result<BTreeSet<Vec<String>>, Error> {
     let whole = RefCell::new(BTreeSet::new());
@@ -264,7 +289,7 @@ impl<'de> Deserializer<'de> for FieldNames<'_> {
     }
 }
 
-fn dict_of<T: Serialize>(config: &T) -> Result<Dict, Error> {
+pub(super) fn dict_of<T: Serialize>(config: &T) -> Result<Dict, Error> {
     match Value::serialize(config)? {
         Value::Dict(_, dict) => Ok(dict),
         other => Err(Kind::InvalidType(other.to_actual(), "a map".to_string()).into()),
