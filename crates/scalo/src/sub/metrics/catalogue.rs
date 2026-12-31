@@ -225,6 +225,11 @@ fn describe_signed_files(registry: &MetricRegistry) {
             )
             .labels(&["site"]),
             Series::counter(
+                "signed_files_deleted_total",
+                "Finished signed files deleted from the folder they arrived in",
+            )
+            .labels(&["site"]),
+            Series::counter(
                 "signed_files_dropped_early_total",
                 "Signed files deleted for room before keep_hours",
             ),

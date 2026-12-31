@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -214,7 +215,8 @@ impl SignedFileReceiver {
     /// # Errors
     ///
     /// `TransportError::Config` for a setting out of range, a key that can't be
-    /// read, or a `state_path` another reader has or that can't be read.
+    /// read, a `state_path` another reader has or that can't be read, or with
+    /// `delete_finished` a `path` nothing can be deleted from.
     pub async fn open(config: &SignedFilesListenConfig) -> TransportResult<Self> {
         Self::open_with(config, AcknowledgementsConfig::default()).await
     }
@@ -372,7 +374,8 @@ struct Task {
     reader: Shared,
     hands: Arc<Hands>,
     queue: mpsc::Sender<Queued<SignedFileToken, ()>>,
-    /// Set while the folder or this side's disk fails, or a file has no room here.
+    /// Set while the folder or this side's disk fails, a file has no room here, or a
+    /// finished one can't be deleted.
     failing: Arc<AtomicBool>,
 }
 
@@ -391,8 +394,9 @@ impl Task {
             while !stop.is_cancelled() {
                 let looked = self.step(std::mem::take(&mut is_first)).await;
                 match looked {
-                    Ok(Some(checked)) => self.start(checked),
-                    Ok(None) => break,
+                    Ok(Continue(Some(checked))) => self.start(checked),
+                    Ok(Continue(None)) => {}
+                    Ok(Break(())) => break,
                     Err(e) => {
                         self.failing.store(true, Ordering::Relaxed);
                         tracing::warn!(error = %e, "signed files: the folder or state_path can't be used now");
@@ -408,8 +412,8 @@ impl Task {
     }
 
     /// Finish the files released, look at the folder on the `is_first` of a
-    /// round, and check the next file.
-    async fn step(&self, is_first: bool) -> io::Result<Option<Checked>> {
+    /// round, and check the next file. It breaks once there is no more.
+    async fn step(&self, is_first: bool) -> io::Result<ControlFlow<(), Option<Checked>>> {
         if is_first {
             // Before what can fail, so a folder that is away can't hide what is missing.
             let report = |reader: &mut Reader| {
@@ -425,13 +429,15 @@ impl Task {
                 reader.scan()?;
             }
             let next = reader.next()?;
-            if next.is_none() {
-                failing.store(reader.is_short(), Ordering::Relaxed);
+            if next.is_some() || !reader.is_done() {
+                return Ok(Continue(next));
             }
-            Ok(next)
+            let is_failing = reader.is_short() || reader.has_undeleted();
+            failing.store(is_failing, Ordering::Relaxed);
+            Ok(Break(()))
         })
         .await
-        .map(Option::flatten)
+        .map(|step| step.unwrap_or(Break(())))
     }
 
     async fn settle(&self) -> io::Result<()> {

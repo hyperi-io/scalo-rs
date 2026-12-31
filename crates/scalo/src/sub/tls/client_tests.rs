@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConnection, RootCertStore, ServerConfig, ServerConnection};
+use rustls::{ClientConnection, NamedGroup, RootCertStore, ServerConfig, ServerConnection};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use tempfile::TempDir;
@@ -640,6 +640,71 @@ fn roots_in_memory_keep_the_os_store() {
             }
         },
     );
+}
+
+/// The groups that the ClientHello in `record` has a key share for.
+fn shares_in(record: &[u8]) -> Vec<NamedGroup> {
+    let two = |at: usize| u16::from_be_bytes([record[at], record[at + 1]]);
+    let len = |at: usize| usize::from(two(at));
+    // Behind the headers of the record and the handshake, a version and a random.
+    let mut at = 5 + 4 + 2 + 32;
+    // The session's id, the suites and the compressions.
+    at += 1 + usize::from(record[at]);
+    at += 2 + len(at);
+    at += 1 + usize::from(record[at]);
+    let end = at + 2 + len(at);
+    at += 2;
+    let mut groups = Vec::new();
+    while at < end {
+        if two(at) == 51 {
+            let mut share = at + 6;
+            while share < at + 4 + len(at + 2) {
+                groups.push(NamedGroup::from(two(share)));
+                share += 4 + len(share + 2);
+            }
+        }
+        at += 4 + len(at + 2);
+    }
+    groups
+}
+
+/// One share goes out, for the group last agreed with the server if there is one,
+/// and `classical` never sends a post-quantum one.
+#[test]
+fn a_client_sends_one_key_share() {
+    use NamedGroup::{MLKEM1024, X25519, secp384r1};
+    use rustls::client::{ClientSessionMemoryCache, ClientSessionStore as _, Resumption};
+
+    let pki = Pki::new();
+    // `cnsa2` doesn't offer X25519.
+    for (profile, after_x25519) in [
+        (CryptoProfile::Cnsa2, secp384r1),
+        (CryptoProfile::PublicWeb, X25519),
+    ] {
+        for (key_share, agreed, want) in [
+            (KeyShare::Profile, None, MLKEM1024),
+            (KeyShare::Profile, Some(secp384r1), secp384r1),
+            (KeyShare::Classical, None, secp384r1),
+            (KeyShare::Classical, Some(MLKEM1024), secp384r1),
+            (KeyShare::Classical, Some(X25519), after_x25519),
+        ] {
+            let tls = ClientTls::pinned(pki.path("ca_a.pem"))
+                .with_profile(profile)
+                .with_key_share(key_share);
+            let name = ServerName::try_from("localhost").unwrap();
+            let mut config = Arc::unwrap_or_clone(build_client_tls(&tls).unwrap());
+            if let Some(group) = agreed {
+                let seen = ClientSessionMemoryCache::new(8);
+                seen.set_kx_hint(name.clone(), group);
+                config.resumption = Resumption::store(Arc::new(seen));
+            }
+            let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+            let name = format!("{profile:?} {key_share:?} after {agreed:?}");
+            assert_eq!(shares_in(&hello), [want], "{name}");
+        }
+    }
 }
 
 /// A connection named by a URL keeps its host and port and drops the

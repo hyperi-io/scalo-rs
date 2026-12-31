@@ -44,7 +44,8 @@ use scalo::transport::proxy::Scheme;
 use scalo::transport::proxy::squid::{Squid, TARGET_HOST, USER};
 use scalo::transport::syslog::{SyslogConfig, SyslogProtocol, SyslogTransport};
 use scalo::transport::{
-    PayloadFormat, ProxyConfig, ProxyError, Record, RecordMeta, SendResult, TransportSender,
+    PayloadFormat, ProxyConfig, ProxyError, Record, RecordMeta, SendResult, StoredCount,
+    TransportSender,
 };
 
 /// The port every transport sends to, which the proxy refuses a tunnel to.
@@ -85,27 +86,41 @@ impl Refusal {
 enum Case {
     Grpc,
     Http,
+    /// With `stored_count`, so a refusal holds the records and readiness stays.
+    HttpCounted,
     OtlpGrpc,
     OtlpHttp,
+    OtlpCounted,
     Syslog(SyslogProtocol),
 }
 
 impl Case {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::Grpc,
         Self::Http,
+        Self::HttpCounted,
         Self::OtlpGrpc,
         Self::OtlpHttp,
+        Self::OtlpCounted,
         Self::Syslog(SyslogProtocol::Tcp),
         Self::Syslog(SyslogProtocol::Relp),
     ];
+
+    fn is_counted(self) -> bool {
+        matches!(self, Self::HttpCounted | Self::OtlpCounted)
+    }
+
+    fn stored_count(self) -> Option<StoredCount> {
+        self.is_counted()
+            .then(|| StoredCount::new("x-records-sent", "x-records-stored"))
+    }
 
     /// The `transport` label its metrics carry.
     fn label(self) -> &'static str {
         match self {
             Self::Grpc => "grpc",
-            Self::Http => "http",
-            Self::OtlpGrpc | Self::OtlpHttp => "otlp",
+            Self::Http | Self::HttpCounted => "http",
+            Self::OtlpGrpc | Self::OtlpHttp | Self::OtlpCounted => "otlp",
             Self::Syslog(_) => "syslog",
         }
     }
@@ -114,8 +129,8 @@ impl Case {
     fn component(self) -> Option<&'static str> {
         match self {
             Self::Grpc => Some("transport:grpc"),
-            Self::Http => Some("transport:http"),
-            Self::OtlpGrpc | Self::OtlpHttp => Some("transport:otlp"),
+            Self::Http | Self::HttpCounted => Some("transport:http"),
+            Self::OtlpGrpc | Self::OtlpHttp | Self::OtlpCounted => Some("transport:otlp"),
             Self::Syslog(_) => None,
         }
     }
@@ -153,16 +168,17 @@ async fn send_through(case: Case, proxy: &str) -> Outcome {
             let transport = GrpcTransport::new(&config).await.expect("gRPC transport");
             outcome(case, &transport).await
         }
-        Case::Http => {
+        Case::Http | Case::HttpCounted => {
             let config = HttpTransportConfig {
                 proxy,
+                stored_count: case.stored_count(),
                 send_timeout_ms: 10_000,
                 ..HttpTransportConfig::sender(&format!("https://{target}"))
             };
             let transport = HttpTransport::new(&config).await.expect("HTTP transport");
             outcome(case, &transport).await
         }
-        Case::OtlpGrpc | Case::OtlpHttp => {
+        Case::OtlpGrpc | Case::OtlpHttp | Case::OtlpCounted => {
             let (protocol, scheme) = if matches!(case, Case::OtlpGrpc) {
                 (OtlpProtocol::Grpc, "http")
             } else {
@@ -173,6 +189,7 @@ async fn send_through(case: Case, proxy: &str) -> Outcome {
                 protocol,
                 timeout_ms: 10_000,
                 proxy,
+                stored_count: case.stored_count(),
                 ..OtlpConfig::default()
             };
             let transport = OtlpTransport::new(&config).expect("OTLP transport");
@@ -239,7 +256,8 @@ async fn assert_proxy_refuses(proxy: &str, refusal: Refusal) {
 }
 
 /// A refused CONNECT is `Backpressured` on every transport and send path, counted
-/// and failing readiness, whether the proxy refuses the port or asks for credentials.
+/// and failing readiness, whether the proxy refuses the port or asks for
+/// credentials. A sender with `stored_count` stays ready.
 #[tokio::test]
 async fn a_refused_connect_holds_the_records() {
     let Some(squid) = Squid::shared().await else {
@@ -271,13 +289,14 @@ async fn a_refused_connect_holds_the_records() {
                 "{name}: send_batch is {:?}",
                 got.batch
             );
-            assert!(!got.ready, "{name}: a refused proxy fails readiness");
+            assert_eq!(got.ready, case.is_counted(), "{name}: readiness");
             if case.component().is_some() {
-                assert_eq!(
-                    got.registered,
-                    Some(HealthStatus::Unhealthy),
-                    "{name}: the health registry"
-                );
+                let status = if case.is_counted() {
+                    HealthStatus::Healthy
+                } else {
+                    HealthStatus::Unhealthy
+                };
+                assert_eq!(got.registered, Some(status), "{name}: the health registry");
             }
             let after = refused_total(&handle.render(), case.label());
             assert!(

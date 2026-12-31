@@ -281,6 +281,8 @@ impl HttpDlqInner {
             .body(body)
             .send()
             .await
+            // Its address can have a key in it.
+            .map_err(reqwest::Error::without_url)
             .map_err(|e| DlqError::BackendError(format!("HTTP DLQ batch send failed: {e}")))?;
         Ok(resp.status())
     }
@@ -505,6 +507,17 @@ mod tests {
             ..HttpDlqConfig::default()
         })
         .unwrap()
+    }
+
+    /// A send that fails says so without the endpoint's address.
+    #[tokio::test]
+    async fn a_failed_send_does_not_say_where() {
+        let endpoint = "http://127.0.0.1:9/dlq?token=hunter2";
+        let mut backend = backend_at(endpoint.to_string());
+        let error = backend.send_batch(&entries_of(&[1])).await.unwrap_err();
+        let error = format!("{error} {error:?}");
+        assert!(error.contains("send failed"), "{error}");
+        assert!(!error.contains("hunter2"), "{error}");
     }
 
     fn entries_of(sizes: &[usize]) -> Vec<DlqEntry> {

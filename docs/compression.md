@@ -38,7 +38,7 @@ Each surface lists its codecs in an `Accepts`, and refuses anything else when it
 
 The engines need features. The `compression` feature compiles the zstd, LZ4 and gzip engines and tonic's gzip and zstd. `compression-snappy` adds snappy. tonic's zstd and the zstd C library under it come only with `compression`. So gRPC zstd needs it. `spool`, `tiered-sink`, `io` and `transport-http` each pull `compression`. Where a dependency applies a fixed codec, the feature pulls only that codec:
 
-- `transport-grpc` turns on tonic's gzip.
+- `transport-grpc` turns on tonic's gzip and `flate2`.
 - `transport-otlp` turns on tonic's gzip and `flate2`.
 - `geoip-download` takes `flate2`.
 

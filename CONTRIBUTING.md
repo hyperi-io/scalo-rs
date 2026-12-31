@@ -71,7 +71,7 @@ API. Check its own docs for what it supports.
 
 | Path | What it holds |
 | ------ | --------------- |
-| `crates/scalo/` | The published crate. `src/sub/<module>/` holds one directory per module, and `src/lib.rs` names the feature that gates each |
+| `crates/scalo/` | The published crate. `src/sub/<module>/` holds one directory per module, and `src/lib.rs` names the feature that gates each, or none for one that is always built |
 | `crates/scalo-testkit/` | Test helpers that need none of scalo, never published |
 | `docs/core-pillars/` | config, logging, metrics, health, tracing, shutdown, lifecycle |
 | `docs/pipeline/` | spool, DLQ, tiered sink, worker pool, batch engine, scaling |

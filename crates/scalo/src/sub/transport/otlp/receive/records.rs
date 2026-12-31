@@ -103,7 +103,8 @@ pub(super) fn records_cost(request: &ExportLogsServiceRequest) -> (usize, usize)
     (count, bytes)
 }
 
-/// What `log` takes for itself: its fields as headers, and what is JSON.
+/// What `log` takes for itself: its fields and attributes as headers, and what is
+/// JSON.
 fn own_cost(log: &LogRecord) -> usize {
     let fields = [
         !log.severity_text.is_empty() || log.severity_number != 0,
@@ -116,7 +117,9 @@ fn own_cost(log: &LogRecord) -> usize {
         !log.span_id.is_empty(),
     ];
     let set = fields.into_iter().filter(|&is_set| is_set).count();
+    let attributes = log.attributes.len().saturating_mul(size_of::<Header>());
     (set * FIELD_BYTES)
+        .saturating_add(attributes)
         .saturating_add(text_of(log.body.as_ref()))
         .saturating_add(attributes_text(&log.attributes))
 }

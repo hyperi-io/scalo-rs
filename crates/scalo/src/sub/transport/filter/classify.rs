@@ -50,7 +50,7 @@ impl ClassifyResult {
 /// let result = classify("has(_table)");
 /// assert_matches!(result, Ok(ClassifyResult::Tier1));
 ///
-/// let result = classify("size(tags) > 3");
+/// let result = classify("size(tags) + 1 > 3");
 /// assert_matches!(result, Ok(ClassifyResult::Tier2 { .. }));
 /// ```
 pub fn classify(expr: &str) -> Result<ClassifyResult, String> {

@@ -861,7 +861,9 @@ mod tests {
         let capture = Capture::default();
         let recording = metrics::set_default_local_recorder(&capture);
         let too_long = io::Error::from_raw_os_error(TOO_LONG);
-        let answer = format!("{:?}", not_sent(&sender.address, 1200, &too_long));
+        let answer = not_sent(&sender.address, 1200, &too_long);
+        assert!(matches!(answer, SendResult::Fatal(_)), "{answer:?}");
+        let answer = format!("{answer:?}");
         assert!(answer.contains("a packet of 1200 bytes"), "{answer}");
         assert_eq!(counted(&capture), (1, 0));
         // No task takes the message.

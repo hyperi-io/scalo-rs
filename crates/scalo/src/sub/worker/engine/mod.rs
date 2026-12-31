@@ -52,11 +52,8 @@ pub enum EngineError {
          deliberately drop)"
     )]
     FilterDlqUnrouted(usize),
-    /// A [`FilterDlqPolicy::Route`] sink failed to deliver DLQ entries. This is
-    /// a TERMINAL ack-barrier failure: the source commit is skipped so the whole
-    /// block is re-delivered -- a DLQ-route failure must NOT let a later ordered
-    /// commit advance past these undelivered dead-letters. Silent discard is
-    /// OPT-IN only, via [`FilterDlqPolicy::DiscardWithMetric`].
+    /// For a [`FilterDlqPolicy::Route`] sink to return when it can't deliver DLQ
+    /// entries. The engine never makes one itself.
     #[error("DLQ route failed: {0}")]
     DlqRouteFailed(String),
     /// A parse failure occurred under [`ParseErrorAction::FailBatch`]. TERMINAL:
@@ -105,9 +102,9 @@ pub enum FilterDlqPolicy {
     /// transport, or `tokio::spawn` an async send). Called on the run loop, so
     /// keep it cheap -- offload slow work.
     ///
-    /// The sink is FALLIBLE: returning `Err` raises
-    /// [`EngineError::DlqRouteFailed`], which is a terminal ack-barrier failure
-    /// (the source commit is skipped, the whole block re-delivered). A sink that
+    /// The sink is FALLIBLE: an `Err` ends the run with that error, such as
+    /// [`EngineError::DlqRouteFailed`], and commits none of the block. A source
+    /// that hadn't acknowledged it yet delivers it again. A sink that
     /// deliberately tolerates loss should return `Ok` after counting the drop;
     /// to discard ALL entries by policy use
     /// [`DiscardWithMetric`](Self::DiscardWithMetric) instead.
@@ -656,8 +653,7 @@ impl BatchEngine {
     /// # Errors
     ///
     /// - [`EngineError::FilterDlqUnrouted`] under [`FilterDlqPolicy::Reject`].
-    /// - [`EngineError::DlqRouteFailed`] when a [`FilterDlqPolicy::Route`] sink
-    ///   returns `Err`.
+    /// - What a [`FilterDlqPolicy::Route`] sink returns.
     #[cfg(feature = "transport")]
     pub(crate) fn route_dlq_entries(
         &self,

@@ -7,7 +7,7 @@ The features that stand on their own, outside the tiers and the families. The ti
 Most apps never name `yaml`, because `config` pulls it.
 
 - `yaml` -- `scalo::yaml`: parse and emit YAML with scalo's rules, budgets, located errors and unknown-key reports -- pulls `serde-saphyr` (safe Rust, no libyaml), `serde_ignored` and `serde_json`. On with `config`, `directory-config` and `deployment`. See [core-pillars/config.md](core-pillars/config.md#yaml-parsing-rules).
-- `compression` -- The zstd, LZ4 and gzip engines behind `scalo::compression` (`Compressor`, `CompressorPool`, `Encoder`, `Decoder`) and tonic's gzip and zstd -- pulls `zstd`, `lz4_flex` and `flate2`. The config types are compiled without it. `spool`, `tiered-sink`, `io` and `transport-http` pull it. `transport-grpc` and `transport-otlp` turn on tonic's gzip alone, `transport-otlp` adds `flate2` and `geoip-download` takes `flate2`. None of them compiles LZ4 or zstd. gRPC zstd needs `compression`. See [compression.md](compression.md).
+- `compression` -- The zstd, LZ4 and gzip engines behind `scalo::compression` (`Compressor`, `CompressorPool`, `Encoder`, `Decoder`) and tonic's gzip and zstd -- pulls `zstd`, `lz4_flex` and `flate2`. The config types are compiled without it. `spool`, `tiered-sink`, `io` and `transport-http` pull it. `transport-grpc` and `transport-otlp` turn on tonic's gzip alone, and both add `flate2`, as `geoip-download` does. None of them compiles LZ4 or zstd. gRPC zstd needs `compression`. See [compression.md](compression.md).
 - `compression-snappy` -- Above + the snappy engine (`snap`), which the tiered sink's `snappy` codec needs. Kafka's snappy is librdkafka's and needs neither.
 
 ## Matching and parsing

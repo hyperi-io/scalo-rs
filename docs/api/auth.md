@@ -98,7 +98,7 @@ the exchange is built.
 
 `Static` holds a key the consumer resolved. `ClientCredentials` is a form POST of `grant_type`, `client_id`, `client_secret` and an optional `scope`. `TokenPost` is the generic form. `MetadataServer` can sit behind a header such as `Metadata-Flavor: Google`.
 
-`TokenPost` has two constructors. `TokenPost::new` takes a form rendered once
+`TokenPost` has three constructors. `TokenPost::new` takes a form rendered once
 and posts it unchanged on every exchange, renewals included, so it is for
 a form that is safe to resend: a session login, a client secret.
 `TokenPost::minted` takes a closure that renders the form for every
@@ -168,7 +168,7 @@ differences.
 Everything else -- timeouts, schedule, user agent -- is the caller's.
 
 A token endpoint must be `https`, or `http` on a loopback address for a
-test fixture: `ClientCredentials::new` and `TokenPost`'s constructors refuse
+test fixture: `ClientCredentials::new`, `TokenPost::new` and `TokenPost::minted` reject
 anything else rather than post a client secret in the clear. `MetadataServer` is
 exempt, because every cloud serves its metadata over plaintext on a
 link-local address. `TokenPost::minted_to` renders the URL with the form and applies the same rule on every exchange. `require_secure_endpoint`, `endpoint_name`, `exchange_deadline` and `scalo::tls::origins::Origins` are public for an exchange built outside this module.

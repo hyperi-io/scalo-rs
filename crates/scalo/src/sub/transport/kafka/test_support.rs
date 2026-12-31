@@ -757,7 +757,11 @@ mod tests {
         let pid = std::process::id();
         // The env name and labels are the shared harness contract (see shared_service), so they keep their spelling.
         for (prefix, base) in [(None, "r-test"), (Some("ci-42"), "ci-42")] {
-            temp_env::with_var("HYPERI_TEST_CONTAINER_PREFIX", prefix, || {
+            let vars = [
+                ("HYPERI_TEST_CONTAINER_PREFIX", prefix),
+                ("HYPERI_TEST_ENV_FILE", None),
+            ];
+            temp_env::with_vars(vars, || {
                 for service in ["kafka", "openssl"] {
                     let (name, flags) = owned_container_flags(&SUITE, "kafka_tls", service);
                     assert_eq!(

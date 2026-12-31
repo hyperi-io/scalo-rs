@@ -2166,10 +2166,14 @@ mod tests {
             );
             #[cfg(feature = "bytes")]
             {
-                let streams = StreamDecoder::new(framing.clone(), ANY)
-                    .next_frame()
-                    .is_ok();
-                assert!(streams || !framing.streams(), "{name}");
+                let mut decoder = StreamDecoder::new(framing.clone(), ANY);
+                decoder.push(&unit);
+                decoder.finish();
+                match decoder.next_frame() {
+                    Ok(Some(_)) => assert!(framing.streams(), "{name}"),
+                    Err(FramingError::NotAStream) => assert!(!framing.streams(), "{name}"),
+                    other => panic!("{name}: {other:?}"),
+                }
             }
         }
     }

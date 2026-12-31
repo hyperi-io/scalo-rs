@@ -9,7 +9,7 @@
 //! Integration tests -- consolidated into a single binary for compile-time efficiency.
 //!
 //! Each submodule is feature-gated to match its library dependency.
-//! Run with: `cargo nextest run --test integration`
+//! Run with: `cargo nextest run --test integration_tests`
 
 mod common;
 

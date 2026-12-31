@@ -87,20 +87,52 @@ impl Layer<'_> {
     }
 }
 
-/// The field `key` is an alias of in `config`'s section at `path`: the one serde
-/// reports as set twice with both there.
-fn alias_of<T: DeserializeOwned>(config: &Dict, path: &[String], key: &str) -> Option<String> {
-    let fields = at(config, path)?;
-    let set_twice = |field: &str, value: &Value| {
-        let mut both = config.clone();
-        if let Some(section) = at_mut(&mut both, path) {
-            section.insert(key.to_string(), value.clone());
-        }
-        let read = Figment::from(Serialized::defaults(&both)).extract::<T>();
-        read.is_err_and(|error| matches!(error.kind, Kind::DuplicateField(name) if name == field))
+/// Whether `key` is an alias of `field` in `config`'s section at `path`: serde then
+/// reports `field` as set twice with both there.
+fn is_alias<T: DeserializeOwned>(config: &Dict, path: &[String], field: &str, key: &str) -> bool {
+    let mut both = config.clone();
+    let Some(section) = at_mut(&mut both, path) else {
+        return false;
     };
-    let found = fields.iter().find(|(field, value)| set_twice(field, value));
-    found.map(|(field, _)| field.clone())
+    let Some(value) = section.get(field).cloned() else {
+        return false;
+    };
+    section.insert(key.to_string(), value);
+    let read = Figment::from(Serialized::defaults(&both)).extract::<T>();
+    read.is_err_and(|error| matches!(error.kind, Kind::DuplicateField(name) if name == field))
+}
+
+/// The field `key` is an alias of in `config`'s section at `path`.
+fn alias_of<T: DeserializeOwned>(config: &Dict, path: &[String], key: &str) -> Option<String> {
+    let mut fields = at(config, path)?.keys();
+    fields
+        .find(|field| is_alias::<T>(config, path, field, key))
+        .cloned()
+}
+
+/// Move `field`'s value in `config`'s section at `path` to the alias of it that
+/// `merged` also has there. False when it has none.
+pub(super) fn put_under_alias<T: DeserializeOwned>(
+    config: &mut Dict,
+    merged: &Dict,
+    path: &[String],
+    field: &str,
+) -> bool {
+    let (Some(section), Some(ours)) = (at(merged, path), at(config, path)) else {
+        return false;
+    };
+    let mut others = section.keys().filter(|key| !ours.contains_key(*key));
+    let Some(alias) = others
+        .find(|key| is_alias::<T>(config, path, field, key))
+        .cloned()
+    else {
+        return false;
+    };
+    let Some(ours) = at_mut(config, path) else {
+        return false;
+    };
+    let value = ours.remove(field);
+    value.is_some_and(|value| ours.insert(alias, value).is_none())
 }
 
 /// Each section of `read` that `T` reads as neither a struct nor a map.
@@ -264,7 +296,7 @@ impl<'de> Deserializer<'de> for FieldNames<'_> {
     }
 }
 
-fn dict_of<T: Serialize>(config: &T) -> Result<Dict, Error> {
+pub(super) fn dict_of<T: Serialize>(config: &T) -> Result<Dict, Error> {
     match Value::serialize(config)? {
         Value::Dict(_, dict) => Ok(dict),
         other => Err(Kind::InvalidType(other.to_actual(), "a map".to_string()).into()),

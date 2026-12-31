@@ -166,9 +166,10 @@ pub fn is_post_quantum(group: NamedGroup) -> bool {
         group,
         NamedGroup::X25519MLKEM768
             | NamedGroup::secp256r1MLKEM768
+            | NamedGroup::secp384r1MLKEM1024
             | NamedGroup::MLKEM768
             | NamedGroup::MLKEM1024
-    ) || super::hybrid::is_secp384r1mlkem1024(group)
+    )
 }
 
 /// The `key_exchange` label `tls_handshakes_total` counts `group` under:
@@ -277,7 +278,7 @@ mod tests {
         use rustls::CipherSuite as C;
         use rustls::NamedGroup as G;
 
-        let hybrid = super::super::hybrid::name();
+        let hybrid = G::secp384r1MLKEM1024;
         let aes256 = vec![C::TLS13_AES_256_GCM_SHA384];
         // (case, settings, suites, groups, certificate key and signature algorithms)
         let cases = [
@@ -335,7 +336,7 @@ mod tests {
         use rustls::NamedGroup as G;
         use rustls::SignatureScheme as S;
 
-        let hybrid = super::super::hybrid::name();
+        let hybrid = G::secp384r1MLKEM1024;
         let settings = |share| ProfileSettings::new(CryptoProfile::PublicWeb, share);
         let p = settings(KeyShare::Profile);
         assert!(p.allow_tls12());
@@ -441,7 +442,7 @@ mod tests {
             assert_eq!(got, want, "{name}");
         }
 
-        let hybrid = super::super::hybrid::name();
+        let hybrid = G::secp384r1MLKEM1024;
         let x25519 = TlsException::new("edge", "a reason").groups(["x25519"]);
         // (key share, the groups offered in order)
         let cases = [
@@ -475,7 +476,7 @@ mod tests {
             (Some(G::MLKEM768), "post_quantum", true),
             (Some(G::X25519MLKEM768), "post_quantum", true),
             (Some(G::secp256r1MLKEM768), "post_quantum", true),
-            (Some(super::super::hybrid::name()), "post_quantum", true),
+            (Some(G::secp384r1MLKEM1024), "post_quantum", true),
             (Some(G::secp384r1), "classical", false),
             (Some(G::secp256r1), "classical", false),
             (Some(G::X25519), "classical", false),

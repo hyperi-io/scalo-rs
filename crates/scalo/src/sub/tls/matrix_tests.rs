@@ -105,7 +105,7 @@ async fn cnsa2_agrees_the_hybrid_with_a_peer_that_has_only_it() {
         super::ProfileSettings::new(CryptoProfile::Cnsa2, crate::crypto::KeyShare::Profile)
             .provider(),
     );
-    provider.kx_groups = vec![super::hybrid::SECP384R1MLKEM1024];
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::SECP384R1MLKEM1024];
     let server = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -120,7 +120,7 @@ async fn cnsa2_agrees_the_hybrid_with_a_peer_that_has_only_it() {
         handshake(&client(&ca_file, CryptoProfile::Cnsa2), Arc::new(server)),
         Ok(Agreed::tls13(
             C::TLS13_AES_256_GCM_SHA384,
-            super::hybrid::name()
+            rustls::NamedGroup::secp384r1MLKEM1024
         ))
     );
 }

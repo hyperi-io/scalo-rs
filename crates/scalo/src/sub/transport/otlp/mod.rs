@@ -15,8 +15,8 @@
 //! result can cover some it took. [`OtlpMetricExporter`] sends an OpenTelemetry SDK's metrics over the
 //! same client (`MetricsService/Export` or `POST /v1/metrics`).
 //!
-//! With the `http-server` feature it receives too: `OtlpReceiver` takes log
-//! records as a transport, and `OtlpService` hands an app logs, metrics and
+//! It receives too: `OtlpReceiver` takes log records as a transport, and
+//! `OtlpService` hands an app logs, metrics and
 //! traces on a server of the app's own.
 //!
 //! Each record's payload is the log body, a string when it is UTF-8 and bytes
@@ -43,7 +43,6 @@ mod delivery_tests;
 mod log_table;
 mod metrics;
 pub mod proto;
-#[cfg(feature = "http-server")]
 mod receive;
 mod record;
 #[cfg(test)]
@@ -59,8 +58,6 @@ pub use metrics::OtlpMetricExporter;
 pub use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 /// The request [`OtlpTransport::export_metrics`] sends.
 pub use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
-#[cfg(feature = "http-server")]
-#[cfg_attr(docsrs, doc(cfg(feature = "http-server")))]
 pub use receive::{
     OtlpAnswer, OtlpBodyKind, OtlpDecodeError, OtlpEncoding, OtlpExport, OtlpHandler,
     OtlpListenConfig, OtlpPeer, OtlpReceiver, OtlpReceiverBuilder, OtlpRequest, OtlpService,
@@ -89,7 +86,7 @@ use tonic_types::StatusExt as _;
 use super::ack::{DeadLetterReason, SinkConfirmation};
 use super::connect_to::ConnectTo;
 use super::core::{Lifecycle, Meter};
-use super::credential_files::{Check, Files, HeaderReader};
+use super::credential_files::{Check, Files, HeaderReader, as_text};
 use super::delivery::DeliveryGuarantee;
 use super::error::{TransportError, TransportResult};
 use super::filter::{TransportFilterEngine, TransportFilterTierConfig};
@@ -473,7 +470,7 @@ impl OtlpTransport {
         OtlpTransportBuilder {
             config,
             resolver: None,
-            read_header: Arc::new(|path| std::fs::read_to_string(path)),
+            read_header: as_text(),
         }
     }
 
@@ -510,10 +507,12 @@ impl OtlpTransport {
         )?;
         let refusals = crate::transport::proxy::Refusals::default();
         // Not by a link fault, which only another send can end: a service fed by
-        // push would get none once it isn't ready.
+        // push would get none once it isn't ready. To a counted sender a proxy's
+        // refusal is one.
         let lifecycle = {
             let refusals = refusals.clone();
-            Lifecycle::new::<Self>(move || !refusals.is_refused())
+            let is_counted = config.stored_count.is_some();
+            Lifecycle::new::<Self>(move || is_counted || !refusals.is_refused())
         };
 
         #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]
@@ -569,7 +568,7 @@ impl OtlpTransport {
     /// send lands. A fault with metrics alone is reported while logs have none.
     ///
     /// Only [`ProxyRefused`](LinkFault::ProxyRefused) makes
-    /// [`is_healthy`](TransportBase::is_healthy) false.
+    /// [`is_healthy`](TransportBase::is_healthy) false, and not with `stored_count`.
     #[must_use]
     pub fn link_fault(&self) -> Option<LinkFault> {
         if self.refusals.is_refused() {
@@ -1001,7 +1000,7 @@ impl OtlpTransport {
                     self.unstored
                         .of(signal)
                         .note(fault, "otlp", &self.endpoint, Some(said));
-                    SendResult::Backpressured
+                    retry(retry_after, self.max_retry_delay)
                 }
                 // It may have said that some were refused.
                 Err(CappedReadError::Read(e)) => {

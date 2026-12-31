@@ -22,7 +22,7 @@
 //! read it, so a release from an older one commits and withholds nothing,
 //! whichever copy of an offset is released first.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -36,11 +36,12 @@ use super::metrics::Rebalanced;
 /// A partition, keyed as the tokens carry it.
 type PartitionKey = (Arc<str>, i32);
 
-/// A set of offsets, kept as ascending half-open ranges that neither overlap
-/// nor touch.
+/// A set of offsets, kept as half-open ranges that neither overlap nor touch, the
+/// end of each by its start. Taking one out of millions costs a lookup, whatever
+/// order they go in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Offsets {
-    ranges: Vec<(i64, i64)>,
+    ranges: BTreeMap<i64, i64>,
     len: u64,
 }
 
@@ -59,7 +60,7 @@ impl Offsets {
     }
 
     fn first(&self) -> Option<i64> {
-        self.ranges.first().map(|r| r.0)
+        self.ranges.first_key_value().map(|(&start, _)| start)
     }
 
     /// Add `start..end`, which starts at or above every offset in the set.
@@ -67,91 +68,50 @@ impl Offsets {
         if start >= end {
             return;
         }
-        match self.ranges.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            _ => self.ranges.push((start, end)),
+        match self.ranges.last_entry() {
+            Some(mut last) if *last.get() == start => *last.get_mut() = end,
+            _ => drop(self.ranges.insert(start, end)),
         }
         self.len += span_len(start, end);
     }
 
-    /// The index of the first range that ends above `offset`.
-    fn above(&self, offset: i64) -> usize {
-        self.ranges.partition_point(|r| r.1 <= offset)
+    /// The last range that starts below `end`.
+    fn before(&self, end: i64) -> Option<(i64, i64)> {
+        let (&from, &to) = self.ranges.range(..end).next_back()?;
+        Some((from, to))
     }
 
     fn contains(&self, offset: i64) -> bool {
-        self.ranges
-            .get(self.above(offset))
-            .is_some_and(|r| r.0 <= offset)
+        self.before(offset + 1).is_some_and(|(_, to)| to > offset)
     }
 
     /// Add `offset`. `true` when it was not in the set.
     fn insert(&mut self, offset: i64) -> bool {
-        let at = self.above(offset);
-        if self.ranges.get(at).is_some_and(|r| r.0 <= offset) {
+        let below = self.before(offset + 1);
+        if below.is_some_and(|(_, to)| to > offset) {
             return false;
         }
-        let joins_below = at > 0 && self.ranges[at - 1].1 == offset;
-        let joins_above = self.ranges.get(at).is_some_and(|r| r.0 == offset + 1);
-        match (joins_below, joins_above) {
-            (true, true) => {
-                self.ranges[at - 1].1 = self.ranges[at].1;
-                self.ranges.remove(at);
-            }
-            (true, false) => self.ranges[at - 1].1 = offset + 1,
-            (false, true) => self.ranges[at].0 = offset,
-            (false, false) => self.ranges.insert(at, (offset, offset + 1)),
-        }
+        let start = below
+            .filter(|&(_, to)| to == offset)
+            .map_or(offset, |(from, _)| from);
+        let end = self.ranges.remove(&(offset + 1)).unwrap_or(offset + 1);
+        self.ranges.insert(start, end);
         self.len += 1;
         true
     }
 
-    /// Take `offset` out. `true` when it was in the set.
-    fn remove(&mut self, offset: i64) -> bool {
-        let at = self.above(offset);
-        let Some(&(start, end)) = self.ranges.get(at).filter(|r| r.0 <= offset) else {
-            return false;
-        };
-        match (start == offset, end == offset + 1) {
-            (true, true) => {
-                self.ranges.remove(at);
+    /// Take out every offset in `start..end`.
+    fn remove(&mut self, start: i64, end: i64) {
+        while let Some((from, to)) = self.before(end).filter(|&(_, to)| to > start) {
+            if from < start {
+                self.ranges.insert(from, start);
+            } else {
+                self.ranges.remove(&from);
             }
-            (true, false) => self.ranges[at].0 = offset + 1,
-            (false, true) => self.ranges[at].1 = offset,
-            (false, false) => {
-                self.ranges[at].1 = offset;
-                self.ranges.insert(at + 1, (offset + 1, end));
+            if to > end {
+                self.ranges.insert(end, to);
             }
-        }
-        self.len -= 1;
-        true
-    }
-
-    /// Take out every offset at or above `from`.
-    fn remove_from(&mut self, from: i64) {
-        let keep = self.ranges.partition_point(|r| r.0 < from);
-        for (start, end) in self.ranges.drain(keep..) {
-            self.len -= span_len(start, end);
-        }
-        if let Some(last) = self.ranges.last_mut()
-            && last.1 > from
-        {
-            self.len -= span_len(from, last.1);
-            last.1 = from;
-        }
-    }
-
-    /// Take out every offset below `below`.
-    fn remove_below(&mut self, below: i64) {
-        let gone = self.above(below);
-        for (start, end) in self.ranges.drain(..gone) {
-            self.len -= span_len(start, end);
-        }
-        if let Some(first) = self.ranges.first_mut()
-            && first.0 < below
-        {
-            self.len -= span_len(first.0, below);
-            first.0 = below;
+            self.len -= span_len(from.max(start), to.min(end));
         }
     }
 }
@@ -238,10 +198,9 @@ impl Run {
         }
     }
 
-    fn release(&mut self, offset: i64) {
-        if self.unreleased.remove(offset) {
-            self.withheld.remove(offset);
-        }
+    fn release(&mut self, start: i64, end: i64) {
+        self.unreleased.remove(start, end);
+        self.withheld.remove(start, end);
     }
 
     /// Mark `offset` released `Errored`: it stays held.
@@ -262,9 +221,9 @@ impl Run {
         }
         let before = self.handed_out();
         self.end = from.max(self.start);
-        self.gaps.remove_from(from);
-        self.unreleased.remove_from(from);
-        self.withheld.remove_from(from);
+        for offsets in [&mut self.gaps, &mut self.unreleased, &mut self.withheld] {
+            offsets.remove(from, i64::MAX);
+        }
         self.bytes = share(self.bytes, self.handed_out(), before);
         let start = self.start;
         self.merged
@@ -289,7 +248,7 @@ impl Run {
             *from = u32::try_from(i64::from(*from) - cut).unwrap_or(u32::MAX);
             *ms -= base_ms;
         }
-        self.gaps.remove_below(first);
+        self.gaps.remove(i64::MIN, first);
         self.start = first;
         self.received = received;
         self.bytes = share(self.bytes, self.handed_out(), before);
@@ -310,10 +269,10 @@ impl Run {
             return Err(next);
         };
         self.gaps.push(self.end, next.start);
-        for &(start, end) in &next.gaps.ranges {
+        for (&start, &end) in &next.gaps.ranges {
             self.gaps.push(start, end);
         }
-        for &(start, end) in &next.unreleased.ranges {
+        for (&start, &end) in &next.unreleased.ranges {
             self.unreleased.push(start, end);
         }
         self.end = next.end;
@@ -396,18 +355,24 @@ impl PartitionHold {
         self.runs.extend(run);
     }
 
-    /// The held run that covers `offset`. Runs are sorted and don't overlap.
-    fn run_at(&self, offset: i64) -> Option<&Run> {
-        let at = self.runs.partition_point(|r| r.last() < offset);
-        self.runs.get(at).filter(|r| r.first() <= offset)
+    /// The held runs with an offset in `start..end`. Runs are sorted and don't
+    /// overlap.
+    fn runs_in(&mut self, start: i64, end: i64) -> impl Iterator<Item = &mut Run> {
+        let at = self.runs.partition_point(|r| r.last() < start);
+        let runs = self.runs.range_mut(at..);
+        runs.take_while(move |r| r.first() < end)
     }
 
-    fn release(&mut self, offset: i64) {
-        self.highest_released = Some(self.highest_released.map_or(offset, |h| h.max(offset)));
-        let at = self.runs.partition_point(|r| r.last() < offset);
-        if let Some(run) = self.runs.get_mut(at) {
-            run.release(offset);
+    /// Release `start..end`, and return when the oldest of those held arrived.
+    fn release(&mut self, start: i64, end: i64) -> Option<Instant> {
+        self.highest_released = self.highest_released.max(Some(end - 1));
+        let mut oldest = None;
+        for run in self.runs_in(start, end) {
+            // Later offsets arrived later.
+            oldest = oldest.or(Some(run.received_at(start.max(run.first()))));
+            run.release(start, end);
         }
+        oldest
     }
 
     /// The next-to-read offset every held offset below has been released
@@ -423,6 +388,10 @@ impl PartitionHold {
         (self.committed_next.is_none_or(|c| target > c)).then_some(target)
     }
 }
+
+/// Tokens released under one lock. A receive, and the worker's other tasks, have
+/// a turn after each lot.
+const RELEASED_AT_ONCE: usize = 4096;
 
 /// The acknowledgement state a [`KafkaTransport`](super::KafkaTransport) holds.
 #[derive(Debug, Default)]
@@ -514,45 +483,88 @@ impl KafkaAcks {
     }
 
     /// Release `tokens` and return the next-to-read offset each partition may
-    /// now commit to.
-    pub(super) fn release(
+    /// now commit to. A rebalance between two slices voids the partition's old
+    /// offsets, so what to commit is worked out after the last.
+    pub(super) async fn release(
         &self,
         tokens: &[KafkaToken],
         outcome: DeliveryStatus,
     ) -> Vec<(PartitionKey, i64)> {
-        let mut partitions = self.partitions.lock();
-        let mut oldest: Option<Instant> = None;
-        let mut touched: Vec<PartitionKey> = Vec::new();
-        for token in tokens {
-            let key = (Arc::clone(&token.topic), token.partition);
-            let hold = partitions.entry(key.clone()).or_default();
-            // A lost partition commits nothing, nor a copy an older assignment read.
-            if hold.unowned || hold.is_older(token) {
-                continue;
-            }
-            if let Some(run) = hold.run_at(token.offset) {
-                let received = run.received_at(token.offset);
-                oldest = Some(oldest.map_or(received, |o| o.min(received)));
-            }
-            hold.release(token.offset);
-            if !touched.contains(&key) {
-                touched.push(key);
+        let mut touched = BTreeSet::new();
+        for some in tokens.chunks(RELEASED_AT_ONCE) {
+            self.release_some(some, outcome, &mut touched);
+            if some.len() == RELEASED_AT_ONCE {
+                tokio::task::yield_now().await;
             }
         }
-        let targets = touched
+        let mut partitions = self.partitions.lock();
+        touched
             .into_iter()
             .filter_map(|key| {
                 let target = partitions.get_mut(&key)?.commit_target()?;
                 Some((key, target))
             })
-            .collect();
-        drop(partitions);
-        Self::note_released(tokens.len(), outcome, oldest);
-        targets
+            .collect()
     }
 
-    /// Record an `Errored` release: the offsets stay held.
+    #[cfg(test)]
+    pub(super) fn release_now(
+        &self,
+        tokens: &[KafkaToken],
+        outcome: DeliveryStatus,
+    ) -> Vec<(PartitionKey, i64)> {
+        let mut release = std::pin::pin!(self.release(tokens, outcome));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(targets) = release.as_mut().poll(&mut context) {
+                return targets;
+            }
+        }
+    }
+
+    /// Release `tokens`, adding their partitions to `touched`.
+    fn release_some(
+        &self,
+        tokens: &[KafkaToken],
+        outcome: DeliveryStatus,
+        touched: &mut BTreeSet<PartitionKey>,
+    ) {
+        let mut partitions = self.partitions.lock();
+        let mut oldest: Option<Instant> = None;
+        for tokens in tokens.chunk_by(|a, b| a.partition == b.partition && a.topic == b.topic) {
+            let key = (Arc::clone(&tokens[0].topic), tokens[0].partition);
+            let hold = partitions.entry(key.clone()).or_default();
+            // Offsets in a row go in one step.
+            let in_a_row = |a: &KafkaToken, b: &KafkaToken| {
+                a.offset + 1 == b.offset && a.assignment == b.assignment
+            };
+            let mut is_touched = false;
+            for row in tokens.chunk_by(in_a_row) {
+                // A lost partition commits nothing, nor a copy an older assignment read.
+                if hold.unowned || hold.is_older(&row[0]) {
+                    continue;
+                }
+                let received = hold.release(row[0].offset, row[row.len() - 1].offset + 1);
+                oldest = [oldest, received].into_iter().flatten().min();
+                is_touched = true;
+            }
+            if is_touched {
+                touched.insert(key);
+            }
+        }
+        drop(partitions);
+        Self::note_released(tokens.len(), outcome, oldest);
+    }
+
+    /// Record an `Errored` release: the offsets stay held. It never waits, because
+    /// an abandoned block's release is polled once.
     pub(super) fn withhold(&self, tokens: &[KafkaToken]) {
+        for some in tokens.chunks(RELEASED_AT_ONCE) {
+            self.withhold_some(some);
+        }
+    }
+
+    fn withhold_some(&self, tokens: &[KafkaToken]) {
         let oldest = {
             let mut partitions = self.partitions.lock();
             tokens
@@ -562,10 +574,7 @@ impl KafkaAcks {
                     if hold.unowned || hold.is_older(t) {
                         return None;
                     }
-                    let run = hold
-                        .runs
-                        .iter_mut()
-                        .find(|r| r.first() <= t.offset && t.offset <= r.last())?;
+                    let run = hold.runs_in(t.offset, t.offset + 1).next()?;
                     run.withhold(t.offset);
                     Some(run.received_at(t.offset))
                 })
@@ -756,7 +765,7 @@ mod tests {
     }
 
     fn targets(acks: &KafkaAcks, tokens: &[KafkaToken]) -> Vec<i64> {
-        let targets = acks.release(tokens, DeliveryStatus::Delivered);
+        let targets = acks.release_now(tokens, DeliveryStatus::Delivered);
         acks.committed(&targets);
         targets.into_iter().map(|(_, next)| next).collect()
     }
@@ -915,6 +924,30 @@ mod tests {
         assert_eq!(targets(&acks, &read_again[5..]), vec![20]);
     }
 
+    /// A release of many offsets lets other work in between. What a rebalance there
+    /// voids is no longer committed, and a partition it leaves alone is.
+    #[tokio::test]
+    async fn a_rebalance_part_way_through_a_release_voids_what_went_before() {
+        let end = 2 * i64::try_from(RELEASED_AT_ONCE).expect("small") + 9;
+        for is_rebalanced in [false, true] {
+            let acks = KafkaAcks::default();
+            let mut both = register(&acks, 0, 0..end);
+            both.extend(register(&acks, 1, 0..end));
+            let rebalance = async {
+                if is_rebalanced {
+                    acks.rebalanced(vec![change(1, true, 0), change(2, false, 0)]);
+                    acks.withhold(&register(&acks, 0, 0..1));
+                }
+            };
+            let (targets, ()) =
+                tokio::join!(biased; acks.release(&both, DeliveryStatus::Delivered), rebalance);
+            let mut targets: Vec<_> = targets.iter().map(|((_, p), next)| (*p, *next)).collect();
+            targets.sort_unstable();
+            let want = if is_rebalanced { 1..2 } else { 0..2 };
+            assert_eq!(targets, want.map(|p| (p, end)).collect::<Vec<_>>());
+        }
+    }
+
     /// How one copy of a block is released.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Outcome {
@@ -1062,7 +1095,9 @@ mod tests {
     impl Drop for ReleasedOnDrop<'_> {
         fn drop(&mut self) {
             self.acks.withhold(&self.tokens);
-            let _ = self.acks.release(&self.tokens, DeliveryStatus::Delivered);
+            let _ = self
+                .acks
+                .release_now(&self.tokens, DeliveryStatus::Delivered);
             self.acks.rebalanced(vec![change(9, true, 0)]);
         }
     }
@@ -1213,11 +1248,12 @@ mod tests {
                 assert_eq!(got.insert(o), want.insert(o), "{case}: insert {o}");
             }
             for &o in remove {
-                assert_eq!(got.remove(o), want.remove(&o), "{case}: remove {o}");
+                got.remove(o, o + 1);
+                want.remove(&o);
             }
-            got.remove_from(from);
+            got.remove(from, i64::MAX);
             want.retain(|&o| o < from);
-            got.remove_below(below);
+            got.remove(i64::MIN, below);
             want.retain(|&o| o >= below);
             assert_eq!(got, of(&want), "{case}");
             assert_eq!(got.len(), want.len() as u64, "{case}: len");
@@ -1302,6 +1338,84 @@ mod tests {
         assert_eq!(committed, 160);
     }
 
+    /// `tokens` in an order made from `seed`.
+    fn shuffled(mut tokens: Vec<KafkaToken>, mut seed: usize) -> Vec<KafkaToken> {
+        for at in (1..tokens.len()).rev() {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            tokens.swap(at, (seed >> 33) % (at + 1));
+        }
+        tokens
+    }
+
+    /// Owners release their own records in any order, some twice and some first as
+    /// failed, across receives with gaps. The commit is what a plain set of the
+    /// offsets still held gives.
+    #[test]
+    fn owners_in_any_order_commit_what_a_set_of_offsets_does() {
+        const OWNERS: usize = 7;
+        for seed in 1..40_usize {
+            let acks = KafkaAcks::default();
+            let mut owned = vec![Vec::new(); OWNERS];
+            let mut held = BTreeSet::new();
+            let mut offset = 0;
+            for recv in 0..5 {
+                let mut offsets = Vec::new();
+                for at in 0..60 {
+                    // A gap now and then, and rows of one owner's as well.
+                    offset += if (at * seed + recv) % 11 == 0 { 3 } else { 1 };
+                    offsets.push(offset);
+                }
+                held.extend(offsets.iter().copied());
+                for (at, token) in register_offsets(&acks, &offsets).into_iter().enumerate() {
+                    owned[(at / (1 + seed % 3)) % OWNERS].push(token);
+                }
+            }
+            let mut committed = *held.first().expect("offsets");
+            for (owner, tokens) in owned.into_iter().enumerate() {
+                if owner % 3 == 0 {
+                    acks.withhold(&tokens);
+                    assert_eq!(acks.withheld(), tokens.len() as u64);
+                }
+                let again = tokens.iter().step_by(4).cloned().collect::<Vec<_>>();
+                let tokens = shuffled([tokens, again].concat(), seed);
+                for token in &tokens {
+                    held.remove(&token.offset);
+                }
+                let want = held.first().copied().unwrap_or(offset + 1);
+                let want = (want > committed).then_some(want);
+                let got = acks.release_now(&tokens, DeliveryStatus::Delivered);
+                let next: Vec<_> = got.iter().map(|(_, next)| *next).collect();
+                assert_eq!(next, Vec::from_iter(want), "seed {seed}, owner {owner}");
+                acks.committed(&got);
+                committed = want.unwrap_or(committed);
+                assert_eq!(acks.held().count, held.len() as u64);
+                assert_eq!(acks.withheld(), 0);
+            }
+        }
+    }
+
+    /// Records of many files on one partition, a file released at a time and every
+    /// second file first, so half way through no two held offsets are in a row.
+    #[test]
+    fn a_file_among_many_is_released_in_seconds() {
+        const FILES: usize = 32;
+        let end = 1_i64 << 21;
+        let acks = KafkaAcks::default();
+        let tokens = register_offsets(&acks, &(0..end).collect::<Vec<_>>());
+        let started = Instant::now();
+        let [even, odd] = [0, 1].map(|n| (0..FILES).rev().filter(move |f| f % 2 == n));
+        for file in odd.chain(even) {
+            let of_file = tokens.iter().skip(file).step_by(FILES);
+            let of_file: Vec<_> = of_file.cloned().collect();
+            let want = if file == 0 { vec![end] } else { vec![] };
+            assert_eq!(targets(&acks, &of_file), want, "file {file}");
+        }
+        let took = started.elapsed();
+        assert!(took.as_secs() < 30, "{took:?}");
+    }
+
     /// A run that keeps taking receives drops its released prefix, along with
     /// the arrival times of the receives in it.
     #[test]
@@ -1316,14 +1430,14 @@ mod tests {
         assert_eq!(run.received_at(15), ms(5));
 
         for offset in 0..12 {
-            run.release(offset);
+            run.release(offset, offset + 1);
         }
         run.absorb(Run::new(&offsets(22..30), 80, ms(9)).expect("a run"))
             .expect("fits");
         assert_eq!((run.start, run.end), (12, 30));
         assert_eq!(run.received, ms(5), "12 arrived with the second receive");
         assert_eq!(run.merged, vec![(10, 4)]);
-        assert_eq!(run.gaps.ranges, vec![(20, 22)]);
+        assert_eq!(run.gaps.ranges, BTreeMap::from([(20, 22)]));
         assert_eq!(run.unreleased.len(), 16);
         assert_eq!(
             run.unreleased_bytes(),
@@ -1334,7 +1448,8 @@ mod tests {
 
     /// Heap and inline bytes of a partition's hold.
     fn footprint(hold: &PartitionHold) -> usize {
-        let offsets = |o: &Offsets| o.ranges.capacity() * std::mem::size_of::<(i64, i64)>();
+        // A tree's nodes are half full at least.
+        let offsets = |o: &Offsets| 2 * o.ranges.len() * std::mem::size_of::<(i64, i64)>();
         std::mem::size_of::<PartitionHold>()
             + hold.runs.capacity() * std::mem::size_of::<Run>()
             + hold
@@ -1378,7 +1493,7 @@ mod tests {
             let offsets: Vec<i64> = (recv * PER_RECEIVE..(recv + 1) * PER_RECEIVE).collect();
             pipelined.register(Run::new(&offsets, 1_000_000, at).expect("a run"));
             for offset in (recv - 1).max(0) * PER_RECEIVE..recv * PER_RECEIVE {
-                pipelined.release(offset);
+                pipelined.release(offset, offset + 1);
             }
             pipelined.commit_target();
         }

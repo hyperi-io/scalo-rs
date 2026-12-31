@@ -11,7 +11,7 @@ it explicitly if you must. JSON lines are enriched with `service` /
 [`env::runtime_context`](../../crates/scalo/src/sub/env/mod.rs). Those K8s fields are absent on bare
 metal. They are set on the line's bytes after its own members, which keep their order and spelling, and so does every value masking leaves alone.
 
-scalo-py prints the same JSON line: tracing's level names, the message in `fields.message`, then `target`, the source, the spans and the fields above. Control chars, C1 controls and U+2028/U+2029 are written as `\uXXXX` escapes, so no reader splits a line on them, and other text stays raw UTF-8. Both are tested against [`crates/scalo/tests/fixtures/json_log_line_parity.json`](../../crates/scalo/tests/fixtures/json_log_line_parity.json).
+scalo-py prints the same JSON line: tracing's level names, the message in `fields.message`, then `target`, the source, the spans and the fields above. Control chars are escaped as JSON does it (`\n`, `\t`, `\u0001`), and C1 controls and U+2028/U+2029 as `\uXXXX`, so no reader splits a line on them, and other text stays raw UTF-8. Both are tested against [`crates/scalo/tests/fixtures/json_log_line_parity.json`](../../crates/scalo/tests/fixtures/json_log_line_parity.json).
 
 ---
 
@@ -82,15 +82,15 @@ One writer thread writes every line to stderr. A logging thread formats and mask
 
 The queue holds `logger.queue_max_lines` (16,384) lines and `logger.queue_max_bytes` (8 MiB). With a fifth of it or less free, TRACE, DEBUG and INFO lines are dropped. WARN and ERROR wait up to 10 ms for room, then drop. A `security` event or one with an `audit` field is always queued. Drops are counted in `log_lines_dropped_total{level}` with `metrics` on, and failed writes in `log_write_errors_total`. The writer thread writes a WARN line with the drops per level at most every 10 seconds, straight to stderr so a full queue can't drop it.
 
-At process exit on Unix the logger waits up to 2 seconds for the queue to empty, then writes the drops since the last report. Windows has no such hook. Call `logger::flush()` before exiting there. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
+At process exit on Unix the logger has 2 seconds to empty the queue and write the drops since the last report. A log reader that has stalled can lose both. Windows has no such hook. Call `logger::flush()` before exiting there. A process that ends by `abort`, `_exit` or a fatal signal skips that wait, so call `logger::flush()` first there.
 
 ## Panics
 
-From `setup` on, a panic is one ERROR line in the log's own format with the target `panic`. It has the message, masked as any line is, the thread, the file and the line, and a backtrace when `RUST_BACKTRACE` asks for one. Rust's plain text doesn't show beside it. In text logs a backtrace, or a message with line breaks, takes several lines.
+From `setup` on, a panic is one ERROR line in the log's own format with the target `panic`. It has the message, masked as any line is, the thread, the file and the line, and a backtrace when `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` asks for one (the second wins). Rust's plain text doesn't show beside it. In text logs a backtrace, or a message with line breaks, takes several lines.
 
 - The line goes to the queue directly, so `RUST_LOG`, the throttle and the extra layers don't see it.
 - It waits up to 10 ms for room in a full queue, as any ERROR line does, and is then dropped and counted.
-- One that ends the process also waits up to 2 seconds for the queue to empty: any with `panic = "abort"`, one that can't unwind, and one of the main thread on Windows. Rust adds one plain line when it aborts on a panic that can't unwind.
+- One that ends the process also waits up to 2 seconds for the queue to empty: any with `panic = "abort"`, one that can't unwind, and one of the main thread on Windows. A panic that can't unwind can be two ERROR lines, and Rust adds one plain line as it aborts.
 - A panic while a log line is masked or queued is one plain line on stderr that says where.
 - It takes the place of the panic hook set before it, which no longer runs. Set a hook of your own after `setup` and call the one `std::panic::take_hook` returns.
 

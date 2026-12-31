@@ -21,13 +21,13 @@ use super::config::SignedFilesListenConfig;
 use super::format::{Hash, Manifest, Name, Part};
 use super::keys::tests::pair;
 use super::keys::{SigningKey, SiteKeys};
-use super::outbox::steps::set_room;
+use super::outbox::steps::{full_after, set_room, stop_after};
 use super::outbox::{self, Outbox, names};
 use super::reader::{Checked, Reader, SITE_HEADER, Settings, SignedFileState};
 use super::receive::{SignedFileReceiver, SignedFileToken};
 use super::tests::block;
 use crate::transport::ack::AcknowledgementsConfig;
-use crate::transport::error::TransportError;
+use crate::transport::error::{TransportError, TransportResult};
 #[cfg(feature = "expression")]
 use crate::transport::filter::{FilterAction, FilterRule};
 use crate::transport::finalizer::DeliveryStatus;
@@ -35,29 +35,29 @@ use crate::transport::traits::{TransportBase as _, TransportReceiver as _};
 use crate::transport::work_batch::WorkBatch;
 
 /// Long enough that nothing is missing yet, and no wait at all.
-const LONG: Duration = Duration::from_hours(1);
-const NONE: Duration = Duration::ZERO;
+pub(super) const LONG: Duration = Duration::from_hours(1);
+pub(super) const NONE: Duration = Duration::ZERO;
 
 /// Senders of some sites, a folder their files are copied to by hand, and a
 /// reader's directory.
-struct Link {
+pub(super) struct Link {
     dir: tempfile::TempDir,
     sites: BTreeMap<&'static str, (String, String)>,
 }
 
 impl Link {
-    fn new(sites: &[&'static str]) -> Self {
+    pub(super) fn new(sites: &[&'static str]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("in")).unwrap();
         let sites = sites.iter().map(|site| (*site, pair())).collect();
         Self { dir, sites }
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(super) fn path(&self, name: &str) -> PathBuf {
         self.dir.path().join(name)
     }
 
-    fn sender(&self, site: &str) -> Outbox {
+    pub(super) fn sender(&self, site: &str) -> Outbox {
         self.sender_in(site, site)
     }
 
@@ -75,7 +75,7 @@ impl Link {
     }
 
     /// Copy the files of `dir` that `is_copied` says into the folder.
-    fn copy(&self, dir: &str, is_copied: impl Fn(&Name) -> bool) {
+    pub(super) fn copy(&self, dir: &str, is_copied: impl Fn(&Name) -> bool) {
         let outbox = self.path(dir).join("outbox");
         for name in names(&outbox)
             .unwrap()
@@ -90,44 +90,64 @@ impl Link {
     }
 
     /// The path in the folder of a part of a site's file.
-    fn arrived(&self, site: &str, number: u64, part: Part) -> PathBuf {
+    pub(super) fn arrived(&self, site: &str, number: u64, part: Part) -> PathBuf {
         let there = names(&self.path(site).join("outbox")).unwrap();
         let mut there = there.iter();
         let name = there.find(|name| name.number == number && name.part == part);
         self.path("in").join(name.unwrap().to_string())
     }
 
+    /// What a site signed of a file in the folder.
+    pub(super) fn manifest(&self, site: &'static str, number: u64) -> Manifest {
+        let keys = SiteKeys::from_pem([(site, self.sites[site].1.as_bytes())]).unwrap();
+        let path = self.arrived(site, number, Part::Manifest);
+        let name = Name::parse(path.file_name().unwrap().to_str().unwrap()).unwrap();
+        Manifest::open(&name, &fs::read(&path).unwrap(), &keys).unwrap()
+    }
+
     /// Change what a site signed of its first file.
     fn sign_again(&self, site: &'static str, change: impl FnOnce(&mut Manifest)) {
-        let (private, public) = &self.sites[site];
-        let keys = SiteKeys::from_pem([(site, public.as_bytes())]).unwrap();
-        let path = self.arrived(site, 1, Part::Manifest);
-        let name = Name::parse(path.file_name().unwrap().to_str().unwrap()).unwrap();
-        let mut manifest = Manifest::open(&name, &fs::read(&path).unwrap(), &keys).unwrap();
+        let mut manifest = self.manifest(site, 1);
         change(&mut manifest);
-        let key = SigningKey::from_pem(private.as_bytes()).unwrap();
+        let key = SigningKey::from_pem(self.sites[site].0.as_bytes()).unwrap();
+        let path = self.arrived(site, 1, Part::Manifest);
         fs::write(&path, manifest.seal(&key).unwrap()).unwrap();
     }
 
-    fn reader(&self, settle: Duration) -> Reader {
+    pub(super) fn reader(&self, settle: Duration) -> Reader {
         self.reader_with(settle, LONG, 4)
     }
 
-    fn reader_with(&self, settle: Duration, quiet: Duration, max_open_files: usize) -> Reader {
-        let settings = Settings {
+    pub(super) fn reader_with(
+        &self,
+        settle: Duration,
+        quiet: Duration,
+        max_open_files: usize,
+    ) -> Reader {
+        let mut settings = self.settings(settle);
+        (settings.quiet, settings.max_open_files) = (quiet, max_open_files);
+        self.open(settings).unwrap()
+    }
+
+    pub(super) fn settings(&self, settle: Duration) -> Settings {
+        Settings {
             folder: self.path("in"),
             state_path: self.path("state"),
             settle,
-            quiet,
-            max_open_files,
+            quiet: LONG,
+            max_open_files: 4,
             max_record_bytes: 4096,
-        };
-        let keys = self.sites.iter();
-        let keys = keys.map(|(site, (_, public))| (*site, public.as_bytes()));
-        Reader::open(settings, SiteKeys::from_pem(keys).unwrap()).unwrap()
+            delete_finished: false,
+        }
     }
 
-    fn config(&self) -> SignedFilesListenConfig {
+    pub(super) fn open(&self, settings: Settings) -> TransportResult<Reader> {
+        let keys = self.sites.iter();
+        let keys = keys.map(|(site, (_, public))| (*site, public.as_bytes()));
+        Reader::open(settings, SiteKeys::from_pem(keys).unwrap())
+    }
+
+    pub(super) fn config(&self) -> SignedFilesListenConfig {
         let mut config = SignedFilesListenConfig {
             path: self.path("in"),
             state_path: self.path("state"),
@@ -145,7 +165,7 @@ impl Link {
     }
 }
 
-fn payloads(mut checked: Checked) -> Vec<Bytes> {
+pub(super) fn payloads(mut checked: Checked) -> Vec<Bytes> {
     let mut payloads = Vec::new();
     while let Some((record, _)) = checked.lines.next().unwrap() {
         payloads.push(record.payload);
@@ -154,27 +174,42 @@ fn payloads(mut checked: Checked) -> Vec<Bytes> {
 }
 
 /// What one look at the folder gives out.
-fn look(reader: &mut Reader) -> Vec<Checked> {
+pub(super) fn look(reader: &mut Reader) -> Vec<Checked> {
     reader.scan().unwrap();
-    std::iter::from_fn(|| reader.next().unwrap()).collect()
+    rest(reader)
 }
 
-fn numbers(given: &[Checked]) -> Vec<u64> {
+/// What is left of a look, which stops for a turn after a while of deletes.
+pub(super) fn rest(reader: &mut Reader) -> Vec<Checked> {
+    let mut given = Vec::new();
+    loop {
+        match reader.next().unwrap() {
+            Some(checked) => given.push(checked),
+            None if reader.is_done() => return given,
+            None => {}
+        }
+    }
+}
+
+pub(super) fn numbers(given: &[Checked]) -> Vec<u64> {
     let mut numbers: Vec<u64> = given.iter().map(|checked| checked.number).collect();
     numbers.sort_unstable();
     numbers
 }
 
-fn finish(reader: &mut Reader, checked: Checked) {
+pub(super) fn finish(reader: &mut Reader, checked: Checked) {
     let file = (checked.origin, checked.number);
     reader.finish(&file, checked.sha384).unwrap();
 }
 
-/// Read and finish all there is.
-fn drain(reader: &mut Reader) {
-    for checked in look(reader) {
+/// Read and finish all there is, and give the numbers.
+pub(super) fn drain(reader: &mut Reader) -> Vec<u64> {
+    let given = look(reader);
+    let read = numbers(&given);
+    for checked in given {
         finish(reader, checked);
     }
+    read
 }
 
 fn states(reader: &Reader) -> Vec<(u64, u64, SignedFileState)> {
@@ -182,7 +217,7 @@ fn states(reader: &Reader) -> Vec<(u64, u64, SignedFileState)> {
     gaps.map(|gap| (gap.first, gap.last, gap.state)).collect()
 }
 
-fn change(file: &Path, change: impl FnOnce(&mut Vec<u8>)) {
+pub(super) fn change(file: &Path, change: impl FnOnce(&mut Vec<u8>)) {
     let mut bytes = fs::read(file).unwrap();
     change(&mut bytes);
     fs::write(file, bytes).unwrap();
@@ -645,7 +680,7 @@ fn forged_files_of_a_start_hold_up_no_signed_one() {
 /// A site whose sender went back to an old copy of its state after its second
 /// file, and signed another. The reader has finished the first of the two, or has
 /// it in hand.
-fn used_again(is_finished: bool) -> (Link, Reader) {
+pub(super) fn used_again(is_finished: bool) -> (Link, Reader) {
     let link = Link::new(&["a"]);
     let mut sender = link.sender("a");
     sender.put(&block("x")).unwrap();
@@ -815,7 +850,8 @@ fn a_place_is_kept_for_a_site_with_files_alone() {
 }
 
 /// A site the reader doesn't know has its first file read though another's names
-/// are always rejected and the known ones are busy, wherever its name sorts.
+/// are always rejected and the known ones are busy, wherever its name sorts. Each
+/// site's files come in the order of their numbers.
 #[test]
 fn a_new_site_does_not_wait_for_busy_or_rejected_ones() {
     for (busy, new) in [(["a", "c"], "d"), (["a", "d"], "c"), (["c", "d"], "a")] {
@@ -831,16 +867,27 @@ fn a_new_site_does_not_wait_for_busy_or_rejected_ones() {
         }
         let mut reader = link.reader_with(LONG, LONG, 2);
         let mut out = look(&mut reader);
+        let mut given: Vec<(String, u64)> = Vec::new();
+        given.extend(out.iter().map(|of| (of.origin.0.clone(), of.number)));
         link.copy("b", |name| name.number == 1);
         fs::write(link.arrived("b", 1, Part::Manifest), "nobody signed this").unwrap();
         link.copy(new, |_| true);
-        let mut seen = BTreeSet::new();
         for _ in 0..4 {
             finish(&mut reader, out.remove(0));
-            out.extend(look(&mut reader));
-            seen.extend(out.iter().map(|of| of.origin.0.clone()));
+            let more = look(&mut reader);
+            given.extend(more.iter().map(|of| (of.origin.0.clone(), of.number)));
+            out.extend(more);
         }
-        assert!(seen.contains(new), "{new} beside {busy:?}: {seen:?}");
+        let numbers = |site: &str| -> Vec<u64> {
+            let of_site = given.iter().filter(|(of, _)| of == site);
+            of_site.map(|(_, number)| *number).collect()
+        };
+        assert!(!numbers(new).is_empty(), "{new} beside {busy:?}: {given:?}");
+        assert!(numbers("b").is_empty(), "nobody signed it: {given:?}");
+        for site in ["a", "c", "d"] {
+            let read = numbers(site);
+            assert!((1..).zip(&read).all(|(n, m)| n == *m), "{site}: {given:?}");
+        }
     }
 }
 
@@ -866,6 +913,31 @@ fn a_busy_site_does_not_keep_the_last_one_waiting() {
         seen.extend(out.iter().map(|of| of.origin.0.clone()));
     }
     assert!(seen.iter().eq(&sites), "{seen:?}");
+}
+
+/// A site whose newest list is read at every look has its file read too, beside
+/// one that always has another for the only place.
+#[test]
+fn a_list_takes_no_turn_from_its_sites_files() {
+    let link = Link::new(&["a", "b"]);
+    let mut busy = link.sender("a");
+    let mut waiting = link.sender("b");
+    waiting.put(&block("x")).unwrap();
+    let mut reader = link.reader_with(LONG, LONG, 1);
+    for number in 0..4 {
+        busy.put(&block(&number.to_string())).unwrap();
+        waiting.list().unwrap();
+        for site in ["a", "b"] {
+            link.copy(site, |_| true);
+        }
+        let mut given = look(&mut reader);
+        let given = given.pop().expect("a file for the place");
+        if given.origin.0 == "b" {
+            return;
+        }
+        finish(&mut reader, given);
+    }
+    panic!("the file of `b` is never read");
 }
 
 /// One site takes half of the places at most, and a start of its sender that
@@ -1118,6 +1190,38 @@ fn a_file_with_no_room_holds_up_no_other() {
     let given = look(&mut reader);
     assert_eq!(sites(&given), ["a"]);
     assert!(!reader.is_short());
+}
+
+/// A disk that fills as a file is noted down holds up that file alone.
+#[test]
+fn a_full_disk_for_the_notes_holds_up_no_other() {
+    for step in 0.. {
+        let (link, _) = sized(["b", "a"]);
+        let mut reader = link.reader(NONE);
+        full_after(step, std::io::ErrorKind::StorageFull);
+        let given = look(&mut reader);
+        stop_after(None);
+        if given.len() == 2 {
+            assert!(step > 1, "no step was stopped");
+            return;
+        }
+        assert_eq!(given.len(), 1, "step {step}");
+    }
+}
+
+/// Nor while a file is in hand, whose room when it goes isn't what the notes need.
+#[test]
+fn a_full_disk_for_the_notes_waits_for_no_file_in_hand() {
+    let (link, _) = sized(["c", "b", "a"]);
+    let mut reader = link.reader(NONE);
+    reader.scan().unwrap();
+    let in_hand = reader.next().unwrap().expect("a file");
+    assert_eq!(in_hand.origin.0, "a");
+    full_after(0, std::io::ErrorKind::StorageFull);
+    let given = rest(&mut reader);
+    stop_after(None);
+    assert_eq!(sites(&given), ["c"]);
+    assert_eq!(sites(&look(&mut reader)), ["b"]);
 }
 
 /// A file the copies in hand leave no room for goes before any that would take

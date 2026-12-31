@@ -920,8 +920,8 @@ impl BatchEngine {
     /// - at a permanent sink error, at once, returned as the run's error;
     /// - once `recv` has returned nothing for 5 s without reporting `Closed`.
     ///
-    /// The source is closed when this returns, so the caller's own final flush
-    /// comes after.
+    /// The source is closed when this returns `Ok`, so the caller's own final
+    /// flush comes after. Close it first after an error.
     ///
     /// # Errors
     ///
@@ -1335,7 +1335,8 @@ impl BatchEngine {
     /// [`ParseErrorAction`](super::ParseErrorAction) (Dlq -> dlq_entries, Skip ->
     /// drop+counted, FailBatch -> terminal no-commit) -- see [`ParsedBatch`] for
     /// the parse-failure contract. `process_parsed` returns the final
-    /// [`WorkBatch`] and MUST preserve the input `commit_tokens`.
+    /// [`WorkBatch`] and MUST preserve the input `commit_tokens` and
+    /// `dlq_entries`: a failed record whose entry is left out is committed and lost.
     ///
     /// Shutdown drains the source as [`run_workbatch`](Self::run_workbatch)
     /// does, parsing each drained block the same way.

@@ -3014,7 +3014,7 @@ impl KafkaTransport {
         outcome: DeliveryStatus,
     ) -> TransportResult<()> {
         let _serial = self.acks.serialise_commit().await;
-        let targets = self.acks.release(tokens, outcome);
+        let targets = self.acks.release(tokens, outcome).await;
         if targets.is_empty() {
             return Ok(());
         }
@@ -7487,7 +7487,9 @@ mod tests {
         released: &[KafkaToken],
         partition: i32,
     ) -> Vec<i64> {
-        let targets = transport.acks.release(released, DeliveryStatus::Delivered);
+        let targets = transport
+            .acks
+            .release_now(released, DeliveryStatus::Delivered);
         transport.acks.committed(&targets);
         targets
             .into_iter()

@@ -29,7 +29,7 @@ pub struct StoredCount {
 
 /// Headers the protocols and their servers set, which would confirm a send by
 /// accident or break the request.
-const PROTOCOL_HEADERS: [&str; 20] = [
+const PROTOCOL_HEADERS: [&str; 23] = [
     "accept",
     "authorization",
     "connection",
@@ -44,11 +44,14 @@ const PROTOCOL_HEADERS: [&str; 20] = [
     "grpc-status",
     "grpc-timeout",
     "host",
+    "keep-alive",
+    "proxy-connection",
     "retry-after",
     "te",
     "traceparent",
     "trailer",
     "transfer-encoding",
+    "upgrade",
     "user-agent",
 ];
 

@@ -97,7 +97,7 @@ The latch (`UnifiedPressure`) arms at `pause_above` and releases at `resume_belo
 
 For a push source the window is one admission. For each `InboundGate` on the latch it's one resume, open until a receive returns records or 2 s pass, because a resumed Kafka consumer has to fetch before it returns anything. The byte budget never takes the window.
 
-`InboundGate` (`crates/scalo/src/sub/governor/gate.rs`) turns the latch into edges: `pause()` once on the rising edge and `resume()` once on the falling edge. It pauses the inbound source and never the outbound drain, because gating the drain deadlocks ([backpressure.md](backpressure.md)).
+`InboundGate` (`crates/scalo/src/sub/governor/gate.rs`) turns the latch into edges: `pause()` once on the rising edge and `resume()` once on the falling edge. A source that has just been released can get a second chance before the next pause, with Kafka receives that stop at 4 MiB, or at the end of a larger record. It pauses the inbound source and never the outbound drain, because gating the drain deadlocks ([backpressure.md](backpressure.md)).
 
 `ByteBudgetController` (`crates/scalo/src/sub/governor/budget.rs`) is an AIMD lever over the payload bytes one receive keeps and one sub-block holds. Each held block shrinks the budget by `md_factor` toward its floor, and each block after the latch opens grows it by the profile's step toward its ceiling. It starts at `start_bytes`, and a release window's receives get at least the start budget until one returns records. A budget at or above a block's bytes keeps it as one sub-block, as the whole-batch loop does.
 
@@ -128,7 +128,7 @@ The hold then lasts while that source reads above `resume_below`. A soft source'
 - `self_regulation_max_hold_releases_total` (counter) counts holds ended by `max_hold_secs` above `resume_below`, its `signal` label the source setting the level (`memory`, `ack_held`). A steady rate means memory the brake can't free is holding the level up.
 - `self_regulation_kafka_gate_errors_total` (counter) counts Kafka actuator failures, its `op` label `pause` or `resume`. A sustained non-zero rate means the brake is off for the Kafka source, so alert on it.
 
-With the `health` feature each gate registers a `self_regulation:<source>` health component that's `Unhealthy` while the source is paused, so `/readyz` returns 503 with no intake. The gate logs each edge once (`ObservingActuator` in `crates/scalo/src/sub/governor/gate.rs`):
+With the `health` feature each gate registers a `self_regulation:<source>` health component that's `Unhealthy` while the source is paused, so `/readyz` returns 503 with no intake, unless `health.report_only` names it. The gate logs each edge once (`ObservingActuator` in `crates/scalo/src/sub/governor/gate.rs`):
 
 ```console
 WARN  self-regulation: inbound PAUSED under pressure (memory/back-pressure brake)  source=kafka
@@ -164,4 +164,4 @@ The default `throughput` profile starts the byte budget at 16 MiB, so a small or
 
 The brake stops new intake once the level reaches `pause_above` and shrinks the blocks after it. It doesn't bound memory admitted before the pause or stop an allocation under way: the usage reading can be 50 ms old, and one block can be larger than the headroom above the pause point. On a pod limited to 256-512 MiB a burst can OOM-kill the process within about a second with the brake on. So it's load shedding, not an OOM guarantee, and a pod needs headroom above the pause point for the largest block it takes.
 
-`crates/scalo/tests/operational_memory.rs` checks that against a kernel OOM-killer. It runs `crates/scalo/examples/mem_loadgen.rs` in a container under a `--memory` limit, and asserts the process survives with the guard's `try_reserve` on and is OOM-killed with it off. It needs Docker, is `#[ignore]` and runs in the full test tier, or by hand with `scripts/operational-mem-test.sh <limit> <secs>`.
+`crates/scalo/tests/operational_memory.rs` checks that against a kernel OOM-killer. It runs `crates/scalo/examples/mem_loadgen.rs` in a container under a `--memory` limit, and asserts the process survives with the guard's `try_reserve` on and fails with it off. The script takes any failure of the second as the kill. It needs Docker, is `#[ignore]` and runs in the full test tier, or by hand with `scripts/operational-mem-test.sh <limit> <secs>`.

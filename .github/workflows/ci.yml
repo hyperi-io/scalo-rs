@@ -101,6 +101,7 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
       - run: python3 -I scripts/parity_corpus_check.py
+      - run: python3 -I scripts/gen_instr_fixture.py --check
 
   # scalo-py vendors scalo's shared corpora and contract schema, so a release
   # tells it to open the bump PR.

@@ -1052,7 +1052,6 @@ fn a_plain_endpoint_needs_no_root_store() {
 
 /// A receiver's path without its `/` is a config error, and `recv_limited` ends
 /// at the record that takes the bodies to `max_bytes`.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_receiver_checks_its_path_and_keeps_to_a_byte_limit() {
     use crate::transport::{RecvLimits, TransportReceiver as _};
@@ -1873,6 +1872,33 @@ async fn a_counted_413_is_a_refusal_when_listed_as_success() {
     assert_eq!(got(&result), Got::TooLarge, "{result:?}");
 }
 
+/// A 202 that `success_status` lists is a delivery once its count is right.
+#[tokio::test]
+async fn a_listed_202_is_a_delivery_with_a_full_count() {
+    use crate::transport::{LinkFault, StoredCount};
+
+    let short = Some(LinkFault::Unconfirmed);
+    for (stored, want, fault) in [
+        ("2", Got::Ok, None),
+        ("1", Got::Backpressured, short),
+        ("0", Got::Backpressured, short),
+    ] {
+        let answer = reply(202, &[("x-records-stored", stored)]);
+        let server = Server::start(move |_| answer.clone()).await;
+        let config = HttpTransportConfig {
+            stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
+            success_status: vec![202],
+            framing: framing("ndjson"),
+            ..HttpTransportConfig::sender(&server.url())
+        };
+        let sender = sender(&config).await;
+        let records = [record(None, "{}"), record(None, "[]")];
+        let result = sender.send_batch(&records).await;
+        assert_eq!(got(&result), want, "{stored} stored: {result:?}");
+        assert_eq!(sender.link_fault(), fault, "{stored} stored");
+    }
+}
+
 /// An endpoint that doesn't confirm a body leaves it to the next one, and each
 /// framing counts what it put in a body.
 #[tokio::test]
@@ -1970,6 +1996,56 @@ async fn a_token_is_read_from_its_file_again() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let result = each_second.send("", "{}".into()).await;
     assert_eq!(got(&result), Got::Ok, "read before the send: {result:?}");
+}
+
+/// The app's own reader takes the token out of a file that holds more. One it
+/// turns down fails the build, and later leaves the last token in use.
+#[tokio::test]
+async fn an_app_reads_its_header_files_itself() {
+    use crate::transport::HeaderFile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("credential");
+    let wanted = Arc::new(Mutex::new("Bearer a:1"));
+    let is_wanted = Arc::clone(&wanted);
+    let server = Server::start(move |request| {
+        let is_right = request.header("authorization") == Some(*is_wanted.lock().unwrap());
+        reply(if is_right { 200 } else { 401 }, &[])
+    })
+    .await;
+    let file = HeaderFile {
+        path: path.clone(),
+        prefix: "Bearer ".to_string(),
+    };
+    let config = HttpTransportConfig {
+        header_files: BTreeMap::from([("Authorization".to_string(), file)]),
+        reload_interval_secs: 0,
+        ..HttpTransportConfig::sender(&server.url())
+    };
+    let start = || {
+        let read = |path: &std::path::Path| {
+            let text = std::fs::read_to_string(path)?; // allow-sync-in-async: a plain function
+            let token = text.split_once(':').map(|(_, token)| token.to_string());
+            token.ok_or_else(|| std::io::Error::other("it names no credential"))
+        };
+        HttpTransport::builder(&config).header_reader(read).start()
+    };
+
+    tokio::fs::write(&path, "a").await.unwrap();
+    let refused = start().await.err().unwrap().to_string();
+    assert!(refused.contains("it names no credential"), "{refused}");
+    tokio::fs::write(&path, "site:a:1\n").await.unwrap();
+    let sender = start().await.unwrap();
+    let send = async || got(&sender.send("", "{}".into()).await);
+    assert_eq!(send().await, Got::Ok);
+
+    *wanted.lock().unwrap() = "Bearer b:2";
+    assert_eq!(send().await, Got::Hold, "the file hasn't changed");
+    tokio::fs::write(&path, "b").await.unwrap();
+    assert_eq!(send().await, Got::Hold, "the reader turns it down");
+    tokio::fs::write(&path, "site:b:2").await.unwrap();
+    assert_eq!(send().await, Got::Backpressured, "read for the next send");
+    assert_eq!(send().await, Got::Ok);
 }
 
 /// Two sends that are turned down with the old token both go again, though only
@@ -2218,7 +2294,6 @@ async fn a_header_set_twice_or_counted_fails_the_build() {
 /// A sender and a receiver with one `stored_count`: an armed receiver confirms
 /// its records once they are released, and one that isn't armed, or fails them,
 /// confirms none.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_receiver_confirms_what_its_records_came_to() {
     use crate::transport::finalizer::DeliveryStatus;
@@ -2286,7 +2361,6 @@ async fn a_receiver_confirms_what_its_records_came_to() {
 
 /// A body that doesn't read as the records it was sent as is stored nowhere, or
 /// its sender would never have the count it waits for.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_body_that_reads_as_other_records_is_refused() {
     use crate::transport::traits::TransportReceiver as _;
@@ -2344,12 +2418,12 @@ async fn a_body_that_reads_as_other_records_is_refused() {
 
 /// A counted receiver takes the framings that bring each record back as it was
 /// sent. `lf` reads `a\nb` and an empty record as `a` and `b`, two for two.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_counted_receiver_takes_framings_that_keep_a_record_whole() {
     use crate::transport::{AcknowledgementsConfig, StoredCount};
 
-    for &name in crate::framing::BUILT_IN {
+    let names = crate::framing::BUILT_IN.iter().copied();
+    for name in names.chain([crate::transport::http::JSON_FRAMING]) {
         let config = HttpTransportConfig {
             listen: Some("127.0.0.1:0".to_string()),
             stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
@@ -2373,7 +2447,6 @@ async fn a_counted_receiver_takes_framings_that_keep_a_record_whole() {
 
 /// Only a request that sent a count and was stored is answered with one. One
 /// record is stored whole, line breaks and all.
-#[cfg(feature = "http-server")]
 #[tokio::test]
 async fn a_count_answers_a_stored_request_that_sent_one() {
     use crate::transport::finalizer::DeliveryStatus;

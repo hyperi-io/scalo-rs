@@ -17,9 +17,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::client::{KeyShareSelection, KeyShareSelector, WebPkiServerVerifier};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
@@ -27,7 +27,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
 
 use super::pin;
-use super::profile::ProfileSettings;
+use super::profile::{ProfileSettings, is_post_quantum};
 use super::{TlsError, check_path};
 use crate::crypto::{CryptoProfile, KeyShare, TlsException};
 use crate::tls_config::{
@@ -365,11 +365,15 @@ pub(crate) fn build_client_tls_with(
         (None, Some(pem)) => Some(parse_identity_pem(pem)?),
         (None, None) => None,
     };
-    let config = match identity {
+    let mut config = match identity {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)
             .map_err(|e| TlsError::Build(format!("client certificate: {e}")))?,
         None => builder.with_no_client_auth(),
+    };
+    config.kx_selector = match tls.key_share {
+        KeyShare::Classical => &OneShare { takes_large: false },
+        KeyShare::Profile => &OneShare { takes_large: true },
     };
     settings.log_exception(tls.connection.as_deref());
     tracing::info!(
@@ -384,6 +388,26 @@ pub(crate) fn build_client_tls_with(
         "TLS client config built"
     );
     Ok(Arc::new(config))
+}
+
+/// Sends one key share, for the group the server last agreed or the first. rustls
+/// would add its first classical one, and it counts the P-384 hybrid as that.
+#[derive(Debug)]
+struct OneShare {
+    /// Whether the group last agreed can be a post-quantum one.
+    takes_large: bool,
+}
+
+impl KeyShareSelector for OneShare {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        groups: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        let is_small = |at: usize| groups.get(at).is_some_and(|g| !is_post_quantum(g.name()));
+        let last = hint.filter(|&at| self.takes_large || is_small(at));
+        KeyShareSelection::new().with(last.unwrap_or(0))
+    }
 }
 
 /// A verifier with nothing to trust: every server's issuer is unknown.

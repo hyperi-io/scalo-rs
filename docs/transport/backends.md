@@ -13,7 +13,7 @@ The last column says whether the backend holds its source acknowledgement. File 
 | Pipe | `transport-pipe` | - | Unix pipeline composition | No, none to hold |
 | HTTP | `transport-http` | - | Webhook delivery, REST ingest | With an `acknowledgements` section |
 | Syslog | `transport-syslog` | - | Syslog send and receive | No, none to hold |
-| OTLP | `transport-otlp` | - | Send OpenTelemetry logs and metrics, receive logs | Yes, with `http-server` |
+| OTLP | `transport-otlp` | - | Send OpenTelemetry logs and metrics, receive logs | Yes |
 | UDP | `transport-udp` | - | One way, for a network with no path back | No, none to hold |
 | Signed files | `transport-signed-files` | - | One way, for a link that takes only files | Yes, always |
 

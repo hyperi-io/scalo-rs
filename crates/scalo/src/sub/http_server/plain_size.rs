@@ -1,5 +1,5 @@
 // Project:   scalo
-// File:      crates/scalo/src/sub/transport/otlp/receive/plain_size.rs
+// File:      crates/scalo/src/sub/http_server/plain_size.rs
 // Purpose:   What a compressed body says it needs before it is decompressed
 // Language:  Rust
 //
@@ -9,37 +9,33 @@
 use std::io;
 
 use crate::compression::Codec;
+use crate::compression::limited::RESERVE_PER_BYTE;
+
+/// The most a byte of gzip makes: 258 bytes from 2 bits.
+const GZIP_EXPANSION: usize = 1032;
 
 /// The size `body` says it has once decompressed, which can be a lie.
 pub(super) fn named_size(codec: Codec, body: &[u8]) -> Option<usize> {
     match codec {
-        // The size of its last part.
-        Codec::Gzip => usize::try_from(u32::from_le_bytes(*body.last_chunk()?)).ok(),
+        // The size of its last part, no more than the body can make.
+        Codec::Gzip => {
+            let named = usize::try_from(u32::from_le_bytes(*body.last_chunk()?)).ok()?;
+            Some(named.min(body.len().saturating_mul(GZIP_EXPANSION)))
+        }
         #[cfg(feature = "compression")]
         Codec::Zstd => zstd::bulk::Decompressor::upper_bound(body),
         _ => None,
     }
 }
 
-/// Whether `body`, which names `size`, is decompressed into one buffer of it.
-/// zstd takes one in steps when it is far larger than the body.
-pub(super) fn takes_one_buffer(codec: Codec, body: &[u8], size: usize) -> bool {
-    match codec {
-        #[cfg(feature = "compression")]
-        Codec::Zstd => {
-            size <= body
-                .len()
-                .saturating_mul(crate::compression::zstd_codec::RESERVE_PER_BYTE)
-        }
-        _ => {
-            let _ = (body, size);
-            true
-        }
-    }
+/// Whether `body`, which names `size`, is decompressed into one buffer of it. One
+/// far larger than the body is taken in steps.
+pub(super) fn takes_one_buffer(body: &[u8], size: usize) -> bool {
+    size <= body.len().saturating_mul(RESERVE_PER_BYTE)
 }
 
-/// The most a gzip decoder takes: its read buffer and its own state.
-const GZIP_BYTES: usize = 80 * 1024;
+/// The most a gzip decoder takes for its own state.
+const GZIP_BYTES: usize = 48 * 1024;
 /// The most it takes for a header's three fields, of 64 KiB each, one of which
 /// has just moved.
 const GZIP_HEADER_BYTES: usize = 256 * 1024;

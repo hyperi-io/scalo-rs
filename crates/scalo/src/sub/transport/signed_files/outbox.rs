@@ -309,7 +309,7 @@ impl Outbox {
         while filed < records.len() {
             let written = self.write_file(&records[filed..]);
             filed += *written.as_ref().unwrap_or(&0);
-            if let Err(stop) = written.and_then(|_| Ok(self.finish()?)) {
+            if let Err(stop) = written.and_then(|_| Ok(self.with_room(0, Self::finish)?)) {
                 if filed > 0 {
                     self.filed = Some((filed, hash_of(&records[..filed])?, first));
                 }
@@ -924,6 +924,13 @@ pub(super) mod steps {
 
     thread_local! {
         static LEFT: Cell<Option<u32>> = const { Cell::new(None) };
+        static KIND: Cell<io::ErrorKind> = const { Cell::new(io::ErrorKind::Other) };
+    }
+
+    /// [`stop_after`], as a disk or a quota of `kind` stops it.
+    pub(crate) fn full_after(left: u32, kind: io::ErrorKind) {
+        KIND.set(kind);
+        LEFT.set(Some(left));
     }
 
     /// Fail the step after `left` more, on this thread.
@@ -935,7 +942,10 @@ pub(super) mod steps {
         match LEFT.get() {
             Some(0) => {
                 LEFT.set(None);
-                Err(io::Error::other("stopped by a test"))
+                Err(io::Error::new(
+                    KIND.replace(io::ErrorKind::Other),
+                    "stopped by a test",
+                ))
             }
             Some(left) => {
                 LEFT.set(Some(left - 1));

@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha384};
 use super::format::{Hash, List, Manifest, Name, Part, read_line};
 use super::keys::tests::pair;
 use super::keys::{SigningKey, SiteKeys};
-use super::outbox::steps::stop_after;
+use super::outbox::steps::{full_after, stop_after};
 use super::outbox::{Outbox, Settings, Stop, names};
 use super::pickup::look;
 use super::{SignedFileSender, SignedFilesConfig};
@@ -665,6 +665,37 @@ fn a_full_disk_loses_files_picked_up_until_the_work_is_done() {
     }
 }
 
+/// A quota met as a written file is given its number loses old files too, so
+/// the block isn't held for it.
+#[test]
+fn a_quota_met_by_a_finished_file_loses_files_picked_up() {
+    for step in 0.. {
+        let site = Site::new();
+        let settings = Settings {
+            drop_sent_when_full: true,
+            ..site.settings()
+        };
+        let mut outbox = site
+            .open_with(settings, &Arc::new(AtomicU64::new(2)))
+            .unwrap();
+        for name in ["a", "b"] {
+            outbox.put(&block(name)).unwrap();
+        }
+        full_after(step, std::io::ErrorKind::QuotaExceeded);
+        let put = outbox.put(&block("c"));
+        let was_stopped = put.is_err() || site.read(&site.path("files/outbox")).len() < 3;
+        stop_after(None);
+        if put.is_err() {
+            let staged = names(&site.path("files/staged")).unwrap();
+            assert_eq!(staged.len(), 0, "step {step}: written, and held");
+        }
+        if !was_stopped {
+            assert!(step > 5, "no step of the last file was stopped");
+            return;
+        }
+    }
+}
+
 #[test]
 fn a_directory_its_state_does_not_know_does_not_open() {
     type Break = fn(&Site);
@@ -827,8 +858,11 @@ fn a_copy_counts_before_its_mark_is_written() {
     assert_eq!(copied.load(Ordering::Relaxed), 3, "the mark says so too");
     let ahead = serde_json::json!({"generation": outbox.generation(), "last": 4});
     fs::write(&mark, ahead.to_string()).unwrap();
-    outbox.pickup(to).unwrap();
+    outbox.pickup(to.clone()).unwrap();
     assert_eq!(copied.load(Ordering::Relaxed), 0, "one ahead of the files");
+    outbox.put(&block("d")).unwrap();
+    outbox.pickup(to).unwrap();
+    assert_eq!(copied.load(Ordering::Relaxed), 0, "nor once they reach it");
 }
 
 /// Stopped at each step, the copies go on where they were, in order, and a file
@@ -1066,6 +1100,7 @@ async fn a_pickup_folder_of_the_senders_own_is_refused() {
     std::os::unix::fs::symlink(site.path("files/outbox"), &link).unwrap();
     assert!(sender.send_batch(&block("a")).await.is_ok());
     sender.close().await.unwrap();
+    assert!(!site.path("files/picked_up.json").exists());
     let list = site.newest_list(&site.path("files/outbox"));
     assert_eq!((list.last, list.not_picked_up), (1, 1));
 }

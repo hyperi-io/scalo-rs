@@ -485,6 +485,26 @@ async fn a_size_limit_is_learned_through_an_outage() {
     }
 }
 
+/// A stored block that holds more than half of the refused bytes is the size the
+/// next ones have.
+#[tokio::test]
+async fn a_size_limit_is_the_largest_block_that_went() {
+    let dir = tempdir().unwrap();
+    let far = FarEnd::new(true);
+    far.most.store(15, Ordering::Relaxed);
+    let relay = StoreForward::open(&patient(dir.path()), Arc::clone(&far))
+        .await
+        .unwrap();
+    let long = record(&"x".repeat(LONGEST));
+    let mut block = vec![long.clone(); 8];
+    block.extend(std::iter::repeat_n(record("x"), 8));
+    relay.store(&block).await.unwrap();
+    far.stored(16).await;
+    relay.store(&vec![long; 12]).await.unwrap();
+    far.stored(28).await;
+    assert_eq!(*far.blocks.lock(), [8, 4, 2, 1, 1, 8, 4]);
+}
+
 /// A read gives the time each of its items was written.
 #[tokio::test]
 async fn a_read_says_when_each_item_was_written() {
@@ -815,6 +835,12 @@ async fn a_full_disk_ends_the_gathering() {
     until(|| !relay.takes_records()).await;
     relay.store(&[record("small")]).await.unwrap();
     assert_eq!(far.stored(1).await, ["small"]);
+    for name in ["reserve", PROBE] {
+        tokio::fs::remove_dir(dir.path().join(name)).await.unwrap();
+    }
+    until(|| relay.takes_records()).await;
+    // What the check of the disk wrote isn't left to age.
+    until(|| relay.status().waiting_blocks == 0).await;
 }
 
 /// What the queue holds at open doesn't wait, nor does what is behind an entry
@@ -1052,16 +1078,28 @@ async fn the_smallest_queue_is_ready_again() {
     let small = StoreForward::open(&config(159), FarEnd::new(true)).await;
     let error = small.err().unwrap().to_string();
     assert!(error.contains("at least 160"), "{error}");
-    let blocked = ["reserve", PROBE].map(|name| dir.path().join(name));
-    for file in &blocked {
-        tokio::fs::create_dir(file).await.unwrap();
-    }
+    let [reserve, probe, segment, away] =
+        ["reserve", PROBE, "0.q", "away"].map(|name| dir.path().join(name));
+    tokio::fs::create_dir(reserve).await.unwrap();
     let least = config(160);
-    let relay = StoreForward::open(&least, FarEnd::new(true)).await;
-    let relay = relay.unwrap();
-    until(|| !relay.takes_records()).await;
-    tokio::fs::remove_dir(&blocked[1]).await.unwrap();
-    until(|| relay.takes_records()).await;
+    // The queue's own files can fail to sync once the disk has room.
+    for is_unsynced in [false, true] {
+        tokio::fs::create_dir(&probe).await.unwrap();
+        let relay = StoreForward::open(&least, FarEnd::new(true)).await;
+        let relay = relay.unwrap();
+        until(|| !relay.takes_records()).await;
+        if is_unsynced {
+            tokio::fs::rename(&segment, &away).await.unwrap();
+        }
+        tokio::fs::remove_dir(&probe).await.unwrap();
+        if is_unsynced {
+            tokio::time::sleep(DISK_CHECK * 2).await;
+            assert!(!relay.takes_records());
+            tokio::fs::rename(&away, &segment).await.unwrap();
+        }
+        until(|| relay.takes_records()).await;
+        relay.close().await.unwrap();
+    }
 }
 
 /// A failed read is taken as damage at once only where waiting can't help.

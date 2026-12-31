@@ -45,16 +45,48 @@
 mod config;
 mod error;
 pub mod inbound;
-pub(crate) mod serve;
+pub(crate) mod listen;
+#[cfg(any(
+    feature = "transport-http",
+    feature = "transport-otlp",
+    feature = "transport-grpc"
+))]
+mod plain_size;
+mod serve;
 mod server;
+#[cfg(any(
+    feature = "transport-http",
+    feature = "transport-otlp",
+    feature = "transport-grpc"
+))]
+pub(crate) mod service;
 #[cfg(feature = "tls")]
 mod tls;
+#[cfg(any(
+    feature = "transport-http",
+    feature = "transport-otlp",
+    feature = "transport-grpc"
+))]
+pub(crate) mod whole;
 
 pub use config::HttpServerConfig;
 pub use error::HttpServerError;
+pub use listen::Connections;
 pub use server::HttpServer;
+#[cfg(any(
+    feature = "transport-http",
+    feature = "transport-otlp",
+    feature = "transport-grpc"
+))]
+pub use service::{Asked, Cause, Refusal, Service, ServiceLimits, mount};
 #[cfg(feature = "tls")]
 pub use tls::TlsListener;
+#[cfg(any(
+    feature = "transport-http",
+    feature = "transport-otlp",
+    feature = "transport-grpc"
+))]
+pub use whole::Whole;
 
 // Re-export axum types users commonly need
 pub use axum::{

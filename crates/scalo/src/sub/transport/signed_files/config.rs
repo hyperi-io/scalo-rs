@@ -177,7 +177,8 @@ impl SignedFilesConfig {
 #[serde(default)]
 #[non_exhaustive]
 pub struct SignedFilesListenConfig {
-    /// The folder files arrive in, which is never written. Required.
+    /// The folder files arrive in. Nothing is written there, and files go from it
+    /// only with `delete_finished`. Required.
     pub path: PathBuf,
     /// A directory of the reader's own, on a volume that outlives the pod. It
     /// holds what has been read, and a copy of each file being read. Required.
@@ -196,12 +197,14 @@ pub struct SignedFilesListenConfig {
     pub quiet_ms: u64,
     /// Files read at once. A site takes half at most, rounded up, and past its
     /// first file it leaves a place for each site that has none and one spare.
-    /// More places than sites gives each one, whatever holds the others up.
     /// Default 4.
     pub max_open_files: usize,
     /// The largest record read, as a line of its file. A file with a larger one
     /// is reported `invalid`. Default 16777216.
     pub max_record_bytes: usize,
+    /// Delete a file from `path` once every record in it is released. Only one reader
+    /// may use a folder with this on, since another would miss the files. Default false.
+    pub delete_finished: bool,
     /// How long `recv` waits for a first record, in ms. Default 100.
     pub recv_timeout_ms: u64,
     /// Inbound record filters, applied on `recv`.
@@ -219,6 +222,7 @@ impl Default for SignedFilesListenConfig {
             quiet_ms: 7_200_000,
             max_open_files: 4,
             max_record_bytes: MAX_RECORD_BYTES,
+            delete_finished: false,
             recv_timeout_ms: 100,
             filters_in: Vec::new(),
         }
@@ -274,6 +278,7 @@ impl SignedFilesListenConfig {
             quiet: Duration::from_millis(self.quiet_ms),
             max_open_files: self.max_open_files,
             max_record_bytes: self.max_record_bytes,
+            delete_finished: self.delete_finished,
         })
     }
 }

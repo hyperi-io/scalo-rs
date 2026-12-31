@@ -779,11 +779,18 @@ impl<S: Sender + 'static> Task<S> {
     /// Whether the queue's own files sync. A failed sync is reported again until
     /// something more is written, so an empty entry goes first.
     async fn sync_again(&mut self) -> bool {
-        let is_ok = self.spool.push_empty().await.is_ok() && self.spool.sync().await.is_ok();
-        if is_ok {
-            self.note_synced();
+        let before = self.spool.len();
+        if self.spool.push_empty().await.is_err() {
+            return false;
         }
-        is_ok
+        if self.spool.sync().await.is_err() {
+            self.unsynced_from.get_or_insert(before);
+            return false;
+        }
+        self.note_synced();
+        // The empty entry holds nothing to gather, and would age as if it did.
+        self.gathering.restart();
+        true
     }
 
     /// Starts sending the oldest synced records.

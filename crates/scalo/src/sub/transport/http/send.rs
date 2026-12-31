@@ -32,7 +32,9 @@ use crate::compression::CompressorPool;
 use crate::framing::Framing;
 use crate::sensitive::SensitiveString;
 use crate::transport::core::Meter;
-use crate::transport::credential_files::{Check, Files, HeaderFile, read_headers, refuse_twice};
+use crate::transport::credential_files::{
+    Check, Files, HeaderFile, HeaderReader, Watched, read_headers, refuse_twice,
+};
 use crate::transport::error::{TransportError, TransportResult};
 use crate::transport::link::{LinkFault, Unstored};
 use crate::transport::proxy::{self, ProxyDialer, ProxyRefused, Refusals, Scheme};
@@ -185,10 +187,12 @@ fn header_map(headers: &BTreeMap<String, SensitiveString>) -> TransportResult<He
     Ok(map)
 }
 
-/// The headers of `files`, read now.
-fn file_headers(files: &BTreeMap<String, HeaderFile>) -> TransportResult<HeaderMap> {
-    let read = |path: &std::path::Path| std::fs::read_to_string(path);
-    header_map(&read_headers("HTTP", files, &read)?.into_iter().collect())
+/// The headers of `files`, as `read` finds them now.
+fn file_headers(
+    files: &BTreeMap<String, HeaderFile>,
+    read: &HeaderReader,
+) -> TransportResult<HeaderMap> {
+    header_map(&read_headers("HTTP", files, &**read)?.into_iter().collect())
 }
 
 /// Headers the sender puts on a request, which one from a file would double.
@@ -408,6 +412,7 @@ pub(super) struct Sender {
     /// The headers of `header_files`, as last read.
     file_headers: Arc<arc_swap::ArcSwap<HeaderMap>>,
     header_files: Arc<BTreeMap<String, HeaderFile>>,
+    read_header: HeaderReader,
     files: Files,
     max_retry_after: Duration,
     send_timeout: Duration,
@@ -423,6 +428,7 @@ impl Sender {
         endpoint: &str,
         builder: reqwest::ClientBuilder,
         settings: crate::tls::ProfileSettings,
+        read_header: HeaderReader,
     ) -> TransportResult<Self> {
         let targets = std::iter::once((endpoint, None))
             .chain(
@@ -469,11 +475,11 @@ impl Sender {
             config
                 .header_files
                 .values()
-                .map(|file| file.path.clone().into())
+                .map(|file| Watched::with(file.path.clone(), Arc::clone(&read_header)))
                 .collect(),
             Duration::from_secs(config.reload_interval_secs),
         );
-        let file_headers = file_headers(&config.header_files)?;
+        let file_headers = file_headers(&config.header_files, &read_header)?;
         let files = files.built();
 
         let builder = builder
@@ -517,6 +523,7 @@ impl Sender {
             count,
             file_headers: Arc::new(arc_swap::ArcSwap::from_pointee(file_headers)),
             header_files: Arc::new(config.header_files.clone()),
+            read_header,
             files,
             max_retry_after: Duration::from_millis(config.max_retry_after_ms),
             send_timeout: Duration::from_millis(config.send_timeout_ms),
@@ -550,10 +557,12 @@ impl Sender {
         records: &[(&str, &[u8])],
         deadline: Option<Instant>,
     ) -> SendResult {
-        let left = deadline.map_or(self.send_timeout, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
+        let by = || deadline.unwrap_or_else(|| Instant::now() + self.send_timeout);
+        // The first body's time has the look at the files in it.
+        let first = by();
+        let left = first.saturating_duration_since(Instant::now());
         self.refresh(Check::Due, left / 2).await;
+        let mut first = Some(first);
         for run in records.chunk_by(|a, b| a.0 == b.0) {
             let destination = run[0].0;
             let payloads: Vec<&[u8]> = run
@@ -572,7 +581,7 @@ impl Sender {
                         "HTTP body framing took none of the records".into(),
                     ));
                 }
-                let by = deadline.unwrap_or_else(|| Instant::now() + self.send_timeout);
+                let by = first.take().unwrap_or_else(by);
                 let result = self.post(destination, body, taken, by).await;
                 if !result.is_ok() {
                     return result;
@@ -593,8 +602,10 @@ impl Sender {
             Arc::clone(&self.header_files),
             Arc::clone(&self.file_headers),
         );
+        let read = Arc::clone(&self.read_header);
         let rebuild = move || {
-            headers.store(Arc::new(file_headers(&files).map_err(|e| e.to_string())?));
+            let fresh = file_headers(&files, &read).map_err(|e| e.to_string())?;
+            headers.store(Arc::new(fresh));
             Ok(())
         };
         self.files.check(check, wait, rebuild).await

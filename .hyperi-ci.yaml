@@ -32,6 +32,8 @@ quality:
     # The parity-corpus job of ci.yml: a shared-behaviour change moves its corpus.
     - name: parity corpus check
       command: ["scripts/parity_corpus_check.py"]
+    - name: bench fixture check
+      command: ["scripts/gen_instr_fixture.py", "--check"]
   ignore:
     # Not a vulnerability: the advisory marks chrono unmaintained. osv-scanner reads all of Cargo.lock, where oci-client (the wasm-oci feature) pulls chrono.
     - tool: osv-scanner
@@ -157,3 +159,7 @@ bench:
       target: instr
       # The instr target's required-features, as crates/scalo-bench/Cargo.toml declares them.
       features: [transport-memory, transport-grpc, compression, dlq, tiered-sink, sink-stack]
+    - kind: gungraun
+      package: scalo-bench
+      target: receive
+      features: [receivers]

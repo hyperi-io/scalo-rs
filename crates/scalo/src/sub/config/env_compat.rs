@@ -164,7 +164,7 @@ impl EnvVar {
         }
         self.legacy
             .iter()
-            .find(|name| std::env::var_os(name).is_some())
+            .find(|name| std::env::var(name).is_ok())
             .map(String::as_str)
     }
 }
@@ -690,9 +690,27 @@ mod tests {
     fn test_which_name_used() {
         let _lock = ENV_LOCK.lock().unwrap();
         setup();
-        temp_env::with_var("TEST_WHICH_LEGACY", Some("value"), || {
+        let vars = [
+            ("TEST_WHICH_STANDARD", None),
+            ("TEST_WHICH_LEGACY", Some("value")),
+        ];
+        temp_env::with_vars(vars, || {
             let var = EnvVar::new("TEST_WHICH_STANDARD").with_legacy("TEST_WHICH_LEGACY");
             assert_eq!(var.which_name_used(), Some("TEST_WHICH_LEGACY"));
+            // The name is the one `get` reads, which passes a value not UTF-8.
+            #[cfg(unix)]
+            {
+                use std::os::unix::ffi::OsStrExt as _;
+
+                let bad = std::ffi::OsStr::from_bytes(b"\xff");
+                let var = EnvVar::new("TEST_WHICH_STANDARD")
+                    .with_legacy("TEST_WHICH_BAD")
+                    .with_legacy("TEST_WHICH_LEGACY");
+                temp_env::with_var("TEST_WHICH_BAD", Some(bad), || {
+                    assert_eq!(var.get().as_deref(), Some("value"));
+                    assert_eq!(var.which_name_used(), Some("TEST_WHICH_LEGACY"));
+                });
+            }
         });
     }
 }

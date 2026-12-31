@@ -715,6 +715,59 @@ fn a_flood_of_failed_handshakes_logs_one_event_a_kind() {
     assert!(counted.contains(want), "{counted}");
 }
 
+/// A key the listener's profile doesn't take is served, with a warning that
+/// names the listener, at start and when it comes with a reload.
+#[cfg(feature = "logger")]
+#[tokio::test]
+async fn a_key_outside_the_profile_is_warned_of() {
+    let sound = TestCa::new("sound ca");
+    let takes = |scheme: &str| {
+        let exception = crate::tls::TlsException::new("agents", "they hold older certificates");
+        Some(exception.signatures([scheme]))
+    };
+    for (ca, exception, is_warned) in [
+        (TestCa::p256("p256 ca"), None, true),
+        (TestCa::rsa_2048("rsa ca"), None, true),
+        (TestCa::new("another ca"), None, false),
+        // A CA can sign with the first on TLS 1.3, and a server only with the second.
+        (TestCa::rsa_2048("rsa ca"), takes("rsa_pkcs1_sha256"), true),
+        (
+            TestCa::rsa_2048("rsa ca"),
+            takes("rsa_pkcs1_sha256").map(|too| too.versions(["tls12"])),
+            true,
+        ),
+        (
+            TestCa::rsa_2048("rsa ca"),
+            takes("rsa_pss_rsae_sha256"),
+            false,
+        ),
+    ] {
+        let leaf = ca.server("outside");
+        let (log, subscriber) = log_file();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let files = Files::new(&leaf, &ca.pem());
+        let options = super::ServerTlsOptions::default().with_connection("the listener");
+        let with = |files: &Files| ServerTlsConfig {
+            exception: exception.clone(),
+            ..files.config()
+        };
+        ServerTls::load_with(&with(&files), options.clone())
+            .await
+            .unwrap();
+        let later = Files::new(&sound.server("sound"), &sound.pem());
+        let tls = ServerTls::load_with(&with(&later), options).await.unwrap();
+        later.serve(&leaf);
+        tls.reload().await.unwrap();
+        drop(guard);
+        let log = tokio::fs::read_to_string(log.path()).await.expect("read");
+        let warned = log
+            .lines()
+            .filter(|line| line.contains("not one the TLS profile takes"))
+            .filter(|line| line.contains("WARN") && line.contains("the listener"));
+        assert_eq!(warned.count(), if is_warned { 2 } else { 0 }, "{log}");
+    }
+}
+
 /// A client with nothing in common has its lists logged with the reason, once
 /// for its address.
 #[cfg(feature = "logger")]

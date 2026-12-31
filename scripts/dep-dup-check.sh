@@ -17,7 +17,11 @@ set -uo pipefail
 FEATURES="${1:-full}"
 
 echo "== dependency duplication (cargo tree -p scalo -d --features ${FEATURES}) =="
-dupes="$(cargo tree -p scalo -d --features "${FEATURES}" -e normal 2>/dev/null | grep -E '^[a-z]' || true)"
+if ! tree="$(cargo tree -p scalo -d --features "${FEATURES}" -e normal)"; then
+  echo "cargo tree failed, so nothing was counted"
+  exit 0
+fi
+dupes="$(grep -E '^[a-z]' <<<"${tree}" || true)"
 count="$(printf '%s\n' "${dupes}" | grep -cE '^[a-z]' || true)"
 
 printf '%s\n' "${dupes}"

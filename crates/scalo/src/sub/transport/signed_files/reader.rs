@@ -8,11 +8,12 @@
 
 //! The folder is anyone's to write, so nothing in it is believed before a key of
 //! the site signed for it. A file is copied once to this side's disk and checked
-//! there, and its records come from that copy. The folder is never written.
+//! there, and its records come from that copy. Nothing is written to the folder, and
+//! files go from it only with `delete_finished`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, Read, Seek as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,6 +22,7 @@ use rustix::fs::{CWD, Mode, OFlags, openat};
 use sha2::{Digest as _, Sha384};
 use uuid::Uuid;
 
+use super::clear::{Leaving, check_deletes};
 use super::format::{Flaw, Hash, List, Manifest, Name, Part, read_line};
 use super::keys::SiteKeys;
 use super::ledger::{HIGHEST, Heard, Ledger, Standing};
@@ -39,14 +41,21 @@ const MOST_ENVELOPE_BYTES: usize = 64 * 1024;
 /// Files of one start of a site taken from one look at the folder.
 const MOST_FROM_ONE: usize = 64;
 
+/// The same where finished ones are deleted, which a folder can have many of.
+const MOST_DELETED: usize = 512;
+
 /// Names of starts nobody has signed for yet, tried from one look.
 const MOST_UNKNOWN: usize = 1024;
+
+/// The longest finished files are compared and deleted before others have a turn at
+/// the reader.
+const TURN: Duration = Duration::from_secs(1);
 
 /// Files that failed and are remembered, for each start of a site.
 const MOST_TROUBLED: usize = 1024;
 
 /// Waits before a file that failed is tried again. One that changes goes sooner.
-const AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(10));
+pub(super) const AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(10));
 
 /// The same for a file with no room here, which nothing done to it can change.
 const ROOM_AGAIN: Backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(1));
@@ -131,13 +140,14 @@ pub(super) struct Settings {
     pub(super) quiet: Duration,
     pub(super) max_open_files: usize,
     pub(super) max_record_bytes: usize,
+    pub(super) delete_finished: bool,
 }
 
 /// One start of a site's sender.
 pub(super) type Origin = (String, Uuid);
 
 /// A file as it was when it failed, so a change shows.
-type Stamp = [Option<(u64, i64, i64, u64)>; 2];
+pub(super) type Stamp = [Option<(u64, i64, i64, u64)>; 2];
 
 #[derive(Debug, Clone, Copy)]
 struct Trouble {
@@ -154,6 +164,7 @@ struct Start {
     trouble: BTreeMap<(bool, u64), Trouble>,
     /// Finished files whose manifest is the one that was read.
     compared: BTreeMap<u64, Stamp>,
+    leaving: Leaving,
     /// The count of missing files last logged.
     logged: u64,
     /// The highest file that failed since the mark last started over, so the
@@ -171,14 +182,15 @@ struct Turn {
 }
 
 impl Turn {
-    fn add(&mut self, file: (bool, u64), mark: Option<(bool, u64)>) {
+    /// Add `file`, of which the `most` lowest stay.
+    fn add(&mut self, file: (bool, u64), mark: Option<(bool, u64)>, most: usize) {
         let is_before = mark.is_some_and(|mark| file <= mark);
         let into = if is_before {
             &mut self.before
         } else {
             &mut self.after
         };
-        keep_lowest(into, file, MOST_FROM_ONE);
+        keep_lowest(into, file, most);
     }
 
     /// Whether the mark has gone past every file, so it starts over.
@@ -217,7 +229,7 @@ pub(super) struct Checked {
 /// Why a file can't be read now.
 enum Fault {
     File(SignedFileState, String),
-    /// This side's disk has no room for a copy of it.
+    /// This side's disk has no room for a copy of it, or to note it down.
     NoRoom(io::Error),
     /// This side's disk.
     Disk(io::Error),
@@ -225,7 +237,11 @@ enum Fault {
 
 impl From<io::Error> for Fault {
     fn from(error: io::Error) -> Self {
-        Self::Disk(error)
+        if is_full(&error) {
+            Self::NoRoom(error)
+        } else {
+            Self::Disk(error)
+        }
     }
 }
 
@@ -251,6 +267,8 @@ pub(super) struct Reader {
     /// Why files of a site's unknown starts were rejected, each reason logged once
     /// until a new start of the site is accepted.
     told: BTreeSet<(String, String)>,
+    /// Sites with a start that the disk had no room to note down.
+    unwritten: BTreeSet<String>,
     /// Since when a site's first list has been looked for.
     opened_ms: i64,
     /// When finished files are compared again.
@@ -261,6 +279,13 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn open(settings: Settings, keys: SiteKeys) -> TransportResult<Self> {
+        if settings.delete_finished {
+            check_deletes(&settings.folder).map_err(|e| {
+                let folder = settings.folder.display();
+                let why = format!("delete_finished: files can't be deleted from {folder}: {e}");
+                TransportError::Config(format!("signed_files.listen.{why}"))
+            })?;
+        }
         let state = settings.state_path.clone();
         let fail = |what: String| {
             TransportError::Config(format!("signed files: {}: {what}", state.display()))
@@ -284,6 +309,7 @@ impl Reader {
             compare_again: Instant::now() + settings.settle,
             quiet: BTreeSet::new(),
             told: BTreeSet::new(),
+            unwritten: BTreeSet::new(),
             opened_ms: epoch_millis(),
             settings,
             keys,
@@ -310,6 +336,12 @@ impl Reader {
             }
         }
         let folder = &self.settings.folder;
+        let most = if self.settings.delete_finished {
+            MOST_DELETED
+        } else {
+            MOST_FROM_ONE
+        };
+        let mut left: BTreeMap<Origin, BTreeSet<u64>> = BTreeMap::new();
         // Files to read, and finished ones to compare.
         let mut found: BTreeMap<&Origin, [Turn; 2]> = BTreeMap::new();
         let mut unknown = BTreeSet::new();
@@ -337,7 +369,10 @@ impl Reader {
                     &mut unknown
                 };
                 // Anyone can put a site's name on a file, so one rejected ends its wait.
-                if name.3 && !self.told.iter().any(|(of, _)| *of == name.0) {
+                if name.3
+                    && !self.unwritten.contains(&name.0)
+                    && !self.told.iter().any(|(of, _)| *of == name.0)
+                {
                     waiting.insert(name.0.clone());
                 }
                 keep_lowest(into, name, MOST_UNKNOWN);
@@ -347,12 +382,16 @@ impl Reader {
             if trouble.is_some_and(|trouble| trouble.state == SignedFileState::NoRoom) {
                 short.insert((origin.clone(), name.number));
             }
+            let waits = (start.leaving).waits(name.number, now, || stamp(folder, &name));
+            if file.0 && waits.is_some() {
+                left.entry(origin.clone()).or_default().insert(name.number);
+            }
             if start.wants(folder, &name, now) {
                 let [new, done] = found.entry(origin).or_default();
                 if start.is_finished(&name) {
-                    done.add(file, start.seen);
+                    done.add(file, start.seen, most);
                 } else {
-                    new.add(file, start.failed);
+                    new.add(file, start.failed, MOST_FROM_ONE);
                     if name.part == Part::Manifest {
                         waiting.insert(name.site);
                     }
@@ -365,8 +404,11 @@ impl Reader {
             marks.push((origin.clone(), new.is_past_all(), done.is_past_all()));
             let (site, generation) = origin;
             let files = by_turns(new.into_files(), done.into_files());
-            let files = files.take(MOST_FROM_ONE).enumerate();
-            queue.extend(files.map(|(turn, (is_manifest, number))| {
+            // A list needs no place, so the file after it goes in the same turn.
+            let mut next = 0;
+            queue.extend(files.take(most).map(|(is_manifest, number)| {
+                let turn = next;
+                next += usize::from(is_manifest);
                 let name = Name {
                     site: site.clone(),
                     generation: *generation,
@@ -405,6 +447,11 @@ impl Reader {
         }
         self.short = short;
         self.waiting = waiting;
+        for (origin, start) in &mut self.starts {
+            start
+                .leaving
+                .keep(left.get(origin).unwrap_or(&BTreeSet::new()));
+        }
         for (origin, is_past_new, is_past_done) in marks {
             if let Some(start) = self.starts.get_mut(&origin) {
                 start.failed = start.failed.filter(|_| !is_past_new);
@@ -414,10 +461,20 @@ impl Reader {
         Ok(())
     }
 
-    /// The next file whose records can go out, `None` once the last look at the
-    /// folder has no more. An error is this side's disk.
+    /// Whether the last look at the folder has no more.
+    pub(super) fn is_done(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// The next file whose records can go out. `None` when the last look at the
+    /// folder has no more, or after a while of deletes, since whoever waits for the
+    /// reader has a turn first. An error is this side's disk.
     pub(super) fn next(&mut self) -> io::Result<Option<Checked>> {
-        while let Some(name) = self.queue.pop_front() {
+        let until = Instant::now() + TURN;
+        while !self.queue.is_empty()
+            && Instant::now() < until
+            && let Some(name) = self.queue.pop_front()
+        {
             let origin = (name.site.clone(), name.generation);
             if !self.starts.contains_key(&origin) {
                 let is_manifest = name.part == Part::Manifest;
@@ -437,7 +494,8 @@ impl Reader {
                     return Ok(Some(checked));
                 }
                 Err(Fault::Disk(e)) => return Err(e),
-                Err(Fault::NoRoom(_)) if self.has_copies() => {
+                // A start that can't be noted down holds up its site alone.
+                Err(Fault::NoRoom(_)) if self.has_copies() && self.starts.contains_key(&origin) => {
                     self.room_for = Some(name);
                     self.queue.clear();
                 }
@@ -461,6 +519,11 @@ impl Reader {
         !self.short.is_empty()
     }
 
+    /// Whether a finished file can't be deleted.
+    pub(super) fn has_undeleted(&self) -> bool {
+        self.starts.values().any(|start| start.leaving.has_failed())
+    }
+
     /// Whether files are out, whose copies here go once they are read.
     fn has_copies(&self) -> bool {
         self.starts.values().any(|start| !start.in_hand.is_empty())
@@ -475,7 +538,9 @@ impl Reader {
         };
         let start = self.start(origin)?;
         start.ledger.hear(heard, list.last)?;
-        start.trouble.remove(&(false, name.number));
+        // A list before this one is never read again.
+        let is_after = |&(is_manifest, number): &(bool, u64)| is_manifest || number > name.number;
+        start.trouble.retain(|file, _| is_after(file));
         Ok(())
     }
 
@@ -513,6 +578,9 @@ impl Reader {
                 start.compared.insert(number, stamp);
                 start.seen = start.seen.max(Some((true, number)));
                 start.trouble.remove(&(true, number));
+                if self.settings.delete_finished {
+                    self.clear(name, origin, &manifest, stamp);
+                }
                 return Ok(None);
             }
             _ if !has_place => return Ok(None),
@@ -553,6 +621,16 @@ impl Reader {
         }))
     }
 
+    /// Delete a finished file whose manifest was just read, as it was at `read`.
+    fn clear(&mut self, name: &Name, origin: &Origin, manifest: &Manifest, read: Stamp) {
+        let Settings { folder, settle, .. } = &self.settings;
+        if let Some(start) = self.starts.get_mut(origin)
+            && start.leaving.clear(folder, name, manifest, read, *settle)
+        {
+            start.compared.remove(&name.number);
+        }
+    }
+
     /// Failed files remembered, over every start.
     #[cfg(test)]
     pub(super) fn trouble(&self) -> usize {
@@ -564,15 +642,18 @@ impl Reader {
     /// none and one for a site still to come.
     fn has_place(&self, site: &str) -> bool {
         let most = self.settings.max_open_files;
+        let taken: usize = self.starts.values().map(|start| start.in_hand.len()).sum();
+        if taken >= most {
+            return false;
+        }
         let mut out: BTreeMap<&str, usize> = BTreeMap::new();
         for ((of, _), start) in &self.starts {
             if !start.in_hand.is_empty() {
                 *out.entry(of).or_default() += start.in_hand.len();
             }
         }
-        let taken: usize = out.values().sum();
         let Some(&of_site) = out.get(site) else {
-            return taken < most;
+            return true;
         };
         let has_none = |of: &&String| !out.contains_key(of.as_str());
         let others = self.waiting.iter().filter(has_none).count() + 1;
@@ -602,6 +683,7 @@ impl Reader {
             }
             self.starts.insert(origin.clone(), Start::new(ledger));
             self.told.retain(|(of, _)| of != site);
+            self.unwritten.remove(site);
         }
         self.starts
             .get_mut(origin)
@@ -616,8 +698,16 @@ impl Reader {
         state: SignedFileState,
         why: &str,
     ) {
-        // Nothing more is kept for a start that nothing signed has named.
         let Some(start) = self.starts.get_mut(origin) else {
+            if state == SignedFileState::NoRoom {
+                // It is signed, and this side couldn't note it down.
+                if self.unwritten.insert(origin.0.clone()) {
+                    count_rejected(state);
+                    tracing::warn!(%name, why, "signed files: a file can't be used and is tried again");
+                }
+                return;
+            }
+            // Nothing more is kept for a start that nothing signed has named.
             count_rejected(state);
             if self.told.insert((origin.0.clone(), why.to_owned())) {
                 tracing::warn!(
@@ -695,34 +785,14 @@ impl Reader {
         if len > manifest.bytes {
             return Err(damaged("the data is longer than the site signed"));
         }
-        let unwritten = |e: io::Error| {
-            if is_full(&e) {
-                Fault::NoRoom(e)
-            } else {
-                Fault::Disk(e)
-            }
-        };
-        let mut ours = tempfile::tempfile_in(&self.settings.state_path).map_err(unwritten)?;
+        let mut ours = tempfile::tempfile_in(&self.settings.state_path)?;
         #[cfg(test)]
-        super::outbox::steps::room(&self.settings.state_path, manifest.bytes).map_err(unwritten)?;
-        hold_space(&ours, manifest.bytes).map_err(unwritten)?;
+        super::outbox::steps::room(&self.settings.state_path, manifest.bytes)?;
+        hold_space(&ours, manifest.bytes)?;
         // One byte more shows a file that grows while it is read.
-        let mut from = from.take(manifest.bytes + 1);
-        let mut sha = Sha384::new();
-        let mut copied = 0;
-        let mut buffer = vec![0; 256 * 1024];
-        loop {
-            let read = match from.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(unread(e)),
-            };
-            sha.update(&buffer[..read]);
-            ours.write_all(&buffer[..read]).map_err(unwritten)?;
-            copied += read as u64;
-        }
-        if copied != manifest.bytes || Hash(sha.finalize().into()) != manifest.sha384 {
+        let from = from.take(manifest.bytes + 1);
+        let copied = hash(from, unread, |part| Ok(ours.write_all(part)?))?;
+        if copied != (manifest.bytes, manifest.sha384) {
             return Err(damaged("the data is not what the site signed"));
         }
         let invalid = |e: io::Error| match e.raw_os_error() {
@@ -874,6 +944,7 @@ impl Start {
             in_hand: BTreeSet::new(),
             trouble: BTreeMap::new(),
             compared: BTreeMap::new(),
+            leaving: Leaving::default(),
             logged: 0,
             failed: None,
             seen: None,
@@ -885,8 +956,12 @@ impl Start {
         let is_manifest = name.part == Part::Manifest;
         let is_done = if is_manifest {
             self.in_hand.contains(&name.number)
-                || (self.compared.get(&name.number))
-                    .is_some_and(|compared| *compared == stamp(folder, name))
+                || (self.leaving.waits(name.number, now, || stamp(folder, name))).unwrap_or_else(
+                    || {
+                        let compared = self.compared.get(&name.number);
+                        compared.is_some_and(|compared| *compared == stamp(folder, name))
+                    },
+                )
         } else {
             let heard = self.ledger.list();
             heard.is_some_and(|heard| heard.count >= name.number)
@@ -1070,8 +1145,37 @@ fn open_file(folder: &Path, name: &Name) -> io::Result<File> {
     Ok(file)
 }
 
+/// How many bytes `from` has and their hash, each part given to `each` as it's read.
+fn hash<E>(
+    mut from: impl Read,
+    unread: impl Fn(io::Error) -> E,
+    mut each: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(u64, Hash), E> {
+    let mut sha = Sha384::new();
+    let mut bytes = 0;
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(unread(e)),
+        };
+        sha.update(&buffer[..read]);
+        each(&buffer[..read])?;
+        bytes += read as u64;
+    }
+    Ok((bytes, Hash(sha.finalize().into())))
+}
+
+/// Whether the file `data` is what `manifest` signed.
+pub(super) fn is_signed(folder: &Path, data: &Name, manifest: &Manifest) -> io::Result<bool> {
+    let from = open_file(folder, data)?.take(manifest.bytes + 1);
+    Ok(hash(from, |e| e, |_| Ok(()))? == (manifest.bytes, manifest.sha384))
+}
+
 /// The size, time and inode of `name`, and of a manifest's data.
-fn stamp(folder: &Path, name: &Name) -> Stamp {
+pub(super) fn stamp(folder: &Path, name: &Name) -> Stamp {
     let data = (name.part == Part::Manifest).then_some(Part::Data);
     [Some(name.part), data].map(|part| {
         let part = part?;

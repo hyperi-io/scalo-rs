@@ -2,15 +2,15 @@
 
 # TLS profile costs
 
-What each [TLS profile](tls-profiles.md), key-exchange group, certificate chain and cipher suite costs in CPU and bytes on the wire, measured with `crates/scalo-bench/benches/tls_profiles.rs`.
+What the `cnsa2` and `cnsa2-strict` [TLS profiles](tls-profiles.md), and each key-exchange group, certificate chain and cipher suite, cost in CPU and bytes on the wire, measured with `crates/scalo-bench/benches/tls_profiles.rs`.
 
 ## Method
 
-Measured on a 12th Gen Intel i7-1255U (12 threads, with AES-NI, VAES, SHA-NI and AVX2) on 5 Dec 2026. The host was idle, with the load average at zero. The run was pinned to performance core CPU 2 with `taskset -c 2`. rustls 0.23.48 on the aws-lc-rs provider, release build of `crates/scalo-bench/benches/tls_profiles.rs` (`cargo bench -p scalo-bench --bench tls_profiles --all-features`). Each handshake is full TLS 1.3, resumption off, on a two-certificate chain, with client and server in one thread over memory. So time is CPU time. Server and client CPU are medians of 2,000 handshakes timed per side. Both ends is criterion's median.
+Measured on a 12th Gen Intel i7-1255U (12 threads, with AES-NI, VAES, SHA-NI and AVX2) on 5 Dec 2026. The host was idle, with the load average at zero. The run was pinned to performance core CPU 2 with `taskset -c 2`. rustls 0.23.48 on the aws-lc-rs provider, release build of `crates/scalo-bench/benches/tls_profiles.rs` (`cargo bench -p scalo-bench --bench tls_profiles --all-features`). Each handshake is full TLS 1.3, resumption off, on a two-certificate chain, with client and server in one thread over memory. The times are elapsed times, which on an idle pinned core is about CPU time. Server and client are medians of 2,000 handshakes timed per side. Both ends is criterion's median.
 
 ## Profiles
 
-Each profile as shipped, in microseconds:
+`cnsa2` and `cnsa2-strict` as shipped, in microseconds:
 
 | Profile | Exchange and chain | Server CPU [us] | Client CPU [us] | Both ends [us] |
 | --- | --- | ---: | ---: | ---: |

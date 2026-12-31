@@ -869,6 +869,7 @@ mod tests {
     /// Lowered filters answered by one set still win in order around a
     /// filter cel runs on its own, and a set never forms under
     /// `cel_on_error: match`, where an error takes the action.
+    #[cfg(feature = "expression")]
     #[test]
     fn set_filters_win_in_order_around_a_cel_filter() {
         let rule = |expression: &str, action| FilterRule {

@@ -14,7 +14,7 @@
 //! Every record the relay answered for must reach the receiver, and the first
 //! arrivals in the order stored.
 
-#![cfg(all(feature = "spool", feature = "transport-otlp", feature = "http-server"))]
+#![cfg(all(feature = "spool", feature = "transport-otlp"))]
 
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::Path;
@@ -360,6 +360,7 @@ async fn an_http_ingest_gets_every_record_whatever_it_answers() {
     let serving = tokio::spawn(async move { axum::serve(listener, app).await });
     let sender = HttpTransport::new(&HttpTransportConfig {
         stored_count: Some(stored_count()),
+        send_timeout_ms: 10_000,
         framing: FramingConfig {
             framing_type: "ndjson".into(),
             ..FramingConfig::default()
@@ -418,8 +419,9 @@ async fn an_http_ingest_gets_every_record_whatever_it_answers() {
     }
 }
 
-/// Records that aren't JSON go through between some that are: a receiver that
-/// can't tell a block's records apart has it sent in smaller ones.
+/// Records that aren't JSON, or are over several lines, go through between some
+/// that are: a receiver that can't tell a block's records apart has it sent in
+/// smaller ones.
 #[cfg(feature = "transport-http")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn records_that_are_not_json_do_not_stop_a_relay_over_http() {
@@ -429,6 +431,7 @@ async fn records_that_are_not_json_do_not_stop_a_relay_over_http() {
 
     let config = HttpTransportConfig {
         stored_count: Some(stored_count()),
+        send_timeout_ms: 10_000,
         framing: FramingConfig {
             framing_type: "ndjson".into(),
             ..FramingConfig::default()
@@ -456,7 +459,17 @@ async fn records_that_are_not_json_do_not_stop_a_relay_over_http() {
         .await
         .expect("a queue");
     // The receiver splits a body only where its first line is JSON.
-    let payloads = ["hello", "{\"a\":1}", "2", "not json", "[3]", "4\n5"];
+    let pretty = "{\n  \"a\": [\n    1\n  ]\n}";
+    let payloads = [
+        "hello",
+        "{\"a\":1}",
+        pretty,
+        "2",
+        "not json",
+        "[3]",
+        "4\n5",
+        pretty,
+    ];
     let records: Vec<Record> = payloads
         .iter()
         .map(|payload| Record {

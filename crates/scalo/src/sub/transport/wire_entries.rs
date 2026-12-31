@@ -22,16 +22,16 @@ pub(crate) type Schema = [&'static [(u32, usize, Option<usize>)]];
 
 /// In a [`Schema`], varints packed into one field. Each takes 8 bytes decoded
 /// and as little as one on the wire, so 32 of them count as an entry.
-#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#[cfg(feature = "transport-otlp")]
 pub(crate) const PACKED: usize = usize::MAX;
-#[cfg(not(all(feature = "transport-otlp", feature = "http-server")))]
+#[cfg(not(feature = "transport-otlp"))]
 const PACKED: usize = usize::MAX;
 
 /// In a [`Schema`], 8-byte numbers packed into one field. They count as no
 /// entry, since each takes as much on the wire.
-#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#[cfg(feature = "transport-otlp")]
 pub(crate) const FIXED: usize = usize::MAX - 1;
-#[cfg(not(all(feature = "transport-otlp", feature = "http-server")))]
+#[cfg(not(feature = "transport-otlp"))]
 const FIXED: usize = usize::MAX - 1;
 
 /// prost's nesting limit below the root, past which it refuses a message anyway.

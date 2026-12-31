@@ -49,10 +49,13 @@ enum Reply {
     Fixed(&'static str),
     /// Success with no stored header.
     Plain,
-    /// The right count with a 202 and a wait, as a gateway answers. HTTP alone.
-    Accepted,
+    /// The right count with this status and a wait, as a gateway answers. HTTP
+    /// alone.
+    Gateway(u16),
     /// OTLP's partial success, with one record turned down.
     Partial,
+    /// The right count over that partial success.
+    Contradicted,
     /// The right count, over a body that is no OTLP response. HTTP alone.
     Garbled,
     /// The HTTP status or the gRPC code, by protocol.
@@ -149,12 +152,20 @@ impl Stub {
             Reply::Stored => ([(STORED, sent(headers))], Vec::new()).into_response(),
             Reply::Fixed(count) => ([(STORED, count)], Vec::new()).into_response(),
             Reply::Plain => StatusCode::OK.into_response(),
-            Reply::Accepted => {
+            Reply::Gateway(status) => {
+                let status = StatusCode::from_u16(status).unwrap();
                 let headers = [(STORED, sent(headers)), ("retry-after", "7".into())];
-                (StatusCode::ACCEPTED, headers).into_response()
+                (status, headers).into_response()
             }
             Reply::Partial => partial().encode_to_vec().into_response(),
-            Reply::Garbled => ([(STORED, sent(headers))], vec![0xff_u8; 4]).into_response(),
+            Reply::Contradicted => {
+                let body = partial().encode_to_vec();
+                ([(STORED, sent(headers))], body).into_response()
+            }
+            Reply::Garbled => {
+                let headers = [(STORED, sent(headers)), ("retry-after", "7".into())];
+                (headers, vec![0xff_u8; 4]).into_response()
+            }
             Reply::Fail(status, _, text) => {
                 (StatusCode::from_u16(status).unwrap(), text).into_response()
             }
@@ -192,8 +203,12 @@ impl LogsService for Stub {
             .get("authorization")
             .and_then(|v| v.to_str().ok());
         let mut response = tonic::Response::new(ExportLogsServiceResponse::default());
-        match self.answer(request.get_ref(), authorization) {
-            Reply::Stored | Reply::Garbled | Reply::Accepted => {
+        let reply = self.answer(request.get_ref(), authorization);
+        if let Reply::Partial | Reply::Contradicted = reply {
+            *response.get_mut() = partial();
+        }
+        match reply {
+            Reply::Stored | Reply::Contradicted | Reply::Garbled | Reply::Gateway(_) => {
                 let count = sent(request.metadata().as_ref());
                 let metadata = response.metadata_mut();
                 metadata.insert(STORED, count.parse().unwrap());
@@ -202,8 +217,7 @@ impl LogsService for Stub {
                 let metadata = response.metadata_mut();
                 metadata.insert(STORED, count.parse().unwrap());
             }
-            Reply::Plain => {}
-            Reply::Partial => *response.get_mut() = partial(),
+            Reply::Plain | Reply::Partial => {}
             Reply::Fail(_, code, text) => return Err(tonic::Status::new(code, text)),
         }
         Ok(response)
@@ -262,6 +276,7 @@ async fn only_a_full_count_is_a_delivery() {
         (Reply::Fixed("2, 2"), "Ok", HELD, unconfirmed),
         (Reply::Fixed("true"), "Ok", HELD, unconfirmed),
         (Reply::Partial, "Reject(Send(", HELD, unconfirmed),
+        (Reply::Contradicted, "Reject(Send(", HELD, refused),
         (UNKNOWN, "Reject(Send(", HELD, refused),
         (BAD, "Reject(Send(", HELD, refused),
         (
@@ -277,10 +292,11 @@ async fn only_a_full_count_is_a_delivery() {
             Some(LinkFault::Misconfigured),
         ),
     ];
-    let accepted = Some(LinkFault::StatusNotStored(202));
+    let not_stored = |status| Some(LinkFault::StatusNotStored(status));
     let over_http = [
-        (Reply::Garbled, "Ok", HELD, unconfirmed),
-        (Reply::Accepted, "Ok", "RetryAfter(7s)", accepted),
+        (Reply::Garbled, "Ok", "RetryAfter(7s)", unconfirmed),
+        (Reply::Gateway(202), "Ok", "RetryAfter(7s)", not_stored(202)),
+        (Reply::Gateway(204), "Ok", "RetryAfter(7s)", not_stored(204)),
     ];
     for protocol in PROTOCOLS {
         let http_only = (protocol == OtlpProtocol::Http).then_some(over_http);
@@ -1050,7 +1066,7 @@ async fn contradicting_settings_fail_the_build() {
         ),
         (
             "the protocol uses it",
-            &|c| c.stored_count = Some(StoredCount::new(SENT, "Content-Length")),
+            &|c| c.stored_count = Some(StoredCount::new(SENT, "Keep-Alive")),
             false,
         ),
         (

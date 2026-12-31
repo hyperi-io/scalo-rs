@@ -466,7 +466,7 @@ pub enum AnyToken {
     #[cfg(all(feature = "transport-signed-files", unix))]
     /// A signed file's token.
     SignedFiles(super::signed_files::SignedFileToken),
-    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    #[cfg(feature = "transport-otlp")]
     /// OTLP sequence and sender token.
     Otlp(super::otlp::OtlpToken),
 }
@@ -492,7 +492,7 @@ impl std::fmt::Display for AnyToken {
             Self::Udp(t) => std::fmt::Display::fmt(t, f),
             #[cfg(all(feature = "transport-signed-files", unix))]
             Self::SignedFiles(t) => std::fmt::Display::fmt(t, f),
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => std::fmt::Display::fmt(t, f),
             _ => write!(f, "none"),
         }
@@ -543,7 +543,7 @@ pub enum AnyReceiver {
     Udp(super::udp::UdpReceiver),
     #[cfg(all(feature = "transport-signed-files", unix))]
     SignedFiles(super::signed_files::SignedFileReceiver),
-    #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+    #[cfg(feature = "transport-otlp")]
     Otlp(super::otlp::OtlpReceiver),
 }
 
@@ -568,7 +568,7 @@ impl TransportBase for AnyReceiver {
             Self::Udp(t) => t.close().await,
             #[cfg(all(feature = "transport-signed-files", unix))]
             Self::SignedFiles(t) => t.close().await,
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => t.close().await,
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -596,7 +596,7 @@ impl TransportBase for AnyReceiver {
             Self::Udp(t) => t.is_healthy(),
             #[cfg(all(feature = "transport-signed-files", unix))]
             Self::SignedFiles(t) => t.is_healthy(),
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => t.is_healthy(),
             _ => false,
         }
@@ -622,7 +622,7 @@ impl TransportBase for AnyReceiver {
             Self::Udp(t) => t.name(),
             #[cfg(all(feature = "transport-signed-files", unix))]
             Self::SignedFiles(t) => t.name(),
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => t.name(),
             _ => "none",
         }
@@ -648,7 +648,7 @@ impl TransportBase for AnyReceiver {
             Self::Udp(t) => t.delivery_guarantee(),
             #[cfg(all(feature = "transport-signed-files", unix))]
             Self::SignedFiles(t) => t.delivery_guarantee(),
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => t.delivery_guarantee(),
             _ => DeliveryGuarantee::Acknowledged,
         }
@@ -674,7 +674,7 @@ impl TransportBase for AnyReceiver {
             Self::Udp(t) => t.healthcheck().await,
             #[cfg(all(feature = "transport-signed-files", unix))]
             Self::SignedFiles(t) => t.healthcheck().await,
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => t.healthcheck().await,
             _ => Err(TransportError::Config(
                 "no transport variant enabled".into(),
@@ -697,7 +697,7 @@ impl TransportBase for AnyReceiver {
     feature = "transport-syslog",
     feature = "transport-udp",
     all(feature = "transport-signed-files", unix),
-    all(feature = "transport-otlp", feature = "http-server")
+    feature = "transport-otlp"
 ))]
 fn wrap_batch<B: CommitToken>(
     batch: WorkBatch<B>,
@@ -721,7 +721,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-syslog",
             feature = "transport-udp",
             all(feature = "transport-signed-files", unix),
-            all(feature = "transport-otlp", feature = "http-server")
+            feature = "transport-otlp"
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -772,7 +772,7 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv(max).await?;
                 Ok(wrap_batch(batch, AnyToken::SignedFiles))
             }
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => {
                 let batch = t.recv(max).await?;
                 Ok(wrap_batch(batch, AnyToken::Otlp))
@@ -799,7 +799,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-syslog",
             feature = "transport-udp",
             all(feature = "transport-signed-files", unix),
-            all(feature = "transport-otlp", feature = "http-server")
+            feature = "transport-otlp"
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -853,7 +853,7 @@ impl TransportReceiver for AnyReceiver {
                 let batch = t.recv_limited(limits).await?;
                 Ok(wrap_batch(batch, AnyToken::SignedFiles))
             }
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => {
                 let batch = t.recv_limited(limits).await?;
                 Ok(wrap_batch(batch, AnyToken::Otlp))
@@ -875,7 +875,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-syslog",
             feature = "transport-udp",
             all(feature = "transport-signed-files", unix),
-            all(feature = "transport-otlp", feature = "http-server")
+            feature = "transport-otlp"
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -959,7 +959,7 @@ impl TransportReceiver for AnyReceiver {
                 }))
                 .await
             }
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => {
                 t.commit(&extract_tokens(tokens, |tok| match tok {
                     AnyToken::Otlp(s) => Some(*s),
@@ -993,7 +993,7 @@ impl TransportReceiver for AnyReceiver {
             Self::Udp(t) => t.ack_control(),
             #[cfg(all(feature = "transport-signed-files", unix))]
             Self::SignedFiles(t) => t.ack_control(),
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => t.ack_control(),
             _ => None,
         }
@@ -1010,7 +1010,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-syslog",
             feature = "transport-udp",
             all(feature = "transport-signed-files", unix),
-            all(feature = "transport-otlp", feature = "http-server")
+            feature = "transport-otlp"
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -1115,7 +1115,7 @@ impl TransportReceiver for AnyReceiver {
                 )
                 .await
             }
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => {
                 t.release(
                     &extract_tokens(tokens, |tok| match tok {
@@ -1143,7 +1143,7 @@ impl TransportReceiver for AnyReceiver {
             feature = "transport-syslog",
             feature = "transport-udp",
             all(feature = "transport-signed-files", unix),
-            all(feature = "transport-otlp", feature = "http-server")
+            feature = "transport-otlp"
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -1194,7 +1194,7 @@ impl TransportReceiver for AnyReceiver {
                 AnyToken::SignedFiles(s) => Some(*s),
                 _ => None,
             })),
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => t.hold_deadline(&extract_tokens(tokens, |tok| match tok {
                 AnyToken::Otlp(s) => Some(*s),
                 _ => None,
@@ -1331,11 +1331,7 @@ async fn http_receiver(
 
 /// An OTLP receive server built from `config`, with its
 /// `<key>.otlp.acknowledgements` section, armed before it listens.
-#[cfg(all(
-    feature = "config",
-    feature = "transport-otlp",
-    feature = "http-server"
-))]
+#[cfg(all(feature = "config", feature = "transport-otlp",))]
 async fn armed_otlp(
     config: &super::TransportConfig,
     key: &str,
@@ -1400,7 +1396,7 @@ fn warn_acknowledgements_ignored(
     feature = "transport-syslog",
     feature = "transport-udp",
     all(feature = "transport-signed-files", unix),
-    all(feature = "transport-otlp", feature = "http-server")
+    feature = "transport-otlp"
 ))]
 fn extract_tokens<T>(tokens: &[AnyToken], pick: impl Fn(&AnyToken) -> Option<T>) -> Vec<T> {
     tokens.iter().filter_map(pick).collect()
@@ -1448,7 +1444,7 @@ fn signed_files_listen(
 }
 
 /// The `otlp.listen` section an OTLP receiver is built from.
-#[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+#[cfg(feature = "transport-otlp")]
 fn otlp_listen(config: &super::TransportConfig) -> TransportResult<&super::otlp::OtlpListenConfig> {
     config
         .otlp
@@ -1577,11 +1573,7 @@ fn governed_http<'a>(
 }
 
 /// An OTLP receive server wired to `governor` and built as `options` say.
-#[cfg(all(
-    feature = "governor",
-    feature = "transport-otlp",
-    feature = "http-server"
-))]
+#[cfg(all(feature = "governor", feature = "transport-otlp",))]
 fn governed_otlp<'a>(
     config: &'a super::otlp::OtlpListenConfig,
     governor: &crate::SelfRegulationGovernor,
@@ -1671,7 +1663,7 @@ impl AnyReceiver {
                 .await
                 .map(Self::Http);
         }
-        #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+        #[cfg(feature = "transport-otlp")]
         if config.transport_type == TransportType::Otlp {
             return armed_otlp(&config, key, |builder| builder)
                 .await
@@ -1720,7 +1712,7 @@ impl AnyReceiver {
             .await
             .map(Self::Http);
         }
-        #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+        #[cfg(feature = "transport-otlp")]
         if config.transport_type == TransportType::Otlp {
             return armed_otlp(&config, key, |builder| {
                 let builder = builder.pressure(governor.pressure());
@@ -1773,7 +1765,7 @@ impl AnyReceiver {
             feature = "transport-http",
             feature = "transport-syslog",
             feature = "transport-udp",
-            all(feature = "transport-otlp", feature = "http-server")
+            feature = "transport-otlp"
         )),
         allow(unused_variables, reason = "read only when a transport feature is on")
     )]
@@ -1783,7 +1775,7 @@ impl AnyReceiver {
             feature = "transport-grpc",
             feature = "transport-http",
             feature = "transport-file",
-            all(feature = "transport-otlp", feature = "http-server")
+            feature = "transport-otlp"
         )),
         allow(
             clippy::unnecessary_wraps,
@@ -1827,7 +1819,7 @@ impl AnyReceiver {
                 Some(acks) => Self::Http(t.with_acknowledgements(acks)),
                 None => Self::Http(t),
             }),
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             Self::Otlp(t) => Ok(match acknowledgements_section(key, "otlp")? {
                 Some(acks) => Self::Otlp(t.with_acknowledgements(acks)?),
                 None => Self::Otlp(t),
@@ -1930,16 +1922,12 @@ impl AnyReceiver {
                 let receiver = super::signed_files::SignedFileReceiver::open(listen).await?;
                 Ok(Self::SignedFiles(receiver))
             }
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             TransportType::Otlp => {
                 let transport =
                     Box::pin(super::otlp::OtlpReceiver::new(otlp_listen(config)?)).await?;
                 Ok(Self::Otlp(transport))
             }
-            #[cfg(all(feature = "transport-otlp", not(feature = "http-server")))]
-            TransportType::Otlp => Err(TransportError::Config(
-                "transport type 'otlp' needs the `http-server` feature to receive".into(),
-            )),
 
             // Built-in types whose feature is off.
             other => Err(TransportError::Config(format!(
@@ -2059,7 +2047,7 @@ impl AnyReceiver {
                 feature = "transport-http",
                 feature = "transport-syslog",
                 feature = "transport-udp",
-                all(feature = "transport-otlp", feature = "http-server")
+                feature = "transport-otlp"
             )),
             allow(unused_variables, reason = "no transport that reads it is built")
         )]
@@ -2068,7 +2056,7 @@ impl AnyReceiver {
             not(any(
                 feature = "transport-grpc",
                 feature = "transport-http",
-                all(feature = "transport-otlp", feature = "http-server")
+                feature = "transport-otlp"
             )),
             allow(unused_variables, reason = "no transport that reads it is built")
         )]
@@ -2131,7 +2119,7 @@ impl AnyReceiver {
                 Ok(Self::Udp(transport))
             }
 
-            #[cfg(all(feature = "transport-otlp", feature = "http-server"))]
+            #[cfg(feature = "transport-otlp")]
             TransportType::Otlp => {
                 let builder = governed_otlp(otlp_listen(config)?, governor, options);
                 let transport = Box::pin(builder.start()).await?;
@@ -2346,12 +2334,8 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server"),
-        all(
-            feature = "transport-otlp",
-            feature = "http-server",
-            feature = "metrics"
-        ),
+        feature = "transport-http",
+        all(feature = "transport-otlp", feature = "metrics"),
         feature = "transport-memory",
         feature = "transport-syslog",
         feature = "transport-udp"
@@ -2363,12 +2347,8 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server"),
-        all(
-            feature = "transport-otlp",
-            feature = "http-server",
-            feature = "metrics"
-        ),
+        feature = "transport-http",
+        all(feature = "transport-otlp", feature = "metrics"),
         feature = "transport-memory",
         feature = "transport-syslog",
         feature = "transport-udp"
@@ -2381,12 +2361,8 @@ mod governor_tests {
     #[cfg(any(
         feature = "transport-kafka",
         feature = "transport-grpc",
-        all(feature = "transport-http", feature = "http-server"),
-        all(
-            feature = "transport-otlp",
-            feature = "http-server",
-            feature = "metrics"
-        ),
+        feature = "transport-http",
+        all(feature = "transport-otlp", feature = "metrics"),
         feature = "transport-memory",
         feature = "transport-syslog",
         feature = "transport-udp"
@@ -2628,7 +2604,7 @@ mod governor_tests {
 
     /// The HTTP builder the factory wires holds for the `hop_depth` rung too, and
     /// for its own `max_hold_ms` with no depth.
-    #[cfg(all(feature = "transport-http", feature = "http-server"))]
+    #[cfg(feature = "transport-http")]
     #[test]
     fn governed_http_builder_carries_the_hold_of_its_rung() {
         let config = crate::transport::http::HttpTransportConfig {
@@ -2654,7 +2630,7 @@ mod governor_tests {
 
     /// A factory-built HTTP receiver MUST shed with 503 under pressure (governor
     /// pinned HIGH). The shed request never reaches the queue.
-    #[cfg(all(feature = "transport-http", feature = "http-server"))]
+    #[cfg(feature = "transport-http")]
     #[tokio::test]
     async fn http_governed_receiver_sheds_under_pressure() {
         use crate::transport::traits::{TransportBase, TransportReceiver};
@@ -2712,7 +2688,7 @@ mod governor_tests {
     /// a POST until its records are released. Armed with acknowledgements
     /// unset, unarmed, or built from the default options, it keeps the HTTP
     /// default of answering at enqueue.
-    #[cfg(all(feature = "transport-http", feature = "http-server"))]
+    #[cfg(feature = "transport-http")]
     #[tokio::test]
     async fn http_governed_receiver_built_armed_holds_a_post() {
         use crate::transport::ack::AcknowledgementsConfig;
@@ -2781,11 +2757,7 @@ mod governor_tests {
 
     /// A listener with `stored_count` starts from the cascade, armed or not, once
     /// its section turns acknowledgements on.
-    #[cfg(all(
-        feature = "config",
-        feature = "transport-http",
-        feature = "http-server"
-    ))]
+    #[cfg(all(feature = "config", feature = "transport-http",))]
     #[tokio::test]
     async fn a_counted_listener_starts_from_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -2847,7 +2819,6 @@ is_off:
         feature = "transport-grpc",
         feature = "transport-http",
         feature = "transport-otlp",
-        feature = "http-server"
     ))]
     #[tokio::test]
     async fn an_armed_governed_source_holds_for_its_rung() {
@@ -2942,11 +2913,7 @@ in_otlp: {type: otlp, otlp: {listen: {address: '127.0.0.1:0'}}}
 
     /// The factory builds an OTLP receiver from `otlp.listen`, armed as the
     /// options say, shedding while the governor holds intake and counting it.
-    #[cfg(all(
-        feature = "transport-otlp",
-        feature = "http-server",
-        feature = "metrics"
-    ))]
+    #[cfg(all(feature = "transport-otlp", feature = "metrics"))]
     #[tokio::test]
     #[allow(
         irrefutable_let_patterns,

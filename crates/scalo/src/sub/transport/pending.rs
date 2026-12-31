@@ -162,16 +162,14 @@ impl PendingRegistry {
         self.enabled.load(Ordering::Acquire) && self.armed.load(Ordering::Acquire)
     }
 
-    /// The held-byte counter, for a pressure source reading it.
+    /// Have `pressure` count what is held against the ceiling. Nothing is held
+    /// while unarmed or disabled.
     #[cfg(feature = "governor")]
-    pub(crate) fn held_bytes(&self) -> Arc<AtomicU64> {
-        self.held_bytes.counter()
-    }
-
-    /// Held bytes past which a request is refused.
-    #[cfg(feature = "governor")]
-    pub(crate) fn max_held_bytes(&self) -> u64 {
-        self.held_bytes.max()
+    pub(crate) fn report_to(&self, pressure: &crate::governor::UnifiedPressure) {
+        pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
+            self.held_bytes.counter(),
+            self.held_bytes.max(),
+        )));
     }
 
     /// The hold budget for a request whose sender set `sender_deadline`.

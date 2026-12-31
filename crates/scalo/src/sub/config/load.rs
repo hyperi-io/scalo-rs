@@ -15,8 +15,9 @@ use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
 use figment::Figment;
+use figment::error::Kind;
 use figment::providers::{Env, Serialized};
-use figment::value::Dict;
+use figment::value::{Dict, UncasedStr};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -283,7 +284,9 @@ where
     with_file(path, |file| {
         let empty = EmptyEnv::ambient();
         let (cascade, read) = read_typed(file, env_prefix, managed, Unknown::Note, empty)?;
-        let config = finish(read?, env_prefix, empty)?;
+        let mut config = read?;
+        merge_nested_env(&mut config, env_prefix, empty)?;
+        finish(&mut config, env_prefix);
         Ok(Loaded { config, cascade })
     })
 }
@@ -299,9 +302,12 @@ where
     T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
 {
     let (cascade, read) = read_typed(file, env_prefix, source, unknown, empty)?;
+    let mut config = read?;
+    merge_nested_env(&mut config, env_prefix, empty)?;
     // The first cascade set up is kept, so a reload leaves it in place.
     let _ = CONFIG.set(cascade);
-    finish(read?, env_prefix, empty)
+    finish(&mut config, env_prefix);
+    Ok(config)
 }
 
 /// The cascade, and `T` read from the named file's text or from that cascade.
@@ -346,19 +352,14 @@ where
     Ok((cascade, read))
 }
 
-/// Nested env, flat env and [`Normalize`], on `T` as [`read_typed`] read it.
-fn finish<T>(mut config: T, env_prefix: &str, empty: &EmptyEnv) -> Result<T, ConfigError>
-where
-    T: DeserializeOwned + Serialize + ApplyFlatEnv + Normalize,
-{
+/// Flat env and [`Normalize`], which can read the global cascade.
+fn finish<T: ApplyFlatEnv + Normalize>(config: &mut T, env_prefix: &str) {
     if env_prefix.is_empty() {
         FileNote::NoEnvPrefix.log_or_hold();
     } else {
-        merge_nested_env(&mut config, env_prefix, empty)?;
         config.apply_flat_env(env_prefix);
     }
     config.normalize();
-    Ok(config)
 }
 
 /// `config`, read from `source`, with [`Normalize::defaults`] under it.
@@ -383,11 +384,39 @@ where
     let Some(layer) = layer.filter(|layer| !layer.is_empty()) else {
         return Ok(config);
     };
-    // Secrets serialise as the mask outside an expose window.
+    read_over(&config, |base| {
+        let merged = base.merge(layer);
+        let read = merged.extract();
+        (merged, read)
+    })
+}
+
+/// `config` with a layer over it, which `read` merges and reads. Where the layer
+/// has a field under an alias, the config's value goes there first.
+fn read_over<T>(
+    config: &T,
+    read: impl Fn(Figment) -> (Figment, Result<T, figment::Error>),
+) -> Result<T, ConfigError>
+where
+    T: DeserializeOwned + Serialize,
+{
+    // Secrets serialise as the mask outside an expose window, which would
+    // overwrite them with it.
     let merged = crate::sensitive::expose_during(|| {
-        Figment::from(Serialized::defaults(&config))
-            .merge(layer)
-            .extract::<T>()
+        let mut base = app_defaults::dict_of(config)?;
+        loop {
+            let (merged, read) = read(Figment::from(Serialized::defaults(&base)));
+            let Err(error) = read else {
+                return read;
+            };
+            let Kind::DuplicateField(field) = error.kind else {
+                return Err(error);
+            };
+            let merged: Dict = merged.extract()?;
+            if !app_defaults::put_under_alias::<T>(&mut base, &merged, &error.path, field) {
+                return Err(error);
+            }
+        }
     })?;
     Ok(merged)
 }
@@ -609,7 +638,7 @@ pub fn log_deferred() {
 /// arrives as `_kafka.x`, a key nothing reads. Trimming the separator left
 /// behind makes both spellings reach `kafka.x`, and no key starts with `_`.
 /// A variable set to the empty string is merged only where `empty` reads it
-/// as set.
+/// as set. An empty prefix reads none.
 fn merge_nested_env<T>(
     config: &mut T,
     env_prefix: &str,
@@ -618,31 +647,35 @@ fn merge_nested_env<T>(
 where
     T: DeserializeOwned + Serialize,
 {
+    if env_prefix.is_empty() {
+        return Ok(());
+    }
     let empty = empty.clone();
     let prefix = format!("{env_prefix}_");
     let set = std::env::vars_os().any(|(key, value)| {
         key.to_str().is_some_and(|key| {
-            key.starts_with(&prefix) && (!value.is_empty() || empty.reads_empty(key))
+            // As figment matches the prefix below.
+            UncasedStr::new(key).starts_with(&prefix)
+                && (!value.is_empty() || empty.reads_empty(key))
         })
     });
     if !set {
         return Ok(());
     }
 
-    // Secrets serialise as the mask outside an expose window, which would
-    // overwrite them with it.
-    let merged = crate::sensitive::expose_during(|| {
-        let env = Env::raw()
-            .filter_map(move |key| {
-                if !key.starts_with(&prefix) || !empty.has_value(key.as_str()) {
-                    return None;
-                }
-                Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
-            })
-            .split("__");
+    let env = Env::raw()
+        .filter_map(move |key| {
+            if !key.starts_with(&prefix) || !empty.has_value(key.as_str()) {
+                return None;
+            }
+            Some(key.as_str()[prefix.len()..].trim_start_matches('_').into())
+        })
+        .split("__");
+    let merged = read_over(config, |base| {
         let mut env_text = EnvText::default();
-        let figment = env_text.merge(Figment::from(Serialized::defaults(&*config)), env);
-        env_text.extract::<T>(&figment, None)
+        let merged = env_text.merge(base, env.clone());
+        let read = env_text.extract(&merged, None);
+        (merged, read)
     })?;
     *config = merged;
     Ok(())
@@ -692,6 +725,106 @@ mod tests {
         let path = dir.path().join("app.yaml");
         std::fs::write(&path, text).unwrap();
         (dir, path.display().to_string())
+    }
+
+    #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Renamed {
+        #[serde(alias = "old_name")]
+        name: String,
+        #[serde(alias = "old_sink")]
+        sink: Sink,
+    }
+
+    #[derive(Debug, Default, PartialEq, Deserialize, Serialize)]
+    #[serde(default)]
+    struct Sink {
+        #[serde(alias = "dir")]
+        path: String,
+        count: u8,
+        password: SensitiveString,
+    }
+
+    impl ApplyFlatEnv for Renamed {
+        fn apply_flat_env(&mut self, _prefix: &str) {}
+    }
+    impl Normalize for Renamed {}
+
+    /// Env or policy sets a field by its alias, and what the file set beside it
+    /// stays. A name and its alias both set in env are still an error.
+    #[test]
+    fn a_layer_sets_a_field_by_its_alias() {
+        let (_dir, path) = file("name: a\nsink:\n  path: /a\n  count: 3\n  password: hunter2\n");
+        for (vars, name, sink) in [
+            (vec![("ALIASTEST__OLD_NAME", "b")], "b", "/a"),
+            (vec![("ALIASTEST__SINK__DIR", "/b")], "a", "/b"),
+            (vec![("ALIASTEST__OLD_SINK__PATH", "/b")], "a", "/b"),
+            (vec![("ALIASTEST__OLD_SINK__DIR", "/b")], "a", "/b"),
+            (
+                vec![("ALIASTEST__OLD_NAME", "b"), ("ALIASTEST__SINK__DIR", "/b")],
+                "b",
+                "/b",
+            ),
+        ] {
+            let set = vars.iter().map(|(key, value)| (*key, Some(*value)));
+            let config: Renamed = temp_env::with_vars(set.collect::<Vec<_>>(), || {
+                load_typed(Some(&path), "ALIASTEST").unwrap()
+            });
+            assert_eq!(config.name, name, "{vars:?}");
+            assert_eq!(config.sink.path, sink, "{vars:?}");
+            assert_eq!(config.sink.count, 3, "{vars:?}");
+            assert_eq!(config.sink.password.expose(), "hunter2", "{vars:?}");
+        }
+        let policy: Dict = [("old_name".to_string(), "b".into())].into();
+        let layer = ManagedLayer::new("test".into(), policy);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let file = File {
+            label: &path,
+            text: &text,
+        };
+        let read: Renamed = read_text(file, Unknown::Note).unwrap();
+        let config = overlay(read, Some(&layer)).unwrap();
+        assert_eq!((&*config.name, config.sink.count), ("b", 3), "by policy");
+        let both = [
+            ("ALIASTEST__NAME", Some("b")),
+            ("ALIASTEST__OLD_NAME", Some("c")),
+        ];
+        let read = temp_env::with_vars(both, || load_typed::<Renamed>(Some(&path), "ALIASTEST"));
+        let error = read.unwrap_err().to_string();
+        assert!(error.contains("duplicate field"), "{error}");
+    }
+
+    /// The prefix matches in any case, as the cascade matches it, whatever else
+    /// is set.
+    #[test]
+    fn a_lower_case_prefix_is_read() {
+        let (_dir, path) = file("name: a\n");
+        for other in [None, Some("1")] {
+            let vars = [
+                ("casetest__kafka__username", Some("svc")),
+                ("CASETEST_OTHER", other),
+            ];
+            let app: App =
+                temp_env::with_vars(vars, || load_typed(Some(&path), "CASETEST").unwrap());
+            assert_eq!(app.kafka.username, "svc", "{other:?}");
+        }
+    }
+
+    /// A load that fails sets no global cascade up, so the next one can.
+    #[test]
+    fn a_failed_load_leaves_no_cascade() {
+        let (_dir, path) = file("name: a\n");
+        // Another test in this process can have set one up.
+        let cascade = || CONFIG.get().map(std::ptr::from_ref);
+        let before = cascade();
+        for path in [None, Some(&*path)] {
+            temp_env::with_var("FAILTEST__KAFKA", Some("not a section"), || {
+                load_typed::<App>(path, "FAILTEST").unwrap_err();
+            });
+            assert_eq!(cascade(), before, "{path:?}");
+        }
+        load_typed::<App>(Some(&path), "FAILTEST").unwrap();
+        assert!(cascade().is_some());
     }
 
     /// The file, nested env, flat env and normalise all reach the struct, and a

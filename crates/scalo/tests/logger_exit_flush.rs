@@ -114,6 +114,7 @@ fn lines_queued_before_a_panic_come_before_its_message() {
         let last_line = stderr.rfind("queued line").expect("a logged line");
         let message = stderr.find(message).expect("the panic message");
         assert!(last_line < message, "{ending}: every line precedes it");
+        assert!(!stderr.contains("hunter2"), "{ending}: {stderr}");
     }
 }
 
@@ -210,13 +211,15 @@ fn a_panic_that_is_caught_waits_for_no_reader() {
         .spawn()
         .expect("run the child");
     let stdout = std::io::BufReader::new(child.stdout.take().expect("piped stdout"));
-    let took = std::io::BufRead::lines(stdout)
-        .map_while(Result::ok)
-        .find_map(|line| line.strip_prefix("took ")?.parse::<u64>().ok());
+    // Open until the child ends, since it writes there after this line.
+    let mut printed = std::io::BufRead::lines(stdout).map_while(Result::ok);
+    let took = printed.find_map(|line| line.strip_prefix("took ")?.parse::<u64>().ok());
     let mut stderr = String::new();
     let mut pipe = child.stderr.take().expect("piped stderr");
     pipe.read_to_string(&mut stderr).expect("read stderr");
-    child.wait().expect("the child ends");
+    let ended = child.wait().expect("the child ends");
+    drop(printed);
+    assert!(ended.success(), "{ended}: {stderr}");
     assert!(took.is_some_and(|ms| ms < 1000), "{took:?} ms");
     assert_eq!(stderr.matches("one task").count(), 1);
 }

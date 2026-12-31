@@ -40,17 +40,17 @@ SecP384r1MLKEM1024 is rustls's own, laid out as RFC 10024 says: codepoint 0x11ED
 
 The Go releases that agree each group are in [tls-profiles-peers.md](tls-profiles-peers.md#go-peers).
 
-A client sends a key share for its first group. A server takes the first group in the client's list that it has, and asks for that share in one more round trip when the client didn't send it. Two `cnsa2` ends agree ML-KEM-1024 on TLS 1.3 and AES-256-GCM. `cnsa2-strict` agrees only with a peer that has ML-KEM-1024, and its client only with a server on an ML-DSA-87 chain. Its server asks for no client certificate until `client_auth` does. `crates/scalo/src/sub/tls/matrix_tests.rs` runs each pair, and each exception axis, through the one builder on each side.
+A client sends one key share, for its first group or the group it last agreed with that server. A server takes the group rustls ranks highest of those both have, and asks for its share in one more round trip when the client didn't send it. Two `cnsa2` ends agree ML-KEM-1024 on TLS 1.3 and AES-256-GCM. `cnsa2-strict` agrees only with a peer that has ML-KEM-1024, and its client only with a server on an ML-DSA-87 chain. Its server asks for no client certificate until `client_auth` does. `crates/scalo/src/sub/tls/matrix_tests.rs` runs each pair through scalo's builder on both sides, and each exception axis against a peer that needs it.
 
 ## TLS 1.2 and the key share
 
-A TLS 1.2 handshake logs a warning at most once an hour for each side and profile, and `tls_tls12_handshakes_total{role, profile}` counts every one, on clients and servers. Only a `versions: tls12` exception allows one. A client that meets a TLS 1.2-only peer without it fails with:
+A TLS 1.2 handshake logs a warning at most once an hour for each side and profile, and `tls_tls12_handshakes_total{role, profile}` counts every one on servers and every full one on clients. `public-web` allows one, and `cnsa2` only under an exception that adds TLS 1.2, such as `versions: tls12`. A client that meets a TLS 1.2-only peer without it fails with:
 
 ```text
 the peer has no TLS 1.3, which profile cnsa2 needs: add `versions: tls12` in this connection's TLS exception
 ```
 
-A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behind one sets `key_share: classical` in its `tls` section: it sends its profile's first classical group and lists the post-quantum ones, so a server that prefers them still gets them, one round trip later. It reorders the profile's own groups only, and an exception's groups stay after them.
+A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behind one sets `key_share: classical` in its `tls` section: it sends its profile's first classical group, or the classical one that server last agreed, and lists the post-quantum ones, so a server that prefers them still gets them, one round trip later. It reorders the profile's own groups only, and an exception's groups stay after them.
 
 `tls_handshakes_total{key_exchange}` reads `mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, and `classical` for the rest.
 

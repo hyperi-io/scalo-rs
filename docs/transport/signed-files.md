@@ -15,7 +15,7 @@ transport:
     type: signed-files
     signed_files:
       listen:
-        path: /srv/incoming        # where the copies land, never written
+        path: /srv/incoming        # where the copies land
         state_path: /var/lib/reader/signed-files
         sites:
           north-1: /etc/reader/north-1.pub
@@ -83,6 +83,7 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `quiet_ms` | 7200000 | how old a site's newest list can be |
 | `max_open_files` | 4 | files read at once |
 | `max_record_bytes` | 16777216 | largest record as a line of the file |
+| `delete_finished` | false | delete a file from `path` once it's finished |
 | `recv_timeout_ms` | 100 | how long `recv` waits for a first record |
 | `filters_in` | - | inbound filters |
 
@@ -91,7 +92,15 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 - A key file can hold several keys and is read at the start. To replace a key, add the new one here and restart the reader before the sender uses it.
 - A record's line is JSON. A payload that isn't text takes a third more than its size, and text that isn't JSON on one line up to six times. One line over the reader's `max_record_bytes` makes the whole file `Invalid`, so never set the sender's above it.
 - A file that fails is tried again after a second and then up to 10 minutes apart (1 minute for `NoRoom`), or as soon as it changes.
-- The reader never deletes from the folder. `finished` gives the numbers you can delete. It leaves out one whose file here has other content still to be read, once the reader has looked at that file. So delete nothing of a site whose `path` went back to an old copy until its new files are read.
+- The reader deletes nothing from the folder unless `delete_finished` is on ([below](#deleting-what-was-read)). `finished` gives the numbers you can delete. It leaves out one whose file here has other content still to be read, once the reader has looked at that file. So delete nothing of a site whose `path` went back to an old copy until its new files are read.
+
+---
+
+## Deleting what was read
+
+- With `delete_finished` the reader deletes a finished file, its data and then its manifest. It reads both again first, so other content under a finished number is read, not deleted, unless it lands during the delete. Data that's missing, or isn't what the manifest signed, has `settle_ms` to come right before the file goes. Signed lists, files no site signed and any other name stay.
+- Only one reader may use a folder with `delete_finished` on. A copy job that sends a file again has it deleted again, not read again.
+- A folder the reader can't write to fails the start with `delete_finished` on. A delete that fails later is tried again up to 10 minutes apart, and the receiver is unhealthy until it works. Reading carries on.
 
 ---
 
@@ -117,6 +126,7 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 | `signed_files_read_total{site}` | files read and released |
 | `signed_files_rejected_total{reason}` | files and lists that couldn't be used, each tried again |
 | `signed_files_conflicts_total{site}` | a number used again for other content |
+| `signed_files_deleted_total{site}` | finished files deleted, with `delete_finished` |
 | `signed_files_dropped_early_total` | files deleted before `keep_hours`, for want of room |
 
 The reasons are `incomplete`, `damaged`, `invalid`, `failed` and `no_room`. Files of a site with no key here are passed over. A site that has one and signs with another shows as `damaged`. The log says so for each file, or once for the site while nothing of that start of its sender was ever read. Alert on `signed_files_missing` and `signed_files_site_quiet`. A rise in `signed_files_conflicts_total` means a site's `path` went back to an old copy, or its key is used elsewhere.

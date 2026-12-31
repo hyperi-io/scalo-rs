@@ -8,6 +8,10 @@
 
 use std::io::{self, Read};
 
+/// Decoded bytes per input byte that a body's own claim of its size may reserve
+/// up front. The buffer of one claiming more grows with what it decodes.
+pub(crate) const RESERVE_PER_BYTE: usize = 64;
+
 /// The least first buffer for a body whose size isn't known.
 const FIRST_BYTES: usize = 256;
 

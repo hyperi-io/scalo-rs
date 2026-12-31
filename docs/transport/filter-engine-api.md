@@ -79,4 +79,4 @@ The engine is a no-op when both filter vectors are empty -- there's no per-messa
 
 - Unit tests in every file of the module (budget, classify, compiled, config, metrics, mod).
 - Integration tests in `crates/scalo/tests/transport_filter.rs` -- round-trip, adversarial inputs, Unicode, 100-rule lists, MsgPack heuristic.
-- Benchmarks: `crates/scalo-bench/benches/filter_benchmark.rs` -- criterion groups covering the no-filter baseline, tier-1 `has`, `==`, `startsWith` and a dotted path, first-match-at-N, tier-2 compound, tier-3 regex.
+- Benchmarks: `crates/scalo-bench/benches/filter_benchmark.rs` -- criterion groups covering the no-filter baseline, tier-1 `has`, `==`, `startsWith` and a dotted path, first-match-at-N, a compound comparison (tier 1 too, since grippo lowers it) and tier-3 regex.

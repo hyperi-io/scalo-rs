@@ -6,24 +6,22 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
-use tokio::sync::oneshot;
 use tokio::time::Instant;
-use tokio_util::sync::{CancellationToken, DropGuard};
+use tokio_util::sync::CancellationToken;
 
 use super::super::OFF_WORKER_BYTES;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpExport, OtlpSignal};
 use super::records::{has_records, log_records, records_cost};
 use super::service::{OtlpAnswer, OtlpHandler, OtlpRequest, OtlpService};
-use crate::http_server::TlsListener;
-use crate::http_server::serve::{Limits, serve};
-use crate::tls::{ServerTls, ServerTlsOptions};
+use crate::http_server::Connections;
+use crate::http_server::listen::limit;
+use crate::http_server::whole::off_worker;
 use crate::transport::ack::{AckControl, AcknowledgementsConfig, AcknowledgingReceiver};
 use crate::transport::core::{Lifecycle, Meter};
 use crate::transport::delivery::DeliveryGuarantee;
@@ -33,6 +31,7 @@ use crate::transport::finalizer::DeliveryStatus;
 use crate::transport::in_flight::InFlight;
 use crate::transport::pending::{HoldSettings, Outcome, PendingRegistry};
 use crate::transport::request_queue::{NotQueued, RequestInbox, RequestIntake, channel};
+use crate::transport::serving::{Listen, ListenError, Serving};
 use crate::transport::traits::{
     CommitToken, RecvBatch, RecvLimits, TransportBase, TransportReceiver,
 };
@@ -58,34 +57,6 @@ impl CommitToken for OtlpToken {}
 impl std::fmt::Display for OtlpToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "otlp:{}", self.seq)
-    }
-}
-
-/// A listener that says when it has gone, and its address with it.
-struct Noted<L> {
-    listener: L,
-    _gone: DropGuard,
-}
-
-impl<L> Noted<L> {
-    fn new(listener: L, gone: &CancellationToken) -> Self {
-        Self {
-            listener,
-            _gone: gone.clone().drop_guard(),
-        }
-    }
-}
-
-impl<L: axum::serve::Listener> axum::serve::Listener for Noted<L> {
-    type Io = L::Io;
-    type Addr = L::Addr;
-
-    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        self.listener.accept().await
-    }
-
-    fn local_addr(&self) -> io::Result<Self::Addr> {
-        self.listener.local_addr()
     }
 }
 
@@ -166,9 +137,8 @@ impl OtlpHandler for Queue {
         } else {
             // The reservation goes with the work, which a client that leaves
             // doesn't stop.
-            tokio::task::spawn_blocking(move || into_messages(request, cost))
-                .await
-                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+            let made = off_worker(move || into_messages(request, cost)).await;
+            made.unwrap_or_else(|_stopping| Err(OtlpAnswer::busy(None)))
         };
         let (mut messages, in_flight) = match made {
             Ok(made) => made,
@@ -231,16 +201,12 @@ impl OtlpHandler for Queue {
 pub struct OtlpReceiver {
     inbox: tokio::sync::Mutex<RequestInbox<OtlpToken>>,
     recv_timeout: Duration,
-    local_addr: SocketAddr,
+    server: Serving,
     pending: Arc<PendingRegistry>,
     acknowledgements: AcknowledgementsConfig,
     filter_engine: TransportFilterEngine,
-    shutdown: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
     /// Wakes a `recv` that waits for a request.
     closing: CancellationToken,
-    /// Cancelled once the listener has let its address go.
-    listener_gone: CancellationToken,
-    task: tokio::task::AbortHandle,
     lifecycle: Lifecycle,
     /// Its answers say how many records are stored.
     counts_stored: bool,
@@ -328,16 +294,7 @@ impl OtlpReceiverBuilder<'_> {
         };
         let router = service.build().router();
 
-        let tls = match &config.tls {
-            None => None,
-            Some(tls) => {
-                let options =
-                    ServerTlsOptions::http().with_connection(format!("otlp listener {address}"));
-                let tls = ServerTls::load_with(tls, options).await;
-                Some(tls.map_err(|e| TransportError::Config(format!("OTLP listen: TLS: {e}")))?)
-            }
-        };
-        if tls.is_none() && !config.tokens.is_empty() {
+        if config.tls.is_none() && !config.tokens.is_empty() {
             tracing::warn!(
                 %address,
                 "OTLP tokens are set with no tls: they cross the network in clear unless TLS ends in front of this listener"
@@ -348,49 +305,32 @@ impl OtlpReceiverBuilder<'_> {
         #[cfg(not(feature = "governor"))]
         let guarded = false;
         let buffer = crate::transport::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded);
-        let cannot_bind =
-            |e: io::Error| TransportError::Connection(format!("OTLP listen: {address}: {e}"));
-        let listener = crate::transport::bind_tcp(address, buffer)
-            .await
-            .map_err(cannot_bind)?;
-        let local_addr = listener.local_addr().map_err(cannot_bind)?;
-        let limits = Limits {
-            max_open_connections: config.max_connections,
-            header_read_timeout: (config.header_read_timeout_ms > 0)
-                .then(|| Duration::from_millis(config.header_read_timeout_ms)),
-            http2: true,
+        let listen = Listen {
+            name: "otlp listener",
+            address,
+            recv_buffer: buffer,
+            tls: config.tls.as_ref(),
+            connections: Connections::new(
+                config.max_connections,
+                limit(config.header_read_timeout_ms),
+            ),
+            server: "otlp",
         };
-        let listener_gone = CancellationToken::new();
-        let (shutdown, stopped) = oneshot::channel::<()>();
-        let stopped = async move {
-            stopped.await.ok();
-        };
-        let has_tls = tls.is_some();
-        let task = match tls {
-            None => {
-                let listener = Noted::new(listener, &listener_gone);
-                tokio::spawn(serve(listener, router, limits, "otlp", stopped))
+        let listening = listen.bind().await.map_err(|e| match e {
+            ListenError::Tls(e) => TransportError::Config(format!("OTLP listen: TLS: {e}")),
+            ListenError::Bind(e) => {
+                TransportError::Connection(format!("OTLP listen: {address}: {e}"))
             }
-            Some(tls) => {
-                let max = config.max_connections;
-                let listener =
-                    TlsListener::serving(listener, tls, max, "otlp").map_err(cannot_bind)?;
-                let listener = Noted::new(listener, &listener_gone);
-                tokio::spawn(serve(listener, router, limits, "otlp", stopped))
-            }
-        }
-        .abort_handle();
+        })?;
         // Nothing from here on fails, so a start tried again adds no source twice.
+        let server = listening.serve(router);
         #[cfg(feature = "governor")]
         if let Some(pressure) = &self.pressure {
-            pressure.attach_source(Arc::new(crate::governor::AckHeldSource::new(
-                pending.held_bytes(),
-                pending.max_held_bytes(),
-            )));
+            pending.report_to(pressure);
         }
         tracing::info!(
-            address = %local_addr,
-            tls = has_tls,
+            address = %server.address(),
+            tls = config.tls.is_some(),
             tokens = config.tokens.len(),
             stored_count = config.stored_count.is_some(),
             max_body_bytes = config.max_body_bytes,
@@ -398,20 +338,17 @@ impl OtlpReceiverBuilder<'_> {
             max_hold = ?self.max_hold,
             "OTLP receiver listening"
         );
-        let serving = task.clone();
+        let gone = server.gone();
         Ok(OtlpReceiver {
             counts_stored,
             inbox: tokio::sync::Mutex::new(inbox),
             recv_timeout: Duration::from_millis(config.recv_timeout_ms),
-            local_addr,
+            server,
             pending,
             acknowledgements: self.acknowledgements,
             filter_engine,
-            shutdown: parking_lot::Mutex::new(Some(shutdown)),
             closing: CancellationToken::new(),
-            listener_gone,
-            task,
-            lifecycle: Lifecycle::new::<OtlpReceiver>(move || !serving.is_finished()),
+            lifecycle: Lifecycle::new::<OtlpReceiver>(move || !gone.is_cancelled()),
         })
     }
 }
@@ -457,7 +394,7 @@ impl OtlpReceiver {
     /// The address it listens on, with any port 0 resolved.
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+        self.server.address()
     }
 }
 
@@ -473,10 +410,7 @@ impl TransportBase for OtlpReceiver {
         self.lifecycle.close();
         self.closing.cancel();
         self.inbox.lock().await.close();
-        if let Some(shutdown) = self.shutdown.lock().take() {
-            let _ = shutdown.send(());
-        }
-        self.listener_gone.cancelled().await;
+        self.server.stop().await;
         Ok(())
     }
 
@@ -565,7 +499,6 @@ impl AcknowledgingReceiver for OtlpReceiver {
 
 impl Drop for OtlpReceiver {
     fn drop(&mut self) {
-        self.task.abort();
         // Nothing can release a held record once the receiver is gone.
         self.pending.shutdown();
     }

@@ -256,7 +256,7 @@ mod tests {
 
         let first = reader.lookup(a).unwrap().unwrap();
         assert!(Arc::ptr_eq(&first, &reader.lookup(a).unwrap().unwrap()));
-        reader.lookup(b).unwrap();
+        let second = reader.lookup(b).unwrap().unwrap();
         reader.lookup(a).unwrap();
         reader.lookup(c).unwrap();
         assert_eq!(reader.cached(), 2, "a third address evicts one");
@@ -266,12 +266,16 @@ mod tests {
         );
         let again = reader.lookup(b).unwrap().unwrap();
         assert!(
-            !Arc::ptr_eq(&first, &again) && reader.cached() == 2,
+            !Arc::ptr_eq(&second, &again) && reader.cached() == 2,
             "b was evicted and decoded again"
         );
 
         assert!(reader.lookup(ip(200, 0, 0, 1)).unwrap().is_none());
-        assert_eq!(reader.cached(), 2, "a none-answer takes an entry too");
+        assert_eq!(reader.cached(), 2);
+        assert!(
+            !Arc::ptr_eq(&first, &reader.lookup(a).unwrap().unwrap()),
+            "a none-answer takes an entry too, here a's"
+        );
 
         let uncached = GeoIpReader::<Place>::open(&path, 0).unwrap();
         uncached.lookup(a).unwrap();

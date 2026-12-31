@@ -89,6 +89,12 @@ pub(crate) enum Check {
 /// Reads a header file.
 pub(crate) type HeaderReader = Arc<dyn Fn(&Path) -> std::io::Result<String> + Send + Sync>;
 
+/// The reader of an app that has none: the file as text.
+#[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
+pub(crate) fn as_text() -> HeaderReader {
+    Arc::new(|path| std::fs::read_to_string(path))
+}
+
 /// A file to watch, and the app's own reader for it if it has one. That one can
 /// refuse a file, or give another text, with not a byte of it changed.
 #[derive(Clone)]
@@ -98,7 +104,7 @@ pub(crate) struct Watched {
 }
 
 impl Watched {
-    #[cfg(feature = "transport-otlp")]
+    #[cfg(any(feature = "transport-http", feature = "transport-otlp"))]
     pub(crate) fn with(path: PathBuf, read: HeaderReader) -> Self {
         let read = Some(read);
         Self { path, read }

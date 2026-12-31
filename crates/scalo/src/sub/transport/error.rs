@@ -21,10 +21,7 @@ pub type TransportResult<T> = Result<T, TransportError>;
     feature = "transport-grpc",
     feature = "transport-memory",
     feature = "transport-udp",
-    all(
-        any(feature = "transport-http", feature = "transport-otlp"),
-        feature = "http-server"
-    )
+    any(feature = "transport-http", feature = "transport-otlp")
 ))]
 pub(crate) fn queue_capacity(field: &str, size: usize) -> TransportResult<usize> {
     if size == 0 {
@@ -135,7 +132,6 @@ impl TransportError {
     feature = "transport-grpc",
     feature = "transport-memory",
     feature = "transport-http",
-    feature = "http-server"
 ))]
 mod tests {
     use super::*;

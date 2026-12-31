@@ -127,6 +127,8 @@ pub fn check_runtime_sections() -> Vec<CascadeError> {
         || crate::shutdown::ShutdownConfig::from_cascade().map(drop),
         #[cfg(feature = "cli-service")]
         || crate::cli::OpenFilesConfig::from_cascade().map(drop),
+        #[cfg(feature = "health")]
+        || crate::health::HealthConfig::from_cascade().map(drop),
     ];
     checks.iter().filter_map(|check| check().err()).collect()
 }
@@ -169,6 +171,7 @@ worker_pool: nope
 sink_stack: nope
 shutdown: nope
 open_files: nope
+health: nope
 ";
 
     /// Every `from_cascade()` refuses its section when it does not parse,
@@ -259,6 +262,8 @@ open_files: nope
             named,
             [
                 "expression",
+                #[cfg(feature = "health")]
+                "health",
                 "logger",
                 "memory",
                 "metrics",

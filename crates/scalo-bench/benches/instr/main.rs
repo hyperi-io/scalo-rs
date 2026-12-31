@@ -38,6 +38,7 @@
 )]
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "the receive target uses the others")]
 mod digests;
 #[cfg(target_os = "linux")]
 mod records;
