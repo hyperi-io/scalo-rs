@@ -68,6 +68,44 @@ router internally by `serve` / `serve_with_shutdown` / `serve_with_handle`
 
 ---
 
+## Services
+
+A `Service` is a set of routes with a name, for HTTP and gRPC alike: tonic's services turn into an axum router. It needs a transport feature that listens (`transport-http`, `transport-otlp` or `transport-grpc`). Serve one with `HttpServer::service`, or get it as a router from `mount` for a server of your own.
+
+```rust
+use scalo::http_server::{HttpServer, Refusal, Router, Service, State, Whole, post};
+
+struct Hook { signature: SignedRequest }
+
+impl Service for Hook {
+    fn name(&self) -> &'static str { "hook" }
+    fn routes(self: Arc<Self>) -> Router {
+        Router::new().route("/hook", post(take)).with_state(self)
+    }
+}
+
+async fn take(State(hook): State<Arc<Hook>>, whole: Whole) -> Result<(), Refusal> {
+    hook.check(&whole.head.headers, &whole.body)?; // the bytes as they were sent
+    let whole = whole.plain().await?;              // decompressed
+    // ...
+}
+
+HttpServer::new(config).service(hook).service(grpc).serve(app).await?;
+```
+
+Everything else has a default to override:
+
+| Method | What it says | Default |
+| --- | --- | --- |
+| `limits` | body size and time, request time, requests at once, memory budget, pressure governor | 10 MiB, 30 s, none, 10,000, 256 MiB, none |
+| `sign_in` | who is calling, before the body is read. What it puts in the extensions reaches the handler | anyone |
+| `caller` | the address logged with a rejected credential | the peer's |
+| `refuse` | what a `Refusal` looks like to the sender | a gRPC status to a gRPC call, else an HTTP status and text |
+
+A request runs through requests at once, `sign_in`, pressure and then the body. A handler that returns a `Refusal` gets the same form. `transport_backpressured_total` and `transport_message_too_large_total` count refusals under the service's name.
+
+The limits on a body hold where the handler takes a `Whole`. A tonic service reads its own, so set `max_decoding_message_size` on it. The server's `max_body_bytes`, `request_timeout_ms` and cap on requests at once are for the plain router alone.
+
 ## Ready flag
 
 The ready flag is an `Arc<AtomicBool>`, true from construction, that the server hands out via `ready_flag()`. Shutdown clears it, stops accepting and drains the open requests.

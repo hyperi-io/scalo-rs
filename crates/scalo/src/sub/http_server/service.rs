@@ -1,0 +1,560 @@
+// Project:   scalo
+// File:      crates/scalo/src/sub/http_server/service.rs
+// Purpose:   A service's routes, the checks in front of them, and its refusals
+// Language:  Rust
+//
+// License:   Apache-2.0
+// Copyright: (c) 2026 HYPERI PTY LIMITED
+
+use std::borrow::Cow;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{ConnectInfo, Request, State};
+use axum::middleware::{Next, from_fn_with_state};
+use axum::response::{IntoResponse, Response};
+use http::header::{CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE};
+use http::request::Parts;
+use http::{HeaderMap, HeaderValue, StatusCode, Uri};
+use tokio::sync::Semaphore;
+
+use super::inbound::{Rejection, record_rejection};
+use super::whole::CODINGS;
+use crate::transport::InFlightBudget;
+
+/// Something a server answers: its routes, and what is checked on the way to
+/// them.
+///
+/// The routes are an axum router, which tonic's services turn into with
+/// `Routes::into_axum_router`, so HTTP and gRPC are written the same way. Only
+/// `name` and `routes` have to be. [`HttpServer::service`](super::HttpServer::service)
+/// serves it, and [`mount`] makes it a router for a server of the app's own.
+///
+/// To change one thing about a service, wrap it, write that method and pass the
+/// others on.
+pub trait Service: Send + Sync + 'static {
+    /// The name its refusals are counted and logged under.
+    fn name(&self) -> &'static str;
+
+    /// The routes. The checks run for a request that one of them matches.
+    fn routes(self: Arc<Self>) -> Router;
+
+    /// What a request may take. Read once, as the service is mounted.
+    fn limits(&self) -> ServiceLimits {
+        ServiceLimits::default()
+    }
+
+    /// Who is calling, before a byte of the body is read. What this puts in
+    /// `head.extensions` reaches the handler. The default lets anyone in.
+    ///
+    /// A signature over the body is checked in the handler instead, on a
+    /// [`Whole`](super::Whole).
+    fn sign_in(&self, head: &mut Parts) -> impl Future<Output = Result<(), Refusal>> + Send {
+        let _ = head;
+        std::future::ready(Ok(()))
+    }
+
+    /// The address logged when a credential is rejected. Behind a proxy that names
+    /// the client, a service reads it from the proxy's header.
+    fn caller(&self, head: &Parts) -> Option<IpAddr> {
+        let peer = head.extensions.get::<ConnectInfo<SocketAddr>>()?;
+        Some(peer.0.ip())
+    }
+
+    /// The answer to a request turned down by a check, or by a handler that
+    /// returned a [`Refusal`]. The default is [`Refusal::answer`].
+    fn refuse(&self, asked: &Asked, refusal: &Refusal) -> Response {
+        refusal.answer(asked)
+    }
+}
+
+/// What the requests to one service may take.
+///
+/// ```rust,ignore
+/// let mut limits = ServiceLimits::default();
+/// limits.max_body_bytes = 1024 * 1024;
+/// ```
+#[derive(Clone)]
+#[non_exhaustive]
+pub struct ServiceLimits {
+    /// The largest body, as sent and once decompressed. Default 10 MiB.
+    pub max_body_bytes: usize,
+    /// The longest a body may take to arrive. Default 30 s, `None` for any time.
+    pub body_timeout: Option<Duration>,
+    /// The longest a request may take until its answer starts, or a gRPC
+    /// sender's own deadline when that is sooner. Default `None`, which leaves
+    /// both to the handler.
+    pub timeout: Option<Duration>,
+    /// Requests answered at once, one more being told to try again. Default
+    /// 10,000, `None` for any number.
+    pub max_requests: Option<usize>,
+    /// The memory that bodies are read into. Default 256 MiB for this service.
+    pub budget: InFlightBudget,
+    /// Tells senders to try again while it holds intake. Default `None`.
+    #[cfg(feature = "governor")]
+    pub pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+}
+
+impl Default for ServiceLimits {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: 10 * 1024 * 1024,
+            body_timeout: Some(Duration::from_secs(30)),
+            timeout: None,
+            max_requests: Some(10_000),
+            budget: InFlightBudget::of_mib(256),
+            #[cfg(feature = "governor")]
+            pressure: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for ServiceLimits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceLimits")
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("body_timeout", &self.body_timeout)
+            .field("timeout", &self.timeout)
+            .field("max_requests", &self.max_requests)
+            .field("budget", &self.budget)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a request was turned down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Cause {
+    /// Not now: the same request is to be sent again.
+    Busy,
+    /// A smaller request would do.
+    TooLarge,
+    /// It can never be taken.
+    Invalid,
+    /// No credential this service takes.
+    Unauthenticated(Rejection),
+    /// A coding or media type this service doesn't read.
+    Unsupported,
+}
+
+/// A request turned down, which its service puts in its own form.
+///
+/// A handler returns one as its error, and a check does the same.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "a refusal does nothing until it is returned"]
+pub struct Refusal {
+    cause: Cause,
+    message: Cow<'static, str>,
+    after: Option<Duration>,
+    reason: Option<&'static str>,
+}
+
+impl Refusal {
+    /// The wait given when there is nothing to work one out from.
+    pub(crate) const SOON: Duration = Duration::from_secs(1);
+
+    fn new(cause: Cause, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            cause,
+            message: message.into(),
+            after: None,
+            reason: None,
+        }
+    }
+
+    /// Nothing was kept, and the same request is to be sent again.
+    pub fn busy(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(Cause::Busy, message)
+    }
+
+    /// Nothing was kept, and a smaller request would do.
+    pub fn too_large(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(Cause::TooLarge, message)
+    }
+
+    /// Nothing was kept, and the same request can never be taken.
+    pub fn invalid(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(Cause::Invalid, message)
+    }
+
+    /// A coding or media type this service doesn't read.
+    pub fn unsupported(message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(Cause::Unsupported, message)
+    }
+
+    /// The credential was turned down as `rejection`.
+    pub fn unauthenticated(rejection: Rejection, message: impl Into<Cow<'static, str>>) -> Self {
+        Self::new(Cause::Unauthenticated(rejection), message)
+    }
+
+    /// Ask the sender to wait this long first.
+    pub fn after(mut self, after: Duration) -> Self {
+        self.after = Some(after);
+        self
+    }
+
+    /// Count a [`Busy`](Cause::Busy) in `transport_backpressured_total` and a
+    /// [`TooLarge`](Cause::TooLarge) in `transport_message_too_large_total`
+    /// under this `reason`. One without a reason isn't counted.
+    pub fn reason(mut self, reason: &'static str) -> Self {
+        self.reason = Some(reason);
+        self
+    }
+
+    /// Why.
+    #[must_use]
+    pub const fn cause(&self) -> Cause {
+        self.cause
+    }
+
+    /// The text for the sender.
+    #[must_use]
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// How long the sender is asked to wait.
+    #[must_use]
+    pub const fn wait(&self) -> Option<Duration> {
+        self.after
+    }
+
+    /// The gRPC status code and the HTTP one.
+    pub(crate) const fn codes(&self) -> (u16, StatusCode) {
+        match self.cause {
+            Cause::Busy => (14, StatusCode::SERVICE_UNAVAILABLE),
+            // OUT_OF_RANGE is sent again for ever.
+            Cause::TooLarge => (8, StatusCode::PAYLOAD_TOO_LARGE),
+            Cause::Invalid => (3, StatusCode::BAD_REQUEST),
+            Cause::Unauthenticated(_) => (16, StatusCode::UNAUTHORIZED),
+            Cause::Unsupported => (12, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        }
+    }
+
+    /// The plain answer: a gRPC status to a gRPC call, else an HTTP status with
+    /// the message as its body.
+    #[must_use]
+    pub fn answer(&self, asked: &Asked) -> Response {
+        let (code, status) = self.codes();
+        if !asked.is_grpc() {
+            let mut response = (status, self.message.clone().into_owned()).into_response();
+            self.add_http_headers(response.headers_mut());
+            return response;
+        }
+        let mut response = Response::new(Body::empty());
+        let headers = response.headers_mut();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+        headers.insert("grpc-status", HeaderValue::from(code));
+        if let Ok(message) = HeaderValue::from_str(&percent_encoded(&self.message)) {
+            headers.insert("grpc-message", message);
+        }
+        if let Some(after) = self.after {
+            let millis = u64::try_from(after.as_millis()).unwrap_or(u64::MAX);
+            headers.insert("grpc-retry-pushback-ms", HeaderValue::from(millis));
+        }
+        self.add_codings(headers);
+        response
+    }
+
+    /// `Retry-After` and `WWW-Authenticate`, where they apply.
+    pub(crate) fn add_http_headers(&self, headers: &mut HeaderMap) {
+        if let Some(after) = self.after {
+            let part = u64::from(after.subsec_nanos() > 0);
+            let secs = after.as_secs().saturating_add(part);
+            headers.insert(RETRY_AFTER, HeaderValue::from(secs));
+        }
+        if matches!(self.cause, Cause::Unauthenticated(_)) {
+            headers.insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+    }
+
+    /// The codings a gRPC sender can go back to.
+    pub(crate) fn add_codings(&self, headers: &mut HeaderMap) {
+        if self.cause == Cause::Unsupported {
+            headers.insert("grpc-accept-encoding", HeaderValue::from_static(CODINGS));
+        }
+    }
+
+    /// Count it for `service`, and log a rejected credential.
+    pub(crate) fn count(&self, service: &'static str, peer: Option<IpAddr>) {
+        match (self.cause, self.reason) {
+            (Cause::Unauthenticated(rejection), _) => {
+                record_rejection(&format!("{service}_receive"), rejection, peer);
+            }
+            (Cause::Busy, Some(reason)) => metrics::counter!(
+                "transport_backpressured_total",
+                "transport" => service,
+                "reason" => reason
+            )
+            .increment(1),
+            (Cause::TooLarge, Some(reason)) => metrics::counter!(
+                "transport_message_too_large_total",
+                "transport" => service,
+                "reason" => reason
+            )
+            .increment(1),
+            _ => {}
+        }
+    }
+}
+
+impl From<Rejection> for Refusal {
+    fn from(rejection: Rejection) -> Self {
+        Self::unauthenticated(rejection, "a credential this service takes is needed")
+    }
+}
+
+/// The plain HTTP answer, which the service in front puts in its own form.
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        let mut response = (self.codes().1, self.message.clone().into_owned()).into_response();
+        self.add_http_headers(response.headers_mut());
+        response.extensions_mut().insert(self);
+        response
+    }
+}
+
+/// `text` as `grpc-message` has it.
+fn percent_encoded(text: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut encoded = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        if matches!(byte, b' '..=b'~') && byte != b'%' {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
+    }
+    encoded
+}
+
+/// The request a [`Refusal`] is the answer to.
+#[derive(Debug, Clone)]
+pub struct Asked {
+    uri: Uri,
+    content_type: Option<HeaderValue>,
+}
+
+impl Asked {
+    fn of(head: &Parts) -> Self {
+        Self {
+            uri: head.uri.clone(),
+            content_type: head.headers.get(CONTENT_TYPE).cloned(),
+        }
+    }
+
+    /// Where it was sent.
+    #[must_use]
+    pub const fn uri(&self) -> &Uri {
+        &self.uri
+    }
+
+    /// The media type of its body, without parameters.
+    #[must_use]
+    pub fn media_type(&self) -> Option<&str> {
+        media_type(self.content_type.as_ref()?)
+    }
+
+    /// Whether it is a gRPC call.
+    #[must_use]
+    pub fn is_grpc(&self) -> bool {
+        self.media_type().is_some_and(is_grpc_media)
+    }
+}
+
+fn media_type(value: &HeaderValue) -> Option<&str> {
+    Some(value.to_str().ok()?.split(';').next()?.trim())
+}
+
+/// `application/grpc`, and `application/grpc+proto` and the like.
+fn is_grpc_media(media: &str) -> bool {
+    let grpc = "application/grpc";
+    let (head, rest) = media.split_at_checked(grpc.len()).unwrap_or((media, ""));
+    head.eq_ignore_ascii_case(grpc) && (rest.is_empty() || rest.starts_with('+'))
+}
+
+/// Whether `headers` are a gRPC call's.
+pub(crate) fn is_grpc(headers: &HeaderMap) -> bool {
+    let media = headers.get(CONTENT_TYPE).and_then(media_type);
+    media.is_some_and(is_grpc_media)
+}
+
+/// `service` as a router, with its checks on each route: requests at once, then
+/// [`sign_in`](Service::sign_in), then pressure. The body is read after them.
+///
+/// Any server can serve it, and a layer of the app's own around it runs first.
+pub fn mount<S: Service>(service: S) -> Router {
+    let limits = Arc::new(service.limits());
+    let checks = Arc::new(Checks {
+        places: limits.max_requests.map(Semaphore::new),
+        limits,
+        service: Arc::new(service),
+    });
+    let routes = Arc::clone(&checks.service).routes();
+    routes.route_layer(from_fn_with_state(checks, check::<S>))
+}
+
+struct Checks<S> {
+    service: Arc<S>,
+    limits: Arc<ServiceLimits>,
+    places: Option<Semaphore>,
+}
+
+async fn check<S: Service>(
+    State(checks): State<Arc<Checks<S>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (mut head, body) = request.into_parts();
+    let asked = Asked::of(&head);
+    let caller = checks.service.caller(&head);
+    let time = checks.time(&head.headers);
+    let work = async {
+        let _place = match checks.places.as_ref().map(Semaphore::try_acquire) {
+            Some(Err(_)) => return Err(Refusal::busy("too many requests").reason("requests")),
+            Some(Ok(place)) => Some(place),
+            None => None,
+        };
+        checks.service.sign_in(&mut head).await?;
+        checks.pressure()?;
+        head.extensions.insert(Arc::clone(&checks.limits));
+        let mut response = next.run(Request::from_parts(head, body)).await;
+        match response.extensions_mut().remove::<Refusal>() {
+            Some(refusal) => Err(refusal),
+            None => Ok(response),
+        }
+    };
+    let answer = match time {
+        None => work.await,
+        Some(time) => tokio::time::timeout(time, work).await.unwrap_or_else(|_| {
+            let late = Refusal::busy("the request took too long: send it again");
+            Err(late.reason("timeout"))
+        }),
+    };
+    answer.unwrap_or_else(|refusal| {
+        let service = checks.service.name();
+        tracing::debug!(service, uri = %asked.uri, ?refusal, "a request was turned down");
+        refusal.count(service, caller);
+        checks.service.refuse(&asked, &refusal)
+    })
+}
+
+impl<S> Checks<S> {
+    /// The service's time for a request, or the sender's when it is less.
+    fn time(&self, headers: &HeaderMap) -> Option<Duration> {
+        let ours = self.limits.timeout?;
+        let theirs = headers.get("grpc-timeout").and_then(|v| v.to_str().ok());
+        let theirs = theirs.and_then(crate::transport::hold::grpc_timeout);
+        Some(theirs.map_or(ours, |theirs| theirs.min(ours)))
+    }
+
+    #[cfg_attr(
+        not(feature = "governor"),
+        expect(
+            clippy::unused_self,
+            clippy::unnecessary_wraps,
+            reason = "only the governor holds intake"
+        )
+    )]
+    fn pressure(&self) -> Result<(), Refusal> {
+        #[cfg(feature = "governor")]
+        if self
+            .limits
+            .pressure
+            .as_ref()
+            .is_some_and(|p| p.should_hold())
+        {
+            return Err(
+                Refusal::busy("the receiver is short of memory: send it again")
+                    .after(Refusal::SOON)
+                    .reason("pressure"),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tower::ServiceExt as _;
+
+    /// Rejects every caller, which a proxy names in `x-caller`.
+    struct Closed {
+        places: usize,
+    }
+
+    impl Service for Closed {
+        fn name(&self) -> &'static str {
+            "closed"
+        }
+
+        fn routes(self: Arc<Self>) -> Router {
+            Router::new().route("/", axum::routing::get(|| async { "in" }))
+        }
+
+        fn limits(&self) -> ServiceLimits {
+            ServiceLimits {
+                max_requests: Some(self.places),
+                ..ServiceLimits::default()
+            }
+        }
+
+        fn sign_in(&self, _: &mut Parts) -> impl Future<Output = Result<(), Refusal>> + Send {
+            std::future::ready(Err(Rejection::InvalidToken.into()))
+        }
+
+        fn caller(&self, head: &Parts) -> Option<IpAddr> {
+            head.headers.get("x-caller")?.to_str().ok()?.parse().ok()
+        }
+    }
+
+    #[tokio::test]
+    async fn the_places_are_checked_before_the_credential() {
+        for (places, media, status, code) in [
+            (0, "text/plain", 503, None),
+            (1, "text/plain", 401, None),
+            (0, "application/grpc", 200, Some("14")),
+            (1, "application/grpc+proto", 200, Some("16")),
+        ] {
+            let request = Request::get("/").header(CONTENT_TYPE, media);
+            let request = request.body(Body::empty()).unwrap();
+            let answer = mount(Closed { places }).oneshot(request).await.unwrap();
+            let said = answer.headers().get("grpc-status");
+            let said = said.map(|code| code.to_str().unwrap());
+            assert_eq!(
+                (answer.status().as_u16(), said),
+                (status, code),
+                "{places} {media}"
+            );
+        }
+    }
+
+    #[cfg(feature = "logger")]
+    #[tokio::test]
+    async fn a_rejection_logs_the_address_the_service_reads() {
+        use std::io::{Read as _, Seek as _};
+
+        let log = Arc::new(tempfile::tempfile().unwrap());
+        let subscriber = tracing_subscriber::fmt().with_writer(Arc::clone(&log));
+        let guard = tracing::subscriber::set_default(subscriber.finish());
+        let request = Request::get("/").header("x-caller", "192.0.2.7");
+        let request = request.body(Body::empty()).unwrap();
+        let answer = mount(Closed { places: 1 }).oneshot(request).await.unwrap();
+        assert_eq!(answer.status(), StatusCode::UNAUTHORIZED);
+        drop(guard);
+        let mut text = String::new();
+        let mut file = &*log;
+        file.rewind().unwrap();
+        file.read_to_string(&mut text).unwrap();
+        assert!(
+            text.contains("192.0.2.7") && text.contains("closed_receive"),
+            "{text}"
+        );
+    }
+}

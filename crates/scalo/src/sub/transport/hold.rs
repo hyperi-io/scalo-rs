@@ -51,7 +51,10 @@ pub fn hold_budget(max_hold: Duration, sender_deadline: Option<Duration>) -> Dur
 /// and a unit of H, M, S, m, u or n.
 #[cfg(any(
     feature = "transport-grpc",
-    all(feature = "transport-otlp", feature = "http-server")
+    all(
+        any(feature = "transport-http", feature = "transport-otlp"),
+        feature = "http-server"
+    )
 ))]
 pub(crate) fn grpc_timeout(value: &str) -> Option<Duration> {
     let (digits, unit) = value.split_at_checked(value.len().checked_sub(1)?)?;

@@ -7,45 +7,31 @@
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, FromRequest as _, Request, State};
 use axum::response::{IntoResponse as _, Response};
 use axum::routing::post;
-use bytes::Bytes;
+use http::request::Parts;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use tokio::time::Instant;
 
 use super::super::OFF_WORKER_BYTES;
 use super::config::OtlpListenConfig;
 use super::decode::{OtlpDecodeError, OtlpExport, OtlpSignal, count_entries};
-use super::plain_size::{decoder_needs, named_size, takes_one_buffer};
 use super::tokens::Tokens;
-use super::wire::{
-    Protocol, Refusal, Taken, count_too_large, is_grpc, out_of_memory, read_body, reserve,
-    too_large,
-};
+use super::wire::{Protocol, Taken, is_grpc};
 use crate::compression::Codec;
+use crate::http_server::whole::reserve;
+use crate::http_server::{Asked, Refusal, Service, ServiceLimits, Whole, mount};
 use crate::tls::PeerCertificate;
 use crate::transport::error::TransportResult;
 use crate::transport::hold::hold_budget;
 use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget};
-use crate::transport::request_queue::{BodyDecoders, body_codec};
 use crate::transport::stored_count::CountHeaders;
-
-/// How many times its size a zstd body that names none is first taken to be. One
-/// that is larger is decompressed again, held to the most it may be.
-const EXPANSION: usize = 16;
-
-/// The codings a request's body may have, in `grpc-accept-encoding`'s form.
-pub(super) const CODINGS: &str = if cfg!(feature = "compression") {
-    "identity,gzip,zstd"
-} else {
-    "identity,gzip"
-};
 
 /// Who sent a request.
 ///
@@ -150,21 +136,22 @@ impl OtlpAnswer {
     /// Nothing was kept, and the sender is to send the request again, after
     /// `after` when there is one.
     pub fn busy(after: Option<Duration>) -> Self {
-        Self::new(Outcome::Refused(Refusal::Busy {
-            message: "the records are not stored: send them again".into(),
-            after,
+        let refusal = Refusal::busy("the records are not stored: send them again");
+        Self::new(Outcome::Refused(match after {
+            Some(after) => refusal.after(after),
+            None => refusal,
         }))
     }
 
     /// Nothing was kept, and a request with fewer records would do.
     pub fn too_large(message: impl Into<String>) -> Self {
         let message = format!("too large: {}", message.into());
-        Self::new(Outcome::Refused(Refusal::TooLarge(message)))
+        Self::new(Outcome::Refused(Refusal::too_large(message)))
     }
 
     /// Nothing was kept, and the same request can never be taken.
     pub fn refused(message: impl Into<String>) -> Self {
-        Self::new(Outcome::Refused(Refusal::Invalid(message.into())))
+        Self::new(Outcome::Refused(Refusal::invalid(message.into())))
     }
 
     /// Send `name` with the answer: a header, or gRPC metadata. One the protocol
@@ -214,19 +201,17 @@ impl<H> Clone for OtlpService<H> {
     }
 }
 
+/// A request's head, its export, that one's size and the memory it has.
+type Decoded = (Parts, OtlpExport, usize, InFlight);
+
 struct Inner<H> {
     handler: H,
     signals: Vec<OtlpSignal>,
     tokens: Option<Tokens>,
     count: Option<CountHeaders>,
-    budget: InFlightBudget,
-    decoders: BodyDecoders,
-    max_body_bytes: usize,
     max_entries: usize,
-    body_timeout: Option<Duration>,
     max_hold: Duration,
-    #[cfg(feature = "governor")]
-    pressure: Option<Arc<crate::governor::UnifiedPressure>>,
+    limits: ServiceLimits,
 }
 
 /// Builds an [`OtlpService`].
@@ -257,14 +242,14 @@ impl<H: OtlpHandler> OtlpServiceBuilder<H> {
     /// Reserve from `budget`, shared with whatever else reads bodies, in place
     /// of one of `max_in_flight_bytes`.
     pub fn budget(mut self, budget: InFlightBudget) -> Self {
-        self.inner.budget = budget;
+        self.inner.limits.budget = budget;
         self
     }
 
     /// Tell senders to try again while `pressure` holds intake.
     #[cfg(feature = "governor")]
     pub fn pressure(mut self, pressure: Arc<crate::governor::UnifiedPressure>) -> Self {
-        self.inner.pressure = Some(pressure);
+        self.inner.limits.pressure = Some(pressure);
         self
     }
 
@@ -300,6 +285,14 @@ impl<H: OtlpHandler> OtlpService<H> {
     ) -> TransportResult<OtlpServiceBuilder<H>> {
         config.validate()?;
         let reload = Duration::from_secs(config.reload_interval_secs);
+        let body_timeout = Duration::from_millis(config.body_timeout_ms);
+        let limits = ServiceLimits {
+            max_body_bytes: config.max_body_bytes,
+            body_timeout: Some(body_timeout).filter(|limit| !limit.is_zero()),
+            max_requests: None,
+            budget: InFlightBudget::new(config.max_in_flight_bytes)?,
+            ..ServiceLimits::default()
+        };
         let inner = Inner {
             handler,
             signals: vec![OtlpSignal::Logs, OtlpSignal::Metrics, OtlpSignal::Traces],
@@ -309,15 +302,9 @@ impl<H: OtlpHandler> OtlpService<H> {
                 .as_ref()
                 .map(|count| count.compile("OTLP"))
                 .transpose()?,
-            budget: InFlightBudget::new(config.max_in_flight_bytes)?,
-            decoders: BodyDecoders::new()?,
-            max_body_bytes: config.max_body_bytes,
             max_entries: config.max_entries,
-            body_timeout: (config.body_timeout_ms > 0)
-                .then(|| Duration::from_millis(config.body_timeout_ms)),
             max_hold: Duration::from_millis(config.max_hold_ms),
-            #[cfg(feature = "governor")]
-            pressure: None,
+            limits,
         };
         Ok(OtlpServiceBuilder { inner })
     }
@@ -326,6 +313,44 @@ impl<H: OtlpHandler> OtlpService<H> {
     /// `/v1/metrics` and `/v1/traces`. Serve them as they are, merge them into
     /// an app's router, or hand them to tonic as `Routes::from`.
     pub fn router(&self) -> Router {
+        mount(self.clone())
+    }
+}
+
+/// The id of the token a request came with.
+#[derive(Clone)]
+struct TokenId(Arc<str>);
+
+impl<H: OtlpHandler> Service for OtlpService<H> {
+    fn name(&self) -> &'static str {
+        "otlp"
+    }
+
+    fn limits(&self) -> ServiceLimits {
+        self.inner.limits.clone()
+    }
+
+    async fn sign_in(&self, head: &mut Parts) -> Result<(), Refusal> {
+        let Some(tokens) = &self.inner.tokens else {
+            return Ok(());
+        };
+        let id = tokens.check(&head.headers).await.map_err(|rejection| {
+            let needed = "a bearer token this receiver takes is needed";
+            Refusal::unauthenticated(rejection, needed)
+        })?;
+        head.extensions.insert(TokenId(id));
+        Ok(())
+    }
+
+    fn caller(&self, head: &Parts) -> Option<IpAddr> {
+        Some(peer_of(&head.extensions).addr?.ip())
+    }
+
+    fn refuse(&self, asked: &Asked, refusal: &Refusal) -> Response {
+        Protocol::of(asked).refused(refusal, HeaderMap::new())
+    }
+
+    fn routes(self: Arc<Self>) -> Router {
         let mut router = Router::new();
         for &signal in &self.inner.signals {
             let (grpc, http) = match signal {
@@ -350,19 +375,15 @@ impl<H: OtlpHandler> OtlpService<H> {
                 service.inner.answer(signal, Protocol::Grpc, request).await
             };
             let by_http = move |State(service): State<Self>, request: Request| async move {
-                match Protocol::of_http(request.headers()) {
-                    Some(protocol) => service.inner.answer(signal, protocol, request).await,
-                    None => Protocol::Http(super::decode::OtlpEncoding::Json).refused(
-                        &Refusal::Unsupported(
-                            "send application/x-protobuf or application/json".to_string(),
-                        ),
-                        HeaderMap::new(),
-                    ),
-                }
+                let Some(protocol) = Protocol::of_http(request.headers()) else {
+                    let taken = "send application/x-protobuf or application/json";
+                    return Refusal::unsupported(taken).into_response();
+                };
+                service.inner.answer(signal, protocol, request).await
             };
             router = router.route(grpc, post(by_grpc)).route(http, post(by_http));
         }
-        router.with_state(self.clone())
+        router.with_state(OtlpService::clone(&self))
     }
 }
 
@@ -379,7 +400,7 @@ impl<H: OtlpHandler> Inner<H> {
             .is_some_and(|count| request.headers().contains_key(&count.sent));
         let (records, mut answer) = match self.take(signal, protocol, request).await {
             Ok(taken) => taken,
-            Err(refusal) => (0, OtlpAnswer::new(Outcome::Refused(refusal))),
+            Err(refusal) => return refusal.into_response(),
         };
         match &answer.outcome {
             Outcome::Stored(taken) => {
@@ -394,6 +415,7 @@ impl<H: OtlpHandler> Inner<H> {
             Outcome::Queued => protocol.taken(signal, &Taken::default(), answer.headers),
             Outcome::Refused(refusal) => {
                 tracing::debug!(?signal, ?refusal, "OTLP request turned down");
+                refusal.count("otlp", None);
                 protocol.refused(refusal, answer.headers)
             }
         }
@@ -407,60 +429,25 @@ impl<H: OtlpHandler> Inner<H> {
         request: Request,
     ) -> Result<(usize, OtlpAnswer), Refusal> {
         let started = Instant::now();
-        let (mut parts, body) = request.into_parts();
-        let peer = peer_of(&mut parts.extensions);
-        let token_id = match &self.tokens {
-            None => None,
-            Some(tokens) => match tokens.check(&parts.headers).await {
-                Ok(id) => Some(id),
-                Err(rejection) => {
-                    let ip = peer.addr.map(|addr| addr.ip());
-                    crate::http_server::inbound::record_rejection("otlp_receive", rejection, ip);
-                    return Err(Refusal::Unauthenticated);
-                }
-            },
-        };
-        #[cfg(feature = "governor")]
-        if self.pressure.as_ref().is_some_and(|p| p.should_hold()) {
-            shed("pressure");
-            return Err(Refusal::Busy {
-                message: "the receiver is short of memory: send it again".into(),
-                after: Some(Duration::from_secs(1)),
-            });
-        }
-        let codec = body_codec(&parts.headers, &protocol.coding_header()).ok_or_else(|| {
-            Refusal::Unsupported(format!("the body's compression is none of {CODINGS}"))
-        })?;
-        let read = read_body(protocol, body, self.max_body_bytes, &self.budget);
-        let (body, in_flight) = match self.body_timeout {
-            None => read.await?,
-            Some(limit) => {
-                tokio::time::timeout(limit, read)
-                    .await
-                    .map_err(|_| Refusal::Busy {
-                        message: "the body took too long to arrive: send it again".into(),
-                        after: None,
-                    })??
-            }
-        };
-        let (body, codec) = protocol.message(body, codec)?;
-        let (export, bytes, in_flight) = self
-            .decode(signal, protocol, codec, body, in_flight)
-            .await?;
+        let mut whole = Whole::from_request(request, &()).await?;
+        (whole.body, whole.codec) = protocol.message(whole.body, whole.codec)?;
+        let (mut head, export, bytes, in_flight) = self.decode(signal, protocol, whole).await?;
+        let peer = peer_of(&head.extensions);
+        head.extensions.remove::<ConnectInfo<OtlpPeer>>();
+        head.extensions.remove::<OtlpPeer>();
+        let token_id = head.extensions.remove().map(|TokenId(id)| id);
 
         let records = export.len();
         // The sender's clock started with the request, ours once it was here.
         let arrived = Instant::now();
         let sender = (protocol == Protocol::Grpc)
-            .then(|| sender_deadline(&parts.headers))
+            .then(|| sender_deadline(&head.headers))
             .flatten()
             .map(|whole| whole.saturating_sub(arrived.duration_since(started)));
         let hold = hold_budget(self.max_hold, sender);
         if hold.is_zero() {
-            return Err(Refusal::Busy {
-                message: "the deadline passed as the request arrived: send it again".into(),
-                after: None,
-            });
+            let late = "the deadline passed as the request arrived: send it again";
+            return Err(Refusal::busy(late));
         }
         // A hold too long to add is a year, as for a held answer.
         let deadline = arrived
@@ -468,8 +455,8 @@ impl<H: OtlpHandler> Inner<H> {
             .unwrap_or_else(|| arrived + Duration::from_hours(8760));
         let request = OtlpRequest {
             export,
-            headers: parts.headers,
-            extensions: parts.extensions,
+            headers: head.headers,
+            extensions: head.extensions,
             peer,
             token_id,
             deadline,
@@ -482,52 +469,43 @@ impl<H: OtlpHandler> Inner<H> {
         Ok((records, answer))
     }
 
-    /// `body` decompressed, counted and decoded, with what it takes reserved
+    /// `whole` decompressed, counted and decoded, with what it takes reserved
     /// before each step.
     async fn decode(
         self: &Arc<Self>,
         signal: OtlpSignal,
         protocol: Protocol,
-        codec: Codec,
-        body: Bytes,
-        in_flight: InFlight,
-    ) -> Result<(OtlpExport, usize, InFlight), Refusal> {
-        if codec == Codec::None && body.len() < OFF_WORKER_BYTES {
-            return self.decode_now(signal, protocol, codec, in_flight, body);
+        whole: Whole,
+    ) -> Result<Decoded, Refusal> {
+        if whole.codec == Codec::None && whole.body.len() < OFF_WORKER_BYTES {
+            return self.decode_now(signal, protocol, whole);
         }
         let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            inner.decode_now(signal, protocol, codec, in_flight, body)
-        })
-        .await
-        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        tokio::task::spawn_blocking(move || inner.decode_now(signal, protocol, whole))
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
     }
 
     fn decode_now(
         &self,
         signal: OtlpSignal,
         protocol: Protocol,
-        codec: Codec,
-        // Goes after the body, which it is for.
-        mut in_flight: InFlight,
-        body: Bytes,
-    ) -> Result<(OtlpExport, usize, InFlight), Refusal> {
-        let message = if codec == Codec::None {
-            body
-        } else {
-            let sent = in_flight.bytes();
-            let plain = self.decompress(codec, &body, &mut in_flight)?;
-            drop(body);
-            in_flight.shrink_to(in_flight.bytes() - sent);
-            Bytes::from(plain)
-        };
+        mut whole: Whole,
+    ) -> Result<Decoded, Refusal> {
+        whole.unpack()?;
+        let Whole {
+            head,
+            // Goes after the body, which it is for.
+            mut in_flight,
+            body: message,
+            ..
+        } = whole;
         let encoding = protocol.encoding();
         let refused = |e: OtlpDecodeError| match e {
             OtlpDecodeError::TooManyEntries { .. } => {
-                count_too_large("entries");
-                Refusal::TooLarge(e.to_string())
+                Refusal::too_large(e.to_string()).reason("entries")
             }
-            OtlpDecodeError::Malformed(_) => Refusal::Invalid(e.to_string()),
+            OtlpDecodeError::Malformed(_) => Refusal::invalid(e.to_string()),
         };
         let counted =
             count_entries(signal, encoding, &message, self.max_entries).map_err(refused)?;
@@ -538,84 +516,22 @@ impl<H: OtlpHandler> Inner<H> {
         reserve(&mut in_flight, most, BytesKind::ToAllocate)?;
         let export = OtlpExport::decode_counted(signal, encoding, message).map_err(refused)?;
         in_flight.shrink_to(decoded);
-        Ok((export, bytes, in_flight))
+        Ok((head, export, bytes, in_flight))
     }
-
-    /// `body` decompressed, with the plain size reserved beside it.
-    fn decompress(
-        &self,
-        codec: Codec,
-        body: &[u8],
-        in_flight: &mut InFlight,
-    ) -> Result<Vec<u8>, Refusal> {
-        use std::io::ErrorKind;
-
-        let sent = in_flight.bytes();
-        let invalid = |e: std::io::Error| Refusal::Invalid(format!("the {codec} body: {e}"));
-        let decoder = decoder_needs(codec, body, self.max_body_bytes).map_err(invalid)?;
-        // What the budget could hold beside the body as sent. The text's old buffer,
-        // half of the new one, is there while it moves. One buffer never does.
-        let left = self.budget.max_bytes().saturating_sub(sent);
-        let fits = self.max_body_bytes.min(left);
-        let named = named_size(codec, body);
-        let whole = named
-            .filter(|&size| size <= fits && takes_one_buffer(codec, body, size))
-            .unwrap_or_default();
-        let most = fits.min(left / 3 * 2).max(whole);
-        // A size that lies costs a second try.
-        let guess = named
-            .unwrap_or_else(|| body.len().saturating_mul(EXPANSION))
-            .max(decoder.limit)
-            .clamp(OFF_WORKER_BYTES.min(most), most);
-        let limits = [guess, most];
-        let tries = if guess == most { 1 } else { 2 };
-        for &limit in limits.iter().take(tries) {
-            in_flight.shrink_to(sent);
-            // One that needs more than the budget gets all of it, alone. With none
-            // left, one byte is still asked for, and refused.
-            let needed = (decoder.bytes + limit + limit.div_ceil(2)).min(left.max(1));
-            reserve(in_flight, needed, BytesKind::ToAllocate)?;
-            match self.decoders.decode(codec, body, limit) {
-                Ok(plain) => {
-                    in_flight.shrink_to(sent + plain.capacity());
-                    return Ok(plain);
-                }
-                Err(e) if e.kind() == ErrorKind::FileTooLarge => {}
-                Err(e) if e.kind() == ErrorKind::OutOfMemory => return Err(out_of_memory()),
-                Err(e) => return Err(invalid(e)),
-            }
-        }
-        let reason = if most == self.max_body_bytes {
-            "body_bytes"
-        } else {
-            "in_flight_bytes"
-        };
-        let text = format!("over {most} bytes once decompressed");
-        Err(too_large(reason, &text))
-    }
-}
-
-/// Count a request told to try again before the app saw it.
-pub(super) fn shed(reason: &'static str) {
-    metrics::counter!(
-        "transport_backpressured_total",
-        "transport" => "otlp",
-        "reason" => reason
-    )
-    .increment(1);
 }
 
 /// Who sent the request, from what its server left in the extensions.
-fn peer_of(extensions: &mut http::Extensions) -> OtlpPeer {
-    if let Some(ConnectInfo(peer)) = extensions.remove::<ConnectInfo<OtlpPeer>>() {
-        return peer;
+fn peer_of(extensions: &http::Extensions) -> OtlpPeer {
+    let left = extensions.get::<ConnectInfo<OtlpPeer>>();
+    let left = left.map(|ConnectInfo(peer)| peer);
+    if let Some(peer) = left.or_else(|| extensions.get::<OtlpPeer>()) {
+        return peer.clone();
     }
-    extensions.remove::<OtlpPeer>().unwrap_or_else(|| OtlpPeer {
-        addr: extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|ConnectInfo(addr)| *addr),
+    let addr = extensions.get::<ConnectInfo<SocketAddr>>();
+    OtlpPeer {
+        addr: addr.map(|ConnectInfo(addr)| *addr),
         certificate: extensions.get::<Arc<PeerCertificate>>().cloned(),
-    })
+    }
 }
 
 /// The deadline a gRPC sender set in `grpc-timeout`.

@@ -87,7 +87,7 @@ use super::in_flight::{BytesKind, InFlight, InFlightBudget, NoRoom};
 #[cfg(feature = "http-server")]
 use super::pending::{Held, HoldSettings, Outcome, PendingRegistry};
 #[cfg(feature = "http-server")]
-use super::request_queue::{BodyDecoders, NotQueued, RequestInbox, RequestIntake, body_codec};
+use super::request_queue::{NotQueued, RequestInbox, RequestIntake};
 #[cfg(feature = "http-server")]
 use super::traits::RecvBatch;
 use super::traits::{CommitToken, RecvLimits, TransportBase, TransportReceiver, TransportSender};
@@ -892,7 +892,6 @@ impl HttpTransport {
                         in_flight: in_flight.clone(),
                         max_body_bytes: config.max_body_bytes,
                         split,
-                        decoders: Arc::new(BodyDecoders::new()?),
                         #[cfg(feature = "governor")]
                         pressure: pressure.clone(),
                     },
@@ -1208,8 +1207,6 @@ struct ReceiverState {
     max_body_bytes: usize,
     /// How a body splits into records, from `framing`.
     split: split::BodySplit,
-    /// Decoding contexts for a compressed request body, kept between requests.
-    decoders: Arc<BodyDecoders>,
     /// Optional pressure governor (`governor` feature). `None` by default
     /// -> the handler never consults it. When `Some`, the handler rejects with
     /// 503 while `UnifiedPressure::should_hold` holds -- pressure-driven
@@ -1221,7 +1218,6 @@ struct ReceiverState {
 /// `body` decoded, held to `limit` bytes, on the blocking pool.
 #[cfg(feature = "http-server")]
 async fn decode_body(
-    decoders: Arc<BodyDecoders>,
     codec: Codec,
     body: bytes::Bytes,
     mut in_flight: InFlight,
@@ -1229,7 +1225,7 @@ async fn decode_body(
 ) -> std::io::Result<(Vec<u8>, InFlight)> {
     // The job holds the reservation, because it runs on when the client goes.
     tokio::task::spawn_blocking(move || {
-        let mut decoded = decoders.decode(codec, &body, limit)?;
+        let mut decoded = crate::http_server::whole::decode(codec, &body, limit)?;
         drop(body);
         // The records wait in it, so it gives back the room it grew into.
         decoded.shrink_to_fit();
@@ -1343,7 +1339,10 @@ async fn ingest(
         return shed_503();
     }
 
-    let Some(codec) = body_codec(request.headers(), &axum::http::header::CONTENT_ENCODING) else {
+    let Some(codec) = crate::http_server::whole::body_codec(
+        request.headers(),
+        &axum::http::header::CONTENT_ENCODING,
+    ) else {
         return axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
     };
 
@@ -1431,8 +1430,7 @@ async fn ingest(
         if !in_flight.try_grow(most) {
             return budget_spent();
         }
-        let decoders = Arc::clone(&state.decoders);
-        let decoded = match decode_body(decoders, codec, body, in_flight, most).await {
+        let decoded = match decode_body(codec, body, in_flight, most).await {
             Ok((decoded, held)) => {
                 in_flight = held;
                 decoded
@@ -3841,10 +3839,7 @@ pub(in crate::transport) mod tests {
             .unwrap()
             .try_reserve(LIMIT)
             .unwrap();
-        let decoders = Arc::new(BodyDecoders::new().unwrap());
-        let (decoded, held) = decode_body(decoders, Codec::Gzip, body, held, LIMIT)
-            .await
-            .unwrap();
+        let (decoded, held) = decode_body(Codec::Gzip, body, held, LIMIT).await.unwrap();
         assert_eq!(decoded, text);
         assert_eq!(held.bytes(), text.len());
     }
@@ -3879,7 +3874,6 @@ pub(in crate::transport) mod tests {
             in_flight: InFlightBudget::new(1024).unwrap(),
             max_body_bytes: 1024,
             split: split::BodySplit::Single,
-            decoders: Arc::new(BodyDecoders::new().expect("decoders")),
             #[cfg(feature = "governor")]
             pressure: None,
         };

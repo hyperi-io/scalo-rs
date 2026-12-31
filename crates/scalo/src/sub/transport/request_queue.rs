@@ -6,11 +6,9 @@
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! What an HTTP-served receiver keeps between a request and `recv`: the
-//! decoders for its body, and a queue that takes a request's records whole or
-//! not at all.
+//! What an HTTP-served receiver keeps between a request and `recv`: a queue
+//! that takes a request's records whole or not at all.
 
-use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -18,85 +16,12 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
-#[cfg(feature = "compression")]
-use super::error::TransportError;
-use super::error::TransportResult;
 use super::finalizer::DeliveryStatus;
 use super::in_flight::InFlight;
 use super::inbox::{Inbox, Queued};
 use super::pending::{Held, PendingRegistry};
 use super::traits::CommitToken;
 use super::types::Message;
-use crate::compression::Codec;
-use crate::compression::limited::{buffer_for, read_limited};
-#[cfg(feature = "compression")]
-use crate::compression::{Compression, CompressorPool};
-
-/// What decodes a request's body: gzip always, zstd with the `compression`
-/// feature.
-pub(crate) struct BodyDecoders {
-    #[cfg(feature = "compression")]
-    zstd: CompressorPool,
-}
-
-impl BodyDecoders {
-    #[cfg_attr(
-        not(feature = "compression"),
-        allow(clippy::unnecessary_wraps, reason = "gzip needs nothing kept")
-    )]
-    pub(crate) fn new() -> TransportResult<Self> {
-        Ok(Self {
-            #[cfg(feature = "compression")]
-            zstd: CompressorPool::new(Compression::new(Codec::Zstd))
-                .map_err(|e| TransportError::Config(e.to_string()))?,
-        })
-    }
-
-    /// `body` decoded, held to `limit` bytes. Its buffer can be larger than the
-    /// text, though never by more than a byte over `limit`. Call it on the
-    /// blocking pool.
-    #[cfg_attr(
-        not(feature = "compression"),
-        allow(clippy::unused_self, reason = "gzip needs nothing kept")
-    )]
-    pub(crate) fn decode(&self, codec: Codec, body: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-        let mut decoded = Vec::new();
-        match codec {
-            Codec::Gzip => {
-                // A gzip body ends with its size, and a false one costs copies.
-                let named = body.last_chunk().map_or(0, |size| {
-                    usize::try_from(u32::from_le_bytes(*size)).unwrap_or(limit)
-                });
-                decoded.try_reserve_exact(buffer_for(named, limit))?;
-                let gzip = flate2::read::MultiGzDecoder::new(body);
-                read_limited(gzip, &mut decoded, limit)?;
-            }
-            #[cfg(feature = "compression")]
-            Codec::Zstd => self.zstd.decompress_into(body, &mut decoded, limit)?,
-            other => return Err(io::Error::other(format!("no decoder for {other}"))),
-        }
-        Ok(decoded)
-    }
-}
-
-/// The codec that the header `name` gives a request's body: none when absent
-/// or `identity`, gzip, or zstd with the `compression` feature. `None` for
-/// anything else, a list of codings included.
-pub(crate) fn body_codec(headers: &http::HeaderMap, name: &http::HeaderName) -> Option<Codec> {
-    let mut values = headers.get_all(name).iter();
-    let Some(value) = values.next() else {
-        return Some(Codec::None);
-    };
-    if values.next().is_some() {
-        return None;
-    }
-    match value.to_str().ok()?.trim().to_ascii_lowercase().as_str() {
-        "" | "identity" => Some(Codec::None),
-        "gzip" | "x-gzip" => Some(Codec::Gzip),
-        "zstd" if cfg!(feature = "compression") => Some(Codec::Zstd),
-        _ => None,
-    }
-}
 
 /// Why a request was not queued. Each is answered for a retry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

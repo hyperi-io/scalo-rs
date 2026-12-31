@@ -22,7 +22,7 @@ use tokio::net::TcpListener;
 #[cfg(not(feature = "shutdown"))]
 use tokio::signal;
 use tokio::sync::watch;
-use tower::limit::ConcurrencyLimitLayer;
+use tower::limit::GlobalConcurrencyLimitLayer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
@@ -36,6 +36,8 @@ pub struct HttpServer {
     #[cfg(feature = "tls")]
     tls: Option<ServerTls>,
     connections: Connections,
+    /// The services, each with its own checks.
+    services: Router,
     /// The server's health check, removed once the server and its serve
     /// future are gone.
     #[cfg(feature = "health")]
@@ -67,6 +69,7 @@ impl HttpServer {
             #[cfg(feature = "tls")]
             tls: None,
             connections,
+            services: Router::new(),
             #[cfg(feature = "health")]
             health,
         }
@@ -98,6 +101,21 @@ impl HttpServer {
     #[must_use]
     pub fn connections(mut self, change: impl FnOnce(&mut Connections)) -> Self {
         change(&mut self.connections);
+        self
+    }
+
+    /// Serve `service` beside the app's router and the other services.
+    ///
+    /// It has the limits it names. The body cap, the request timeout and the cap on
+    /// requests at once in the config are for the app's router alone.
+    #[cfg(any(
+        feature = "transport-http",
+        feature = "transport-otlp",
+        feature = "transport-grpc"
+    ))]
+    #[must_use]
+    pub fn service(mut self, service: impl super::Service) -> Self {
+        self.services = self.services.merge(super::mount(service));
         self
     }
 
@@ -266,7 +284,7 @@ impl HttpServer {
             router = router.layer(RequestBodyLimitLayer::new(self.config.max_body_bytes));
         }
 
-        router
+        let router = router
             .layer(TraceLayer::new_for_http())
             .layer(TimeoutLayer::with_status_code(
                 StatusCode::REQUEST_TIMEOUT,
@@ -274,7 +292,10 @@ impl HttpServer {
             ))
             // Cap in-flight requests. Queue fills under load;
             // upstream should see backpressure via send-timeout.
-            .layer(ConcurrencyLimitLayer::new(self.config.max_connections))
+            .layer(GlobalConcurrencyLimitLayer::new(
+                self.config.max_connections,
+            ));
+        self.services.clone().merge(router)
     }
 }
 
@@ -491,6 +512,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::Request;
+    use tokio::sync::Notify;
     use tower::ServiceExt;
 
     #[cfg(feature = "tls")]
@@ -547,6 +569,38 @@ mod tests {
         let under = app.oneshot(post_ingest(16)).await.unwrap();
         assert_eq!(under.status(), StatusCode::OK);
         assert!(ran.load(Ordering::SeqCst));
+    }
+
+    /// `max_connections` requests at once over all the routes, not over each.
+    #[tokio::test]
+    async fn the_routes_share_one_limit_on_requests_at_once() {
+        let (entered, leave) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (inside, let_go) = (Arc::clone(&entered), Arc::clone(&leave));
+        let held = move || async move {
+            inside.notify_one();
+            let_go.notified().await;
+        };
+        let server = HttpServer::new(HttpServerConfig {
+            max_connections: 1,
+            ..HttpServerConfig::default()
+        });
+        let routes = Router::new()
+            .route("/held", get(held))
+            .route("/other", get(|| async {}));
+        let app = server.build_router(routes);
+        let ask = |path| {
+            let request = Request::get(path).body(Body::empty()).unwrap();
+            tokio::spawn(app.clone().oneshot(request))
+        };
+        let held = ask("/held");
+        entered.notified().await;
+        let mut other = ask("/other");
+        let early = tokio::time::timeout(Duration::from_millis(100), &mut other).await;
+        assert!(early.is_err(), "a second request ran beside the first");
+        leave.notify_one();
+        for answer in [held, other] {
+            assert_eq!(answer.await.unwrap().unwrap().status(), StatusCode::OK);
+        }
     }
 
     #[tokio::test]

@@ -230,11 +230,11 @@ transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch
 transport-kafka-test-support = ["transport-kafka", "deployment-test-support", "dep:tempfile", "tokio/process"]
 # Shaped senders and delivery approaches for tests and benches: src/sub/transport/test_support/mod.rs
 transport-test-support = ["transport", "memory", "tokio", "dep:futures-util"]
-transport-grpc = ["transport", "transport-proxy", "dep:tonic", "tonic/default", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tonic-prost-build", "dep:prost-build", "dep:tokio-stream", "dep:hyper-util", "tls", "tonic/gzip"]
+transport-grpc = ["transport", "transport-proxy", "dep:tonic", "tonic/default", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tonic-prost-build", "dep:prost-build", "dep:tokio-stream", "dep:hyper-util", "tls", "tonic/gzip", "dep:flate2", "dep:http-body-util"]
 transport-grpc-vector-compat = ["transport-grpc"]
 transport-file = ["transport", "io"]
 transport-pipe = ["transport"]
-transport-http = ["transport", "transport-proxy", "http", "tls", "compression"]
+transport-http = ["transport", "transport-proxy", "http", "tls", "compression", "dep:http-body-util"]
 # RFC 5424 and 3164 over TCP, TLS, UDP and RELP: docs/transport/syslog.md
 transport-syslog = ["transport", "transport-proxy", "tls", "dep:jiff", "sysinfo", "dep:socket2", "tokio-util", "concurrency", "dep:quinn-udp", "grippo/field"]
 # OTLP log records and metrics over gRPC or HTTP/protobuf, with no protoc to build: docs/transport/otlp.md

@@ -15,7 +15,6 @@
 
 mod config;
 mod decode;
-mod plain_size;
 mod receiver;
 mod records;
 mod service;
