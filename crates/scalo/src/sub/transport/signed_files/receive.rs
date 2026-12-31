@@ -214,7 +214,8 @@ impl SignedFileReceiver {
     /// # Errors
     ///
     /// `TransportError::Config` for a setting out of range, a key that can't be
-    /// read, or a `state_path` another reader has or that can't be read.
+    /// read, a `state_path` another reader has or that can't be read, or with
+    /// `delete_finished` a `path` nothing can be deleted from.
     pub async fn open(config: &SignedFilesListenConfig) -> TransportResult<Self> {
         Self::open_with(config, AcknowledgementsConfig::default()).await
     }

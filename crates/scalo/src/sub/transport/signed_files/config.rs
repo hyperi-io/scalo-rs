@@ -177,7 +177,8 @@ impl SignedFilesConfig {
 #[serde(default)]
 #[non_exhaustive]
 pub struct SignedFilesListenConfig {
-    /// The folder files arrive in. Nothing is written there. Required.
+    /// The folder files arrive in. Nothing is written there, and files go from it
+    /// only with `delete_finished`. Required.
     pub path: PathBuf,
     /// A directory of the reader's own, on a volume that outlives the pod. It
     /// holds what has been read, and a copy of each file being read. Required.

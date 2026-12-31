@@ -98,7 +98,7 @@ Each record arrives as it was sent, key, headers and timestamp included. The rea
 
 ## Deleting what was read
 
-- With `delete_finished` the reader deletes a finished file, its data and then its manifest. It reads the manifest again first, so other content under a finished number is read, not deleted. A manifest whose data isn't all there waits `settle_ms` for it. Signed lists, files no site signed and any other name stay.
+- With `delete_finished` the reader deletes a finished file, its data and then its manifest. It reads both again first, so other content under a finished number is read, not deleted. Data that's missing, or isn't what the manifest signed, has `settle_ms` to come right before the file goes. Signed lists, files no site signed and any other name stay.
 - Only one reader may use a folder with `delete_finished` on. A copy job that sends a file again has it deleted again, not read again.
 - A folder the reader can't write to fails the start with `delete_finished` on. A delete that fails later is tried again up to 10 minutes apart, and the receiver is unhealthy until it works. Reading carries on.
 

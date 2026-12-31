@@ -5,6 +5,7 @@ counter file_reader_rotated_missing_total
 counter pipeline_dead_letters_dropped_total reason=<super::ack::TOO_LARGE>
 counter self_regulation_kafka_gate_errors_total op=<op>
 counter signed_files_conflicts_total site=<site.to_owned()>
+counter signed_files_deleted_total site=<name.site.clone()>
 counter signed_files_dropped_early_total
 counter signed_files_read_total site=<origin.0.clone()>
 counter signed_files_rejected_total reason=<state.as_str()>

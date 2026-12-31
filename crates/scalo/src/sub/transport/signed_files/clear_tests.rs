@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use super::clear::Leaving;
 use super::format::{Name, Part};
 use super::outbox::names;
+use super::outbox::steps::stop_after;
 use super::read_tests::{
     LONG, Link, NONE, change, drain, finish, look, numbers, payloads, used_again,
 };
@@ -49,7 +50,7 @@ fn refuse_deletes(link: &Link, on: bool) -> bool {
     fs::set_permissions(&folder, mode).unwrap();
     let probe = folder.join("probe");
     fs::write(&probe, "")
-        .map(|()| fs::remove_file(&probe))
+        .and_then(|()| fs::remove_file(&probe))
         .is_err()
 }
 
@@ -69,7 +70,7 @@ fn a_finished_file_is_deleted_and_nothing_else() {
         link.copy("a", |name| name.number != 2 || name.part != Part::Manifest);
         link.copy("b", |name| name.part == Part::Data);
         change(&link.arrived("a", 3, Part::Manifest), |bytes| {
-            bytes[40] ^= 1
+            bytes[40] ^= 1;
         });
         let folder = link.path("in");
         fs::write(folder.join("notes.txt"), "keep").unwrap();
@@ -167,22 +168,138 @@ fn a_file_replaced_since_it_was_read_stays() {
     let folder = link.path("in");
     let manifest = link.arrived("a", 1, Part::Manifest);
     let name = Name::parse(manifest.file_name().unwrap().to_str().unwrap()).unwrap();
-    let bytes = fs::metadata(link.arrived("a", 1, Part::Data))
-        .unwrap()
-        .len();
+    let signed = link.manifest("a", 1);
     for part in [Part::Data, Part::Manifest] {
         let read = stamp(&folder, &name);
         link.copy("a", |name| name.part == part);
         let mut leaving = Leaving::default();
         assert!(
-            !leaving.clear(&folder, &name, bytes, read, NONE),
+            !leaving.clear(&folder, &name, &signed, read, NONE),
             "{part:?}"
         );
         assert_eq!(here(&link).len(), 2, "{part:?}");
     }
     let read = stamp(&folder, &name);
-    assert!(Leaving::default().clear(&folder, &name, bytes, read, NONE));
+    assert!(Leaving::default().clear(&folder, &name, &signed, read, NONE));
     assert_eq!(here(&link), []);
+}
+
+/// New data under a finished number has `settle_ms` for the manifest that signs it,
+/// though it's as long as the old.
+#[test]
+fn new_data_waits_for_its_manifest() {
+    let (link, reader) = used_again(true);
+    drop(reader);
+    link.copy("a", |name| name.number == 2);
+    let data = link.arrived("a", 2, Part::Data);
+    let old = fs::read(&data).unwrap();
+    link.copy("old", |name| name.number == 2 && name.part == Part::Data);
+    let new = fs::read(&data).unwrap();
+    assert!(new != old && new.len() == old.len());
+
+    let mut reader = deleting(&link, LONG);
+    for _ in 0..3 {
+        assert!(look(&mut reader).is_empty());
+    }
+    assert_eq!(here(&link), [(2, false), (2, true)]);
+    assert!(!reader.has_undeleted());
+    link.copy("old", |name| name.number == 2);
+    let mut given = look(&mut reader);
+    assert_eq!(numbers(&given), [2]);
+    assert_eq!(payloads(given.remove(0)), ["z0", "z1", "z2"]);
+    drop(reader);
+
+    // Its manifest never came.
+    link.copy("a", |name| name.number == 2 && name.part == Part::Manifest);
+    look(&mut deleting(&link, NONE));
+    assert_eq!(here(&link), []);
+}
+
+/// One reader deletes a manifest whose data never came, once its time is up.
+#[test]
+fn a_wait_ends() {
+    let link = Link::new(&["a"]);
+    link.sender("a").put(&block("x")).unwrap();
+    link.copy("a", |_| true);
+    drain(&mut link.reader(LONG));
+    fs::remove_file(link.arrived("a", 1, Part::Data)).unwrap();
+    let mut reader = deleting(&link, Duration::from_millis(300));
+    look(&mut reader);
+    assert_eq!(here(&link), [(1, true)]);
+    let start = Instant::now();
+    while !here(&link).is_empty() && start.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+        look(&mut reader);
+    }
+    assert_eq!(here(&link), []);
+    assert!(start.elapsed() > Duration::from_millis(100));
+}
+
+/// A delete cut off between the two leaves the manifest, which goes later. Each
+/// failure waits longer, whatever `settle_ms` says.
+#[test]
+fn the_data_goes_first_and_each_failure_waits_longer() {
+    let link = Link::new(&["a"]);
+    link.sender("a").put(&block("x")).unwrap();
+    link.copy("a", |_| true);
+    drain(&mut link.reader(LONG));
+    let mut reader = deleting(&link, NONE);
+    stop_after(Some(0));
+    look(&mut reader);
+    assert_eq!(here(&link), [(1, true)]);
+    for _ in 0..3 {
+        look(&mut reader);
+        assert_eq!(here(&link), [(1, true)], "not before its wait is over");
+    }
+    assert!(reader.has_undeleted());
+
+    let folder = link.path("in");
+    let manifest = link.arrived("a", 1, Part::Manifest);
+    let name = Name::parse(manifest.file_name().unwrap().to_str().unwrap()).unwrap();
+    let (signed, read) = (link.manifest("a", 1), stamp(&folder, &name));
+    let mut leaving = Leaving::default();
+    let wait = |leaving: &Leaving| {
+        let from = Instant::now();
+        let is_waiting = |secs: &u64| {
+            let at = from + Duration::from_secs(*secs);
+            leaving.waits(1, at, || read).unwrap()
+        };
+        (0..700).take_while(is_waiting).count()
+    };
+    let mut waits = Vec::new();
+    for _ in 0..5 {
+        stop_after(Some(0));
+        assert!(!leaving.clear(&folder, &name, &signed, read, NONE));
+        waits.push(wait(&leaving));
+    }
+    assert!(waits[4] > 3 * waits[1].max(1), "{waits:?}");
+    // Its data went, so it isn't waited for.
+    assert!(leaving.clear(&folder, &name, &signed, read, LONG));
+    assert!(!leaving.has_failed());
+    assert_eq!(here(&link), []);
+}
+
+/// A manifest nobody signed takes no finished file with it, and one that failed
+/// before is forgotten once it's replaced.
+#[test]
+fn a_replaced_manifest_is_not_the_one_that_failed() {
+    let link = Link::new(&["a"]);
+    link.sender("a").put(&block("x")).unwrap();
+    link.copy("a", |_| true);
+    drain(&mut link.reader(LONG));
+    let mut reader = deleting(&link, LONG);
+    stop_after(Some(0));
+    look(&mut reader);
+    assert!(reader.has_undeleted());
+    link.copy("a", |name| name.part == Part::Data);
+    change(&link.arrived("a", 1, Part::Manifest), |bytes| {
+        bytes[40] ^= 1;
+    });
+    for _ in 0..3 {
+        look(&mut reader);
+    }
+    assert_eq!(here(&link), [(1, false), (1, true)]);
+    assert!(!reader.has_undeleted());
 }
 
 /// What has the name of a data file and is a link isn't deleted, nor its manifest.

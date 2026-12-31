@@ -97,15 +97,20 @@ impl Link {
         self.path("in").join(name.unwrap().to_string())
     }
 
+    /// What a site signed of a file in the folder.
+    pub(super) fn manifest(&self, site: &'static str, number: u64) -> Manifest {
+        let keys = SiteKeys::from_pem([(site, self.sites[site].1.as_bytes())]).unwrap();
+        let path = self.arrived(site, number, Part::Manifest);
+        let name = Name::parse(path.file_name().unwrap().to_str().unwrap()).unwrap();
+        Manifest::open(&name, &fs::read(&path).unwrap(), &keys).unwrap()
+    }
+
     /// Change what a site signed of its first file.
     fn sign_again(&self, site: &'static str, change: impl FnOnce(&mut Manifest)) {
-        let (private, public) = &self.sites[site];
-        let keys = SiteKeys::from_pem([(site, public.as_bytes())]).unwrap();
-        let path = self.arrived(site, 1, Part::Manifest);
-        let name = Name::parse(path.file_name().unwrap().to_str().unwrap()).unwrap();
-        let mut manifest = Manifest::open(&name, &fs::read(&path).unwrap(), &keys).unwrap();
+        let mut manifest = self.manifest(site, 1);
         change(&mut manifest);
-        let key = SigningKey::from_pem(private.as_bytes()).unwrap();
+        let key = SigningKey::from_pem(self.sites[site].0.as_bytes()).unwrap();
+        let path = self.arrived(site, 1, Part::Manifest);
         fs::write(&path, manifest.seal(&key).unwrap()).unwrap();
     }
 

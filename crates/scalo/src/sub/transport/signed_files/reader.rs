@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Seek as _, Write as _};
+use std::io::{self, BufRead as _, BufReader, ErrorKind, Read, Seek as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -269,6 +269,13 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn open(settings: Settings, keys: SiteKeys) -> TransportResult<Self> {
+        if settings.delete_finished {
+            check_deletes(&settings.folder).map_err(|e| {
+                let folder = settings.folder.display();
+                let why = format!("delete_finished: files can't be deleted from {folder}: {e}");
+                TransportError::Config(format!("signed_files.listen.{why}"))
+            })?;
+        }
         let state = settings.state_path.clone();
         let fail = |what: String| {
             TransportError::Config(format!("signed files: {}: {what}", state.display()))
@@ -278,13 +285,6 @@ impl Reader {
         sync_to_root(&state, sync_dir).map_err(disk)?;
         let lock = lock_dir(&state).map_err(disk)?;
         let lock = lock.ok_or_else(|| fail("another reader has this directory".into()))?;
-        if settings.delete_finished {
-            check_deletes(&settings.folder).map_err(|e| {
-                let folder = settings.folder.display();
-                let why = format!("delete_finished: files can't be deleted from {folder}: {e}");
-                TransportError::Config(format!("signed_files.listen.{why}"))
-            })?;
-        }
         let mut starts = BTreeMap::new();
         for entry in fs::read_dir(&state).map_err(disk)? {
             let name = entry.map_err(disk)?.file_name();
@@ -368,7 +368,8 @@ impl Reader {
             if trouble.is_some_and(|trouble| trouble.state == SignedFileState::NoRoom) {
                 short.insert((origin.clone(), name.number));
             }
-            if file.0 && start.leaving.has(name.number) {
+            let waits = (start.leaving).waits(name.number, now, || stamp(folder, &name));
+            if file.0 && waits.is_some() {
                 left.entry(origin.clone()).or_default().insert(name.number);
             }
             if start.wants(folder, &name, now) {
@@ -548,7 +549,7 @@ impl Reader {
                 start.seen = start.seen.max(Some((true, number)));
                 start.trouble.remove(&(true, number));
                 if self.settings.delete_finished {
-                    self.clear(name, origin, manifest.bytes, stamp);
+                    self.clear(name, origin, &manifest, stamp);
                 }
                 return Ok(None);
             }
@@ -591,10 +592,10 @@ impl Reader {
     }
 
     /// Delete a finished file whose manifest was just read, as it was at `read`.
-    fn clear(&mut self, name: &Name, origin: &Origin, bytes: u64, read: Stamp) {
+    fn clear(&mut self, name: &Name, origin: &Origin, manifest: &Manifest, read: Stamp) {
         let Settings { folder, settle, .. } = &self.settings;
         if let Some(start) = self.starts.get_mut(origin)
-            && start.leaving.clear(folder, name, bytes, read, *settle)
+            && start.leaving.clear(folder, name, manifest, read, *settle)
         {
             start.compared.remove(&name.number);
         }
@@ -754,22 +755,9 @@ impl Reader {
         super::outbox::steps::room(&self.settings.state_path, manifest.bytes).map_err(unwritten)?;
         hold_space(&ours, manifest.bytes).map_err(unwritten)?;
         // One byte more shows a file that grows while it is read.
-        let mut from = from.take(manifest.bytes + 1);
-        let mut sha = Sha384::new();
-        let mut copied = 0;
-        let mut buffer = vec![0; 256 * 1024];
-        loop {
-            let read = match from.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => read,
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(unread(e)),
-            };
-            sha.update(&buffer[..read]);
-            ours.write_all(&buffer[..read]).map_err(unwritten)?;
-            copied += read as u64;
-        }
-        if copied != manifest.bytes || Hash(sha.finalize().into()) != manifest.sha384 {
+        let from = from.take(manifest.bytes + 1);
+        let copied = hash(from, unread, |part| ours.write_all(part).map_err(unwritten))?;
+        if copied != (manifest.bytes, manifest.sha384) {
             return Err(damaged("the data is not what the site signed"));
         }
         let invalid = |e: io::Error| match e.raw_os_error() {
@@ -933,9 +921,12 @@ impl Start {
         let is_manifest = name.part == Part::Manifest;
         let is_done = if is_manifest {
             self.in_hand.contains(&name.number)
-                || (self.compared.get(&name.number))
-                    .is_some_and(|compared| *compared == stamp(folder, name))
-                    && !self.leaving.is_due(name.number, now)
+                || (self.leaving.waits(name.number, now, || stamp(folder, name))).unwrap_or_else(
+                    || {
+                        let compared = self.compared.get(&name.number);
+                        compared.is_some_and(|compared| *compared == stamp(folder, name))
+                    },
+                )
         } else {
             let heard = self.ledger.list();
             heard.is_some_and(|heard| heard.count >= name.number)
@@ -1117,6 +1108,35 @@ fn open_file(folder: &Path, name: &Name) -> io::Result<File> {
         return Err(io::Error::new(ErrorKind::InvalidData, "not a regular file"));
     }
     Ok(file)
+}
+
+/// How many bytes `from` has and their hash, each part given to `each` as it's read.
+fn hash<E>(
+    mut from: impl Read,
+    unread: impl Fn(io::Error) -> E,
+    mut each: impl FnMut(&[u8]) -> Result<(), E>,
+) -> Result<(u64, Hash), E> {
+    let mut sha = Sha384::new();
+    let mut bytes = 0;
+    let mut buffer = vec![0; 256 * 1024];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(unread(e)),
+        };
+        sha.update(&buffer[..read]);
+        each(&buffer[..read])?;
+        bytes += read as u64;
+    }
+    Ok((bytes, Hash(sha.finalize().into())))
+}
+
+/// Whether the file `data` is what `manifest` signed.
+pub(super) fn is_signed(folder: &Path, data: &Name, manifest: &Manifest) -> io::Result<bool> {
+    let from = open_file(folder, data)?.take(manifest.bytes + 1);
+    Ok(hash(from, |e| e, |_| Ok(()))? == (manifest.bytes, manifest.sha384))
 }
 
 /// The size, time and inode of `name`, and of a manifest's data.
