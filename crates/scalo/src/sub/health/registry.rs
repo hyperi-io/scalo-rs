@@ -20,7 +20,7 @@
 //!   (degraded is acceptable for readiness), bar those in `health.report_only`
 //! - Empty registry is considered healthy (vacuously true)
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -63,7 +63,8 @@ struct HealthEntry {
 struct Failing {
     /// Which read it was. Two can overlap, and the later one stands.
     read: u64,
-    names: BTreeSet<String>,
+    /// The failing entries by id, since two can share a name.
+    names: BTreeMap<u64, String>,
 }
 
 /// Source of [`Failing::read`].
@@ -245,13 +246,13 @@ impl HealthRegistry {
             .report_only
             .lock()
             .map_or_default(|names| names.clone());
-        let components = Self::components();
-        let names: BTreeSet<String> = components
+        let components = Self::statuses();
+        let names: BTreeMap<u64, String> = components
             .iter()
-            .filter(|(name, status)| {
+            .filter(|(_, name, status)| {
                 *status == HealthStatus::Unhealthy && !report_only.contains(name)
             })
-            .map(|(name, _)| name.clone())
+            .map(|(id, name, _)| (*id, name.clone()))
             .collect();
         let is_ready = names.is_empty();
         Self::log_changes(&components, Failing { read, names });
@@ -259,7 +260,7 @@ impl HealthRegistry {
     }
 
     /// Log what changed since readiness was last read, with no lock held.
-    fn log_changes(components: &[(String, HealthStatus)], now: Failing) {
+    fn log_changes(components: &[(u64, String, HealthStatus)], now: Failing) {
         let Ok(mut last) = Self::global().failing.lock() else {
             return;
         };
@@ -273,14 +274,12 @@ impl HealthRegistry {
         let failing = now.names.clone();
         let before = std::mem::replace(&mut last.names, now.names);
         drop(last);
-        for component in failing.difference(&before) {
-            tracing::warn!(component = %component, "not ready: a component is unhealthy");
-        }
-        for component in before.difference(&failing) {
+        for (id, component, status) in components {
+            if failing.contains_key(id) && !before.contains_key(id) {
+                tracing::warn!(component = %component, "not ready: a component is unhealthy");
+            }
             // One that left the registry, or fails for the report alone, didn't recover.
-            let mut statuses = components.iter().filter(|(name, _)| name == component);
-            let is_down = |(_, status): &(String, HealthStatus)| *status == HealthStatus::Unhealthy;
-            if statuses.clone().next().is_some() && !statuses.any(is_down) {
+            if before.contains_key(id) && *status != HealthStatus::Unhealthy {
                 tracing::info!(component = %component, "a component that failed readiness is back");
             }
         }
@@ -307,21 +306,26 @@ impl HealthRegistry {
     /// status. Useful for detailed health endpoints.
     #[must_use]
     pub fn components() -> Vec<(String, HealthStatus)> {
-        // Snapshot (name, check) pairs under the lock. Run checks after
+        let statuses = Self::statuses().into_iter();
+        statuses.map(|(_, name, status)| (name, status)).collect()
+    }
+
+    fn statuses() -> Vec<(u64, String, HealthStatus)> {
+        // Snapshot the entries under the lock. Run checks after
         // releasing it. See `snapshot_checks` for the reentrancy rationale.
-        let snapshot: Vec<(String, HealthCheck)> = {
+        let snapshot: Vec<(u64, String, HealthCheck)> = {
             let registry = Self::global();
             let Ok(components) = registry.components.lock() else {
                 return Vec::new();
             };
             components
                 .iter()
-                .map(|c| (c.name.clone(), Arc::clone(&c.check)))
+                .map(|c| (c.id, c.name.clone(), Arc::clone(&c.check)))
                 .collect()
         };
         snapshot
             .into_iter()
-            .map(|(name, check)| (name, check()))
+            .map(|(id, name, check)| (id, name, check()))
             .collect()
     }
 
@@ -529,6 +533,8 @@ mod tests {
         });
         HealthRegistry::register("mirror", || HealthStatus::Unhealthy);
         HealthRegistry::set_report_only(["mirror"]);
+        // The one that fails shares its name with one that never does.
+        HealthRegistry::register("queue", || HealthStatus::Healthy);
         let queue = HealthRegistry::register_scoped("queue", || HealthStatus::Unhealthy);
         let read = |is_ready: bool| {
             for _ in 0..3 {

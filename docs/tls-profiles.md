@@ -40,11 +40,11 @@ SecP384r1MLKEM1024 is rustls's own, laid out as RFC 10024 says: codepoint 0x11ED
 
 The Go releases that agree each group are in [tls-profiles-peers.md](tls-profiles-peers.md#go-peers).
 
-A client sends a key share for its first post-quantum group and one for its first classical group, or for the group it last agreed with that server. A server takes the group rustls ranks highest of those both have, and asks for its share in one more round trip when the client didn't send it. Two `cnsa2` ends agree ML-KEM-1024 on TLS 1.3 and AES-256-GCM. `cnsa2-strict` agrees only with a peer that has ML-KEM-1024, and its client only with a server on an ML-DSA-87 chain. Its server asks for no client certificate until `client_auth` does. `crates/scalo/src/sub/tls/matrix_tests.rs` runs each pair through scalo's builder on both sides, and each exception axis against a peer that needs it.
+A client sends one key share, for its first group or the group it last agreed with that server. A server takes the group rustls ranks highest of those both have, and asks for its share in one more round trip when the client didn't send it. Two `cnsa2` ends agree ML-KEM-1024 on TLS 1.3 and AES-256-GCM. `cnsa2-strict` agrees only with a peer that has ML-KEM-1024, and its client only with a server on an ML-DSA-87 chain. Its server asks for no client certificate until `client_auth` does. `crates/scalo/src/sub/tls/matrix_tests.rs` runs each pair through scalo's builder on both sides, and each exception axis against a peer that needs it.
 
 ## TLS 1.2 and the key share
 
-A TLS 1.2 handshake logs a warning at most once an hour for each side and profile, and `tls_tls12_handshakes_total{role, profile}` counts every one, on clients and servers. `public-web` allows one, and the other profiles only under an exception that adds TLS 1.2, such as `versions: tls12`. A client that meets a TLS 1.2-only peer without it fails with:
+A TLS 1.2 handshake logs a warning at most once an hour for each side and profile, and `tls_tls12_handshakes_total{role, profile}` counts every one on servers and every full one on clients. `public-web` allows one, and `cnsa2` only under an exception that adds TLS 1.2, such as `versions: tls12`. A client that meets a TLS 1.2-only peer without it fails with:
 
 ```text
 the peer has no TLS 1.3, which profile cnsa2 needs: add `versions: tls12` in this connection's TLS exception

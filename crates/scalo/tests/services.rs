@@ -18,8 +18,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::hmac;
+use bytes::Bytes;
 use http::StatusCode;
 use http::request::Parts;
+use http_body_util::StreamBody;
+use hyper::body::Frame;
 use scalo::http_server::inbound::{BearerTokens, SignedRequest};
 use scalo::http_server::{
     Asked, HttpServer, HttpServerConfig, IntoResponse as _, Json, Refusal, Response, Router,
@@ -57,6 +60,7 @@ impl Service for Hook {
     fn limits(&self) -> ServiceLimits {
         let mut limits = ServiceLimits::default();
         limits.max_body_bytes = MOST;
+        limits.max_requests = Some(1);
         limits.timeout = Some(Duration::from_millis(500));
         limits
     }
@@ -173,6 +177,8 @@ async fn a_webhook_checks_the_body_as_sent_and_refuses_in_its_own_form() {
     let small = gzip(&[b'x'; MOST]);
     let bomb = gzip(&[b'x'; MOST + 1]);
     let zipped = |body: &[u8]| signed(&client, &url, body).header("content-encoding", "gzip");
+    let part = |len| Ok::<_, std::convert::Infallible>(Frame::data(Bytes::from(vec![b'x'; len])));
+    let parts = StreamBody::new(tokio_stream::iter([part(MOST), part(1)]));
     let cases = [
         ("signed", signed(&client, &url, b"hello"), 200, "5"),
         ("gzip", zipped(&small), 200, "1024"),
@@ -194,6 +200,12 @@ async fn a_webhook_checks_the_body_as_sent_and_refuses_in_its_own_form() {
             413,
             "max_body_bytes",
         ),
+        (
+            "too long with no length",
+            signed(&client, &url, &[b'x'; MOST + 1]).body(reqwest::Body::wrap(parts)),
+            413,
+            "max_body_bytes",
+        ),
         ("a bomb", zipped(&bomb), 413, "once decompressed"),
         (
             "br",
@@ -203,6 +215,8 @@ async fn a_webhook_checks_the_body_as_sent_and_refuses_in_its_own_form() {
         ),
         ("damaged", zipped(b"not gzip"), 400, "gzip body"),
         ("slow", signed(&client, &url, b"slow"), 503, "took too long"),
+        // The one place is free again.
+        ("after it", signed(&client, &url, b"hello"), 200, "5"),
     ];
     for (name, request, status, said) in cases {
         let answer = request.send().await.expect(name);

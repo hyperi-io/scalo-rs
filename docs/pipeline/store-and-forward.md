@@ -97,9 +97,9 @@ With the `metrics` feature:
 | Metric | |
 | --- | --- |
 | `store_forward_link_up` | 0 after a send or read that held the queue, 1 after the next block stored |
-| `store_forward_oldest_seconds` | age of the oldest block on disk, 0 with none. It keeps its last value while that block can't be read |
+| `store_forward_oldest_seconds` | age of the oldest block on disk, 0 with none. It keeps rising while that block can't be read, and after a restart it isn't there until the block is |
 | `store_forward_last_stored_timestamp_seconds` | when a block last left with `Ok`, one that a `drop` rule took included |
 | `store_forward_set_aside_total{reason}` | kept aside: `refused`, `damaged` or `undecodable` |
 | `spool_queue_depth` | entries on disk, one for each `store` of records and a few from disk checks |
 
-The rest of the spool's series are in [spool-durability.md](spool-durability.md). `StoreForward::status` gives an app the same: the bytes and blocks that wait, disk checks included, the age of the oldest, when the far end last stored one, what was kept aside and whether the link is up. Two relays in one process share these gauges, so read each one's `status()` instead. Alert on `store_forward_oldest_seconds` past the longest outage you allow for, and on any rise in `store_forward_set_aside_total`, `spool_quarantined_total` or `spool_segments_lost_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.
+The rest of the spool's series are in [spool-durability.md](spool-durability.md). `StoreForward::status` gives an app the same: the bytes and blocks that wait, disk checks included, the age of the oldest, when the last block left, what was kept aside and whether the link is up. Two relays in one process share these gauges, so read each one's `status()` instead. Alert on `store_forward_oldest_seconds` past the longest outage you allow for, and on any rise in `store_forward_set_aside_total`, `spool_quarantined_total` or `spool_segments_lost_total`. Only `spool_quarantined_total` counts a damaged tail cut off at open.

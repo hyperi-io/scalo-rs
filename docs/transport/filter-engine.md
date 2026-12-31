@@ -65,7 +65,7 @@ flowchart LR
 The gates sit under `transport.filter_tiers`, and the tier-3 gate implies tier 2.
 
 - Tier 1 is whatever grippo lowers: `has()`, `==`, `!=`, `<` and the other comparisons against a literal, `startsWith`, `endsWith`, `contains`, `in` and `&&` / `||` / `!` trees of them, on dotted paths such as `a.b`.
-- Tier 2 is what grippo refuses: `size()`, `int()`, a comparison between two fields, a ternary.
+- Tier 2 is what grippo refuses: a comparison between two fields, arithmetic such as `size(a) + 1 > 3`, a ternary.
 - Tier 3 is `matches()` (regex), `exists()`, `filter()`, `map()`, `all()`, `exists_one()` (or `existsOne()`), `timestamp()` and `duration()`.
 
 `crates/scalo-bench/benches/filter_benchmark.rs` times tiers 1 and 3. It has no tier-2 case, because grippo lowers its compound comparison to tier 1.

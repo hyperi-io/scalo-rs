@@ -161,42 +161,28 @@ fn export(lines: &[Vec<u8>]) -> ExportLogsServiceRequest {
     }
 }
 
-/// One request's bytes.
-#[derive(Clone)]
+/// One request, made once.
 pub struct Ready {
     kind: Kind,
-    uri: String,
-    host: String,
-    body: Bytes,
+    request: hyper::Request<Full<Bytes>>,
 }
 
 impl Ready {
     pub fn new(kind: Kind, to: SocketAddr, lines: &[Vec<u8>]) -> Self {
         // An HTTP/2 request names its host in the URI, an HTTP/1 one in a header.
-        let uri = if kind.is_grpc() {
-            format!("http://{to}{}", kind.path())
+        let request = if kind.is_grpc() {
+            // As every sender does, so a compressed answer is in the count.
+            hyper::Request::post(format!("http://{to}{}", kind.path()))
+                .header("te", "trailers")
+                .header("grpc-accept-encoding", "gzip")
         } else {
-            kind.path().to_string()
+            hyper::Request::post(kind.path()).header("host", to.to_string())
         };
-        Self {
-            kind,
-            uri,
-            host: to.to_string(),
-            body: kind.body(lines),
-        }
-    }
-
-    fn request(&self) -> hyper::Request<Full<Bytes>> {
-        let request =
-            hyper::Request::post(&*self.uri).header("content-type", self.kind.content_type());
-        let request = if self.kind.is_grpc() {
-            request.header("te", "trailers")
-        } else {
-            request.header("host", &*self.host)
-        };
-        request
-            .body(Full::new(self.body.clone()))
-            .expect("a valid request")
+        let request = request
+            .header("content-type", kind.content_type())
+            .body(Full::new(kind.body(lines)))
+            .expect("a valid request");
+        Self { kind, request }
     }
 }
 
@@ -230,7 +216,7 @@ impl Client {
     ///
     /// When it isn't a success.
     pub async fn send(&mut self, ready: &Ready) {
-        let request = ready.request();
+        let request = ready.request.clone();
         let response = match self {
             Self::Http1(client) => {
                 client.ready().await.expect("an open connection");

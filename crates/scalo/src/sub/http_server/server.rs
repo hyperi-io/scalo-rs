@@ -44,6 +44,11 @@ pub struct HttpServer {
     health: crate::health::HealthRegistration,
 }
 
+// `admit` and the services are only called, so a panic elsewhere leaves nothing
+// half done in them.
+impl std::panic::UnwindSafe for HttpServer {}
+impl std::panic::RefUnwindSafe for HttpServer {}
+
 impl HttpServer {
     /// Create a new HTTP server with the given configuration.
     #[must_use]
@@ -215,6 +220,13 @@ impl HttpServer {
     /// Load TLS and build the router, so every startup error surfaces before
     /// the first request.
     async fn prepare(self, listener: TcpListener, app: Router) -> Result<Prepared> {
+        if !self.connections.http1 && !self.connections.http2 {
+            let why = "neither HTTP/1 nor HTTP/2 is on";
+            return Err(HttpServerError::Bind {
+                address: self.config.bind_address.clone(),
+                source: std::io::Error::new(std::io::ErrorKind::InvalidInput, why),
+            });
+        }
         #[cfg(feature = "tls")]
         let tls = match (self.tls.clone(), self.config.tls.clone()) {
             (Some(_), Some(_)) => {
@@ -224,7 +236,7 @@ impl HttpServer {
             }
             (Some(tls), None) => Some(tls),
             (None, Some(config)) => {
-                let loaded = ServerTls::load_with(&config, tls_options(&self.config)).await;
+                let loaded = ServerTls::load_with(&config, self.tls_options()).await;
                 Some(loaded.map_err(|e| HttpServerError::TlsConfig(e.to_string()))?)
             }
             (None, None) => None,
@@ -245,6 +257,20 @@ impl HttpServer {
         })
     }
 
+    /// The options for the config's own `tls` section, offering the protocols
+    /// that are served.
+    #[cfg(feature = "tls")]
+    fn tls_options(&self) -> ServerTlsOptions {
+        let name = format!("http listener {}", self.config.bind_address);
+        let mut options = ServerTlsOptions::http().with_connection(name);
+        let Connections { http1, http2, .. } = self.connections;
+        options.alpn_protocols.retain(|protocol| match &**protocol {
+            b"h2" => http2,
+            _ => http1,
+        });
+        options
+    }
+
     /// Build the final router with optional health endpoints + middleware.
     ///
     /// Applies `tower_http::TraceLayer` (per-request `tracing` spans, default
@@ -253,7 +279,10 @@ impl HttpServer {
     /// [`HttpServerConfig::request_timeout`]). The layers wrap both the
     /// user-supplied router and the framework probe/admin routes.
     fn build_router(&self, app: Router) -> Router {
-        let mut router = app;
+        // Requests over the cap wait, and upstream sees backpressure through its
+        // send timeout. A probe never waits behind them.
+        let cap = GlobalConcurrencyLimitLayer::new(self.config.max_connections);
+        let mut router = app.layer(cap);
 
         if self.config.enable_health_endpoints {
             // /livez and /readyz are the whole surface -- no aliases. A second
@@ -284,18 +313,20 @@ impl HttpServer {
             router = router.layer(RequestBodyLimitLayer::new(self.config.max_body_bytes));
         }
 
-        let router = router
-            .layer(TraceLayer::new_for_http())
-            .layer(TimeoutLayer::with_status_code(
-                StatusCode::REQUEST_TIMEOUT,
-                self.config.request_timeout(),
-            ))
-            // Cap in-flight requests. Queue fills under load;
-            // upstream should see backpressure via send-timeout.
-            .layer(GlobalConcurrencyLimitLayer::new(
-                self.config.max_connections,
-            ));
-        self.services.clone().merge(router)
+        let router =
+            router
+                .layer(TraceLayer::new_for_http())
+                .layer(TimeoutLayer::with_status_code(
+                    StatusCode::REQUEST_TIMEOUT,
+                    self.config.request_timeout(),
+                ));
+        // Merged into the app's router, which keeps the path checks it was made
+        // with.
+        if self.services.has_routes() {
+            router.merge(self.services.clone())
+        } else {
+            router
+        }
     }
 }
 
@@ -337,7 +368,6 @@ impl Prepared {
         let draining = self.bound.accept(self.app, signal).await;
         let drained = tokio::time::timeout(self.shutdown_timeout, draining.finished()).await;
         if drained.is_err() {
-            draining.cut();
             #[cfg(feature = "logger")]
             tracing::warn!(
                 timeout_ms = u64::try_from(self.shutdown_timeout.as_millis()).unwrap_or(u64::MAX),
@@ -348,18 +378,6 @@ impl Prepared {
         tracing::info!("HTTP server shut down");
         Ok(())
     }
-}
-
-/// The options for the config's own `tls` section: `h2` is offered only when it
-/// is served.
-#[cfg(feature = "tls")]
-fn tls_options(config: &HttpServerConfig) -> ServerTlsOptions {
-    let mut options =
-        ServerTlsOptions::http().with_connection(format!("http listener {}", config.bind_address));
-    if !config.enable_http2 {
-        options.alpn_protocols = vec![b"http/1.1".to_vec()];
-    }
-    options
 }
 
 /// Handle for triggering server shutdown.
@@ -518,15 +536,21 @@ mod tests {
     #[cfg(feature = "tls")]
     #[test]
     fn tls_offers_h2_only_when_it_is_served() {
-        for (enable_http2, want) in [
-            (true, vec![b"h2".to_vec(), b"http/1.1".to_vec()]),
-            (false, vec![b"http/1.1".to_vec()]),
+        let (h1, h2) = (b"http/1.1".to_vec(), b"h2".to_vec());
+        for (enable_http2, change, want) in [
+            (true, (true, true), vec![h2.clone(), h1.clone()]),
+            (false, (true, false), vec![h1.clone()]),
+            (true, (true, false), vec![h1]),
+            (true, (false, true), vec![h2]),
         ] {
             let config = HttpServerConfig {
                 enable_http2,
                 ..HttpServerConfig::default()
             };
-            assert_eq!(tls_options(&config).alpn_protocols, want, "{enable_http2}");
+            let server = HttpServer::new(config);
+            let server = server.connections(|c| (c.http1, c.http2) = change);
+            let offered = server.tls_options().alpn_protocols;
+            assert_eq!(offered, want, "{enable_http2} {change:?}");
         }
     }
 
@@ -571,7 +595,8 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
     }
 
-    /// `max_connections` requests at once over all the routes, not over each.
+    /// `max_connections` requests at once over all the routes, not over each. A
+    /// probe never waits for one.
     #[tokio::test]
     async fn the_routes_share_one_limit_on_requests_at_once() {
         let (entered, leave) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -597,6 +622,8 @@ mod tests {
         let mut other = ask("/other");
         let early = tokio::time::timeout(Duration::from_millis(100), &mut other).await;
         assert!(early.is_err(), "a second request ran beside the first");
+        let probe = tokio::time::timeout(Duration::from_secs(5), ask("/livez")).await;
+        assert!(probe.is_ok(), "a probe waited for a request");
         leave.notify_one();
         for answer in [held, other] {
             assert_eq!(answer.await.unwrap().unwrap().status(), StatusCode::OK);

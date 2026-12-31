@@ -117,7 +117,7 @@ The `reason` of `pipeline_dead_letters_dropped_total` is `too_large`, `outbound_
 
 ## Size limits
 
-- `transport_message_too_large_total` (`transport`, and `reason` for OTLP) counts records over a transport's size ceiling, and OTLP requests over a limit. A `send` of such a record answers `FilteredDlq`.
+- `transport_message_too_large_total` (`transport`, and `reason` for OTLP, HTTP and a `Service`) counts records over a transport's size ceiling, and received requests over a limit. A `send` of such a record answers `FilteredDlq`.
 - `transport_truncated_total` (`transport`) counts messages cut to a sender's size ceiling and sent. Syslog over UDP counts a message over `max_message_bytes`.
 
 ### Too-large records by backend

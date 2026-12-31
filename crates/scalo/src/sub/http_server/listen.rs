@@ -160,7 +160,8 @@ impl Stop {
     }
 }
 
-/// The connections left open after the listener has gone.
+/// The connections left open after the listener has gone. Those left when it drops
+/// are cut.
 pub(crate) struct Draining(watch::Sender<Stop>);
 
 impl Draining {
@@ -168,9 +169,10 @@ impl Draining {
     pub(crate) async fn finished(&self) {
         self.0.closed().await;
     }
+}
 
-    /// End those left.
-    pub(crate) fn cut(&self) {
+impl Drop for Draining {
+    fn drop(&mut self) {
         self.0.send_replace(Stop::Cut);
     }
 }
@@ -191,7 +193,7 @@ impl Bound {
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
             let (tcp, peer) = tokio::select! {
-                accepted = next(&self.listener, server) => accepted,
+                accepted = next(&self.listener, server, self.connections.nodelay) => accepted,
                 () = &mut shutdown => break,
             };
             let admitted = self
@@ -209,11 +211,6 @@ impl Bound {
                 tracing::debug!(%peer, server, reason, "connection closed at accept");
                 continue;
             };
-            if self.connections.nodelay
-                && let Err(e) = tcp.set_nodelay(true)
-            {
-                tracing::debug!(%peer, server, error = %e, "TCP_NODELAY not set on a connection");
-            }
             let connection = Accepted {
                 tcp,
                 peer,
@@ -229,11 +226,20 @@ impl Bound {
     }
 }
 
-/// The next connection.
-async fn next(listener: &TcpListener, server: &'static str) -> (TcpStream, SocketAddr) {
+/// The next connection, with `TCP_NODELAY` as asked.
+async fn next(
+    listener: &TcpListener,
+    server: &'static str,
+    nodelay: bool,
+) -> (TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok(accepted) => return accepted,
+            Ok((tcp, peer)) => {
+                if nodelay && let Err(e) = tcp.set_nodelay(true) {
+                    tracing::debug!(%peer, server, error = %e, "TCP_NODELAY not set on a connection");
+                }
+                return (tcp, peer);
+            }
             Err(e) => pause_after_error(server, &e).await,
         }
     }
@@ -304,6 +310,18 @@ mod tests {
         String::from_utf8_lossy(&sent).into_owned()
     }
 
+    /// Small HTTP/2 frames wait on the client's delayed ACKs without it.
+    #[tokio::test]
+    async fn tcp_nodelay_is_on_unless_turned_off() {
+        let (bound, address) = bound(0).await;
+        assert!(bound.connections.nodelay);
+        for nodelay in [true, false] {
+            let _client = TcpStream::connect(address).await.expect("connect");
+            let (tcp, _) = next(&bound.listener, "test", nodelay).await;
+            assert_eq!(tcp.nodelay().expect("an open socket"), nodelay);
+        }
+    }
+
     /// A stop lets a request in progress finish, and a cut ends it. Either way
     /// the address is free at once and an idle connection is closed.
     #[tokio::test]
@@ -342,13 +360,13 @@ mod tests {
             let left = tokio::time::timeout(Duration::from_millis(200), draining.finished());
             assert!(left.await.is_err(), "the request is still open");
             if cut {
-                draining.cut();
+                drop(draining);
                 assert_eq!(until_closed(&mut busy).await, "");
-            } else {
-                answer.send(()).expect("the handler waits");
-                let sent = until_closed(&mut busy).await;
-                assert!(sent.ends_with("whole"), "{sent}");
+                continue;
             }
+            answer.send(()).expect("the handler waits");
+            let sent = until_closed(&mut busy).await;
+            assert!(sent.ends_with("whole"), "{sent}");
             let finished = tokio::time::timeout(LIMIT, draining.finished());
             finished.await.expect("none left");
         }

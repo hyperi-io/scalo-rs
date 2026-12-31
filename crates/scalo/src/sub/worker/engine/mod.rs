@@ -103,8 +103,8 @@ pub enum FilterDlqPolicy {
     /// keep it cheap -- offload slow work.
     ///
     /// The sink is FALLIBLE: an `Err` ends the run with that error, such as
-    /// [`EngineError::DlqRouteFailed`], and commits none of the block, so the
-    /// source delivers it again. A sink that
+    /// [`EngineError::DlqRouteFailed`], and commits none of the block. A source
+    /// that hadn't acknowledged it yet delivers it again. A sink that
     /// deliberately tolerates loss should return `Ok` after counting the drop;
     /// to discard ALL entries by policy use
     /// [`DiscardWithMetric`](Self::DiscardWithMetric) instead.

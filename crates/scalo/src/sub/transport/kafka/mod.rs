@@ -151,6 +151,9 @@ const RECORD_WIRE_OVERHEAD: usize = 128;
 /// keeps the whole retry well inside the default 300 s `max.poll.interval.ms`.
 const COMMIT_RETRY_WINDOW: Duration = Duration::from_secs(60);
 
+/// Tokens released before a receive, and the worker's other tasks, have a turn.
+const RELEASED_AT_ONCE: usize = 4096;
+
 /// Most polls one receive spends on errors queued ahead of its first record;
 /// [`tuning::MAX_DRAIN_MS`] bounds the time they take.
 const ERROR_DRAIN_MAX_POLLS: usize = 1_000;
@@ -2995,7 +2998,12 @@ impl TransportReceiver for KafkaTransport {
             return Ok(());
         }
         if !outcome.should_commit() {
-            self.acks.withhold(tokens);
+            for some in tokens.chunks(RELEASED_AT_ONCE) {
+                self.acks.withhold(some);
+                if some.len() == RELEASED_AT_ONCE {
+                    tokio::task::yield_now().await;
+                }
+            }
             return Ok(());
         }
         if self.acks.is_armed() {
@@ -3014,7 +3022,15 @@ impl KafkaTransport {
         outcome: DeliveryStatus,
     ) -> TransportResult<()> {
         let _serial = self.acks.serialise_commit().await;
-        let targets = self.acks.release(tokens, outcome);
+        // The last answer for a partition is the furthest.
+        let mut furthest = HashMap::new();
+        for some in tokens.chunks(RELEASED_AT_ONCE) {
+            furthest.extend(self.acks.release(some, outcome));
+            if some.len() == RELEASED_AT_ONCE {
+                tokio::task::yield_now().await;
+            }
+        }
+        let targets: Vec<_> = furthest.into_iter().collect();
         if targets.is_empty() {
             return Ok(());
         }

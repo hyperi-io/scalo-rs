@@ -15,9 +15,12 @@ impl Service for Hook {
 }
 
 async fn take(State(hook): State<Arc<Hook>>, whole: Whole) -> Result<(), Refusal> {
-    hook.check(&whole.head.headers, &whole.body)?; // the bytes as they were sent
-    let whole = whole.plain().await?;              // decompressed
-    // ...
+    let header = |name| whole.head.headers.get(name).and_then(|v| v.to_str().ok());
+    // The bytes as they were sent.
+    hook.signature.verify(header("x-signature"), header("x-timestamp"), "POST", "/hook", &whole.body)?;
+    let whole = whole.plain().await?; // decompressed
+    // Take whole.body, and hold whole.in_flight for as long as it's in memory.
+    Ok(())
 }
 
 HttpServer::new(config).service(hook).service(grpc).serve(app).await?;
@@ -65,7 +68,7 @@ What a sender does with each `Refusal`:
 | `invalid` | gives the records up | drops the events |
 | `unauthenticated` | holds them | sends it again |
 
-A message is 16 MiB at most until `with_limits` says otherwise. To sign senders in, wrap the service: write `sign_in` and pass `name`, `limits`, `refuse` and `routes` on. One generic wrapper does for both protocols.
+A message is 16 MiB at most and has 30 s to arrive, until `with_limits` says otherwise. `budget` does nothing here, because tonic reads the message. A `RecordService` lets anyone in. To sign senders in, wrap it: write `sign_in` and pass `name`, `limits`, `refuse` and `routes` on. One generic wrapper does for both protocols.
 
 ## Connections
 

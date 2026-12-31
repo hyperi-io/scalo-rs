@@ -24,6 +24,9 @@ use scalo::http_server::{
 };
 use scalo::transport::grpc::proto;
 use scalo::transport::grpc::proto::transport_client::TransportClient;
+use scalo::transport::vector_compat::json_to_event_wrapper;
+use scalo::transport::vector_compat::proto::vector::PushEventsRequest;
+use scalo::transport::vector_compat::proto::vector::vector_client::VectorClient;
 use scalo::transport::{
     GrpcConfig, GrpcTransport, PayloadFormat, Record, RecordHandler, RecordMeta, RecordRequest,
     RecordService, SendResult, TransportSender as _, VectorCompatClient,
@@ -175,8 +178,13 @@ async fn one_handler_takes_records_from_both_protocols() {
     assert_eq!(payload["message"], "from Vector");
     drop(taken);
 
+    let mut client = TransportClient::connect(format!("http://{address}")).await;
+    let native = client.as_mut().expect("a client");
     for is_ready in [true, false] {
         store.ready.store(is_ready, Ordering::Relaxed);
+        let answer = native.health_check(proto::HealthCheckRequest {}).await;
+        let status = answer.expect("answered").into_inner().status();
+        assert_eq!(status == proto::ServingStatus::Serving, is_ready);
         assert_eq!(vector.health_check().await.expect("answered"), is_ready);
     }
 }
@@ -300,9 +308,73 @@ async fn a_wrapper_signs_senders_in_for_both_protocols() {
     let status = vector.send_events_status(&[serde_json::json!({})]).await;
     assert_eq!(status.expect_err("unsigned").code(), Code::Unauthenticated);
 
+    let events = vec![json_to_event_wrapper(&serde_json::json!({"a": 1}))];
+    let mut client = VectorClient::connect(url).await.expect("it answers");
+    let mut request = tonic::Request::new(PushEventsRequest { events });
+    let value = format!("Bearer {TOKEN}").parse().expect("text");
+    request.metadata_mut().insert("authorization", value);
+    client.push_events(request).await.expect("signed in");
+
     let taken = store.taken.lock();
     let callers: Vec<_> = taken.iter().map(|r| r.extensions.get::<Caller>()).collect();
-    assert_eq!(callers, [Some(&Caller("a site"))]);
+    assert_eq!(callers, [Some(&Caller("a site")); 2]);
+}
+
+/// An answer is a few bytes, so it goes as it is to a sender that takes gzip.
+#[tokio::test]
+async fn an_answer_is_not_compressed() {
+    const GZIP: tonic::codec::CompressionEncoding = tonic::codec::CompressionEncoding::Gzip;
+    let url = format!("http://{}", both(&Arc::new(Store::default())).await);
+    let native = TransportClient::connect(url.clone()).await;
+    let mut native = native.expect("it answers").accept_compressed(GZIP);
+    let vector = VectorClient::connect(url).await;
+    let mut vector = vector.expect("it answers").accept_compressed(GZIP);
+    let answer = native.push(proto::PushRequest::default()).await;
+    let answer = answer.expect("taken");
+    assert_eq!(answer.metadata().get("grpc-encoding"), None);
+    let answer = vector.push_events(PushEventsRequest::default()).await;
+    let answer = answer.expect("taken");
+    assert_eq!(answer.metadata().get("grpc-encoding"), None);
+}
+
+/// A sender that never finishes its message gives its place back at
+/// `body_timeout`.
+#[tokio::test]
+async fn a_stalled_message_gives_its_place_back() {
+    use scalo::http_server::mount;
+    use tower::ServiceExt as _;
+
+    let mut limits = ServiceLimits::default();
+    limits.max_requests = Some(1);
+    limits.body_timeout = Some(Duration::from_millis(200));
+    let app = mount(RecordService::native(Arc::new(Store::default())).with_limits(limits));
+    let push = |body| {
+        let request = http::Request::post("/scalo.transport.v1.Transport/Push")
+            .version(http::Version::HTTP_2)
+            .header("content-type", "application/grpc");
+        app.clone().oneshot(request.body(body).expect("a request"))
+    };
+    let stalled = axum::body::Body::from_stream(tokio_stream::pending::<
+        Result<bytes::Bytes, std::convert::Infallible>,
+    >());
+    let whole = || axum::body::Body::from(vec![0; 5]);
+    let (stalled, beside) = tokio::join!(push(stalled), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        push(whole()).await
+    });
+    let code = |answer: &http::Response<axum::body::Body>| {
+        let code = answer.headers().get("grpc-status");
+        code.map(|code| code.to_str().expect("text").to_owned())
+    };
+    assert_eq!(code(&beside.expect("answered")).as_deref(), Some("14"));
+    let stalled = code(&stalled.expect("answered"));
+    assert!(stalled.is_some_and(|code| code != "0"), "it was cut off");
+    let after = push(whole()).await.expect("answered");
+    assert_eq!(
+        code(&after),
+        None,
+        "it has a message, so its status is a trailer"
+    );
 }
 
 /// A body made to break a decoder is turned down for good by every service. None

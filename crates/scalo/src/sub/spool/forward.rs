@@ -782,6 +782,8 @@ impl<S: Sender + 'static> Task<S> {
         let is_ok = self.spool.push_empty().await.is_ok() && self.spool.sync().await.is_ok();
         if is_ok {
             self.note_synced();
+            // The empty entry holds nothing to gather, and would age as if it did.
+            self.gathering.restart();
         }
         is_ok
     }

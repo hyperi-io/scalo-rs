@@ -586,6 +586,7 @@ impl Spool {
             let receiver = &mut live(&mut self.queue)?.receiver;
             // An error is at the first item, which `peek` has just read.
             let read = receiver.read(max_items, max_bytes, guard);
+            lens.reserve(receiver.taken().len());
             for raw in receiver.taken().iter().skip(1) {
                 let Ok(entry) = spool_codec::unframe(raw) else {
                     break;

@@ -71,7 +71,7 @@ The resource carries `service.name` (`service_name`, else `OTEL_SERVICE_NAME`, e
 
 A collector answer maps to a `SendResult` like this:
 
-- Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0. An HTTP 2xx with a body over 1 MiB, or one that isn't an OTLP answer, is `Ok`. Any records it says were rejected are lost, and `transport_sent_total` counts them as sent. The first such answer for a signal logs a warning, and the next warning comes only after an answer that can be read. With `stored_count` set it's `Backpressured` instead, as a 2xx whose body breaks off always is.
+- Accepted: `Ok`, or `Reject` carrying the collector's message when `rejected_log_records` is above 0. An HTTP 2xx with a body over 1 MiB, or one that isn't an OTLP answer, is `Ok`. Any records it says were rejected are lost, and `transport_sent_total` counts them as sent. The first such answer for a signal logs a warning, and the next warning comes only after an answer that can be read. With `stored_count` set it's `RetryAfter` when the answer named a wait and `Backpressured` when not. A 2xx whose body breaks off is always `Backpressured`.
 - HTTP 429, 502, 503, 504, gRPC `UNAVAILABLE`: `RetryAfter(wait)` from `Retry-After` or `RetryInfo`, else `Backpressured`.
 - gRPC `RESOURCE_EXHAUSTED` with `RetryInfo`: `RetryAfter(wait)`, even when the message names a size.
 - HTTP 413, a proxy's 413 under gRPC (`UNKNOWN` or `INTERNAL`), and gRPC `OUT_OF_RANGE` or `RESOURCE_EXHAUSTED` whose message names a size: `Reject(MessageTooLarge)`, once the block is down to one record ([Size](#size)).
@@ -97,11 +97,11 @@ A block over the collector's size limit goes again in halves, down to single rec
 
 A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many log records or metric data points it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. Over HTTP that answer has to be a 200, the one success OTLP has. The two names must differ and can't end in `-bin`. Neither can be in `headers` or `header_files`, or be one the protocol sets, such as `content-length`. With it set:
 
-- every other answer is `Backpressured`, or `RetryAfter` when a success, a 429 or a 502 to 504 named a wait, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
-- a size still halves the block, and a record too big by itself is the one `Reject`
+- every other answer is `Backpressured`, or `RetryAfter` when an HTTP success, a 429, a 502 to 504 or a gRPC `UNAVAILABLE` or `RESOURCE_EXHAUSTED` named a wait, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
+- a size still halves a block of logs, and a record too big by itself is the one `Reject`. A metric export over the size fails, as one without a count does
 - an outbound `drop` filter is rejected at build, because it answers `Ok` for a record that was never sent. A `dlq` filter is allowed
 
-`link_fault()` says why nothing is taken, until an export is. A busy answer leaves it as it was: `Unconfirmed`, `StatusNotStored` with any 2xx but 200, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. Each start and end is logged once. Logs and metrics have a fault each, and `link_fault()` gives the logs' first. A collector that refuses one block for good holds everything behind it, so alert on it.
+`link_fault()` says why nothing is taken, until an export is. `ProxyRefused` ends sooner, at any answer from the collector. A busy answer leaves the others as they were: `Unconfirmed`, `StatusNotStored` with any 2xx but 200, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. Each start and end is logged once. Logs and metrics have a fault each, and `link_fault()` gives the logs' first. A collector that refuses one block for good holds everything behind it, so alert on it.
 
 ## Metrics
 

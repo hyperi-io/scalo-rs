@@ -34,7 +34,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::server::danger::ClientCertVerifier;
 use rustls::server::{Acceptor, ClientHello, ResolvesServerCert, WebPkiClientVerifier};
 use rustls::sign::CertifiedKey;
-use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig};
+use rustls::{NamedGroup, ProtocolVersion, RootCertStore, ServerConfig, SignatureScheme};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -853,7 +853,18 @@ fn certified_key(
 /// rustls serves a key of any kind, and a client on the listener's own profile
 /// then fails its handshake, so say it here.
 fn warn_of_a_key_outside(settings: &ProfileSettings, key: &CertifiedKey, connection: Option<&str>) {
-    let taken = settings.signatures().supported_schemes();
+    let mut taken = settings.signatures().supported_schemes();
+    if !settings.allow_tls12() {
+        // TLS 1.3 takes these on a CA's signature and never a handshake's.
+        taken.retain(|scheme| {
+            !matches!(
+                scheme,
+                SignatureScheme::RSA_PKCS1_SHA256
+                    | SignatureScheme::RSA_PKCS1_SHA384
+                    | SignatureScheme::RSA_PKCS1_SHA512
+            )
+        });
+    }
     if key.key.choose_scheme(&taken).is_none() {
         tracing::warn!(
             connection = connection.unwrap_or(""),

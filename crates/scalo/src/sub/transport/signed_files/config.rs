@@ -197,7 +197,6 @@ pub struct SignedFilesListenConfig {
     pub quiet_ms: u64,
     /// Files read at once. A site takes half at most, rounded up, and past its
     /// first file it leaves a place for each site that has none and one spare.
-    /// More places than sites gives each one, whatever holds the others up.
     /// Default 4.
     pub max_open_files: usize,
     /// The largest record read, as a line of its file. A file with a larger one

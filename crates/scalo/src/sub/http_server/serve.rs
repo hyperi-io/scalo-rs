@@ -85,8 +85,8 @@ impl Protocols {
             builder,
             max_requests: connections.max_requests,
             limits: Limits {
-                headers: connections.headers,
-                idle: connections.idle,
+                headers: connections.headers.map(|limit| limit.min(LONGEST)),
+                idle: connections.idle.map(|limit| limit.min(LONGEST)),
             },
             server,
         }
@@ -102,7 +102,7 @@ impl Protocols {
     ) {
         let activity = Arc::new(Activity::new(matches!(self.builder, Builder::Http2(_))));
         let requests = Arc::clone(&activity);
-        let places = self.max_requests.map(|most| Arc::new(Semaphore::new(most)));
+        let places = self.max_requests.map(|most| Arc::new(places(most)));
         #[cfg(feature = "tls")]
         let certificate = certificate_of(&io);
         let service = TowerToHyperService::new(tower::service_fn(
@@ -165,10 +165,7 @@ impl Protocols {
             ended = connection.as_mut() => Some(ended),
             _ = Stop::Finish.reached(&mut stopping) => {
                 finish(connection.as_mut());
-                tokio::select! {
-                    ended = connection.as_mut() => Some(ended),
-                    true = Stop::Cut.reached(&mut stopping) => None,
-                }
+                self.end(connection, activity, stopping, None).await
             }
             idle = activity.over(self.limits, None) => {
                 if activity.preface.load(Ordering::Relaxed) > 0 {
@@ -177,10 +174,10 @@ impl Protocols {
                 // Tells an HTTP/2 client to send nothing more here. One
                 // already on its way is served, and gets the whole limit.
                 finish(connection.as_mut());
-                tokio::select! {
-                    ended = connection.as_mut() => Some(ended),
-                    _ = activity.over(self.limits, Some(GOAWAY_GRACE)), if idle => None,
-                    () = std::future::ready(()), if !idle => None,
+                if idle {
+                    self.end(connection, activity, stopping, Some(GOAWAY_GRACE)).await
+                } else {
+                    None
                 }
             }
         };
@@ -188,10 +185,38 @@ impl Protocols {
             tracing::debug!(server = self.server, error = %e, "HTTP connection ended with an error");
         }
     }
+
+    /// Wait for `connection`, which was told to finish. One left idle or half
+    /// way through its headers is cut at its limit, first looked at after
+    /// `first`, and all are when the server's own time is up.
+    async fn end<C: Future>(
+        &self,
+        connection: Pin<&mut C>,
+        activity: &Activity,
+        mut stopping: watch::Receiver<Stop>,
+        first: Option<Duration>,
+    ) -> Option<C::Output> {
+        tokio::select! {
+            ended = connection => Some(ended),
+            true = Stop::Cut.reached(&mut stopping) => None,
+            _ = activity.over(self.limits, first) => None,
+        }
+    }
 }
 
 /// The bytes an HTTP/2 connection opens with, RFC 9113 section 3.4.
 const PREFACE_LEN: usize = 24;
+
+/// A semaphore of `most` places, or as many as one can have.
+pub(super) fn places(most: usize) -> Semaphore {
+    Semaphore::new(most.min(Semaphore::MAX_PERMITS))
+}
+
+/// How the preface starts, which no HTTP/1 request does.
+const PREFACE_START: &[u8] = b"PRI ";
+
+/// A limit is a year at most, which a clock can still add.
+const LONGEST: Duration = Duration::from_hours(8760);
 
 /// How long an idle connection told to finish has before it's cut.
 const GOAWAY_GRACE: Duration = Duration::from_secs(1);
@@ -212,7 +237,7 @@ struct Limits {
 struct Activity {
     accepted: Instant,
     open: AtomicUsize,
-    /// When the app was last working on a request.
+    /// When the app last had no request left to work on.
     last_end: AtomicU64,
     /// When the first byte of an HTTP/1 request's headers came, 0 for none.
     headers_from: AtomicU64,
@@ -241,24 +266,27 @@ impl Activity {
         u64::try_from(self.accepted.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
-    /// `count` bytes came from the client. With no request open they start one's
+    /// `bytes` came from the client. With no request open they start one's
     /// headers, but on HTTP/2 they can be a PING.
-    fn bytes_came(&self, count: usize) {
+    fn bytes_came(&self, bytes: &[u8]) {
+        if !self.http2.load(Ordering::Relaxed)
+            && self.headers_from.load(Ordering::Relaxed) == 0
+            && self.open.load(Ordering::Acquire) == 0
+        {
+            self.headers_from
+                .store(self.now().max(1), Ordering::Release);
+            if bytes.starts_with(PREFACE_START) {
+                self.http2.store(true, Ordering::Relaxed);
+                self.preface.store(PREFACE_LEN, Ordering::Relaxed);
+            }
+        }
         let preface = self.preface.load(Ordering::Relaxed);
         if preface > 0 {
-            let left = preface.saturating_sub(count);
+            let left = preface.saturating_sub(bytes.len());
             self.preface.store(left, Ordering::Relaxed);
             if left == 0 {
                 self.headers_from.store(0, Ordering::Release);
             }
-            return;
-        }
-        if self.headers_from.load(Ordering::Relaxed) == 0
-            && self.open.load(Ordering::Acquire) == 0
-            && !self.http2.load(Ordering::Relaxed)
-        {
-            self.headers_from
-                .store(self.now().max(1), Ordering::Release);
         }
     }
 
@@ -286,6 +314,10 @@ impl Activity {
             let now = Instant::now();
             let before = std::mem::replace(&mut written, self.written.load(Ordering::Acquire));
             let sending = written.saturating_sub(before) >= PROGRESS_BYTES;
+            if sending {
+                // A client that stops reading has the whole limit from here.
+                self.last_end.fetch_max(self.now(), Ordering::AcqRel);
+            }
             let headers_from = self.headers_from.load(Ordering::Acquire);
             let (from, limit) = if sending || self.open.load(Ordering::Acquire) > 0 {
                 (now, limits.idle)
@@ -319,9 +351,9 @@ impl OpenRequest {
     fn new(activity: &Arc<Activity>, version: hyper::Version) -> Self {
         activity.open.fetch_add(1, Ordering::AcqRel);
         activity.headers_from.store(0, Ordering::Release);
-        if version == hyper::Version::HTTP_2 {
-            activity.http2.store(true, Ordering::Relaxed);
-        }
+        activity
+            .http2
+            .store(version == hyper::Version::HTTP_2, Ordering::Relaxed);
         Self {
             activity: Arc::clone(activity),
             paused: false,
@@ -331,9 +363,17 @@ impl OpenRequest {
     /// The app has handed over what it has: the client reads it now.
     fn pause(&mut self) {
         if !std::mem::replace(&mut self.paused, true) {
-            let now = self.activity.now();
-            self.activity.last_end.fetch_max(now, Ordering::AcqRel);
-            self.activity.open.fetch_sub(1, Ordering::AcqRel);
+            let Activity { open, last_end, .. } = &*self.activity;
+            let ends = || last_end.fetch_max(self.activity.now(), Ordering::AcqRel);
+            // Marked before the count says none is open. Two that end at once can
+            // each see the other.
+            let is_last = open.load(Ordering::Acquire) == 1;
+            if is_last {
+                ends();
+            }
+            if open.fetch_sub(1, Ordering::AcqRel) == 1 && !is_last {
+                ends();
+            }
         }
     }
 
@@ -378,9 +418,9 @@ impl AsyncRead for Watched {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let read = Pin::new(&mut self.io).poll_read(cx, buf);
-        let count = buf.filled().len() - before;
-        if count > 0 {
-            self.activity.bytes_came(count);
+        let came = &buf.filled()[before..];
+        if !came.is_empty() {
+            self.activity.bytes_came(came);
         }
         read
     }
@@ -653,6 +693,7 @@ mod tests {
     /// more of it.
     #[tokio::test(start_paused = true)]
     async fn a_connection_has_a_limit_for_what_it_waits_on() {
+        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         const HEADERS: Duration = Duration::from_secs(30);
         const IDLE: Duration = Duration::from_secs(75);
         const AT: Duration = Duration::from_secs(40);
@@ -661,12 +702,21 @@ mod tests {
             idle: Some(IDLE),
         };
         for (name, version, bytes, streaming, idle, after) in [
-            ("nothing sent", None, false, false, true, IDLE),
-            ("headers begun", None, true, false, false, AT + HEADERS),
+            ("nothing sent", None, &b""[..], false, true, IDLE),
+            ("headers begun", None, b"G", false, false, AT + HEADERS),
+            ("a whole preface", None, PREFACE, false, true, IDLE),
+            (
+                "half a preface",
+                None,
+                &PREFACE[..12],
+                false,
+                false,
+                AT + HEADERS,
+            ),
             (
                 "headers begun after a request",
                 Some(hyper::Version::HTTP_11),
-                true,
+                b"G",
                 false,
                 false,
                 AT + HEADERS,
@@ -674,7 +724,7 @@ mod tests {
             (
                 "a PING",
                 Some(hyper::Version::HTTP_2),
-                true,
+                b"a frame",
                 false,
                 true,
                 IDLE,
@@ -682,7 +732,7 @@ mod tests {
             (
                 "an answer nobody reads",
                 Some(hyper::Version::HTTP_2),
-                false,
+                b"",
                 true,
                 true,
                 AT + IDLE,
@@ -696,8 +746,8 @@ mod tests {
                     request = None;
                 }
                 tokio::time::sleep(AT).await;
-                if bytes {
-                    activity.bytes_came(1);
+                if !bytes.is_empty() {
+                    activity.bytes_came(bytes);
                 }
                 if let Some(request) = &mut request {
                     request.pause();
@@ -712,6 +762,47 @@ mod tests {
             let took = started.elapsed();
             assert_eq!(over, idle, "{name}");
             assert!(took >= after && took < after + HEADERS, "{name}: {took:?}");
+        }
+    }
+
+    /// A client that read some of an answer and stopped has the whole limit from
+    /// there.
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_half_read_has_the_whole_idle_limit() {
+        const IDLE: Duration = Duration::from_secs(75);
+        const STOPS: Duration = Duration::from_secs(55);
+        let limits = Limits {
+            headers: Some(Duration::from_secs(30)),
+            idle: Some(IDLE),
+        };
+        let activity = Arc::new(Activity::new(true));
+        activity.bytes_came(&[0; PREFACE_LEN]);
+        let started = Instant::now();
+        let reads = async {
+            while started.elapsed() < STOPS {
+                activity.written.fetch_add(PROGRESS_BYTES, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            idle = activity.over(limits, None) => assert!(idle),
+            () = reads => unreachable!("it never ends"),
+        }
+        assert!(started.elapsed() >= STOPS + IDLE, "{:?}", started.elapsed());
+    }
+
+    /// A stop doesn't wait for a client half way through its first headers, with
+    /// nobody to cut it.
+    #[tokio::test]
+    async fn a_stop_ends_a_connection_with_half_a_request() {
+        for sent in [&b"GET / HT"[..], b"PRI * HTTP/2.0\r\n"] {
+            let (addr, stop) = server(limits(0, Duration::from_millis(300))).await;
+            let mut stream = TcpStream::connect(addr).await.expect("connect");
+            stream.write_all(sent).await.expect("write");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.send(()).expect("still serving");
+            until_closed(&mut stream).await;
         }
     }
 

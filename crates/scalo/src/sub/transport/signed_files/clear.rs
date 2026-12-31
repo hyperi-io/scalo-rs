@@ -142,7 +142,10 @@ fn delete(
     let is_ready = match fs::symlink_metadata(&path) {
         Ok(there) if !there.is_file() => return Ok(Cleared::Stays),
         // New data can come before the manifest that signs it.
-        Ok(there) => there.len() == manifest.bytes && is_signed(folder, &data, manifest)?,
+        Ok(there) if may_wait => {
+            there.len() == manifest.bytes && is_signed(folder, &data, manifest)?
+        }
+        Ok(_) => true,
         Err(e) if e.kind() == ErrorKind::NotFound => has_failed,
         Err(e) => return Err(e),
     };

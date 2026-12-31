@@ -34,6 +34,7 @@ use tonic_types::{ErrorDetails, StatusExt as _};
 
 use super::decode::{OtlpEncoding, OtlpSignal};
 use crate::compression::Codec;
+use crate::http_server::service::is_grpc_media;
 use crate::http_server::whole::GRPC_PREFIX as PREFIX;
 use crate::http_server::{Asked, Refusal};
 
@@ -57,8 +58,7 @@ pub(super) struct Taken {
 
 /// The media type `headers` name, without its parameters.
 fn content_type(headers: &HeaderMap) -> Option<&str> {
-    let value = headers.get(CONTENT_TYPE)?.to_str().ok()?;
-    Some(value.split(';').next()?.trim())
+    crate::http_server::service::media_type(headers.get(CONTENT_TYPE)?)
 }
 
 /// Whether `headers` are a gRPC call's with protobuf messages.
@@ -98,7 +98,9 @@ fn add_headers(response: &mut Response, mut headers: HeaderMap) {
 impl Protocol {
     /// The protocol to answer `asked` in, JSON for a media type it doesn't read.
     pub(super) fn of(asked: &Asked) -> Self {
-        if asked.is_grpc() {
+        // By the route too, since gRPC's media type is one `/v1/logs` turns down.
+        let is_grpc = asked.media_type().is_some_and(is_grpc_media);
+        if is_grpc && asked.uri().path().starts_with("/opentelemetry.") {
             return Self::Grpc;
         }
         let is_protobuf = asked

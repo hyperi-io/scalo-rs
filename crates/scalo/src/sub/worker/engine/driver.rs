@@ -920,8 +920,8 @@ impl BatchEngine {
     /// - at a permanent sink error, at once, returned as the run's error;
     /// - once `recv` has returned nothing for 5 s without reporting `Closed`.
     ///
-    /// The source is closed when this returns, so the caller's own final flush
-    /// comes after.
+    /// The source is closed when this returns `Ok`, so the caller's own final
+    /// flush comes after. Close it first after an error.
     ///
     /// # Errors
     ///

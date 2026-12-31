@@ -119,7 +119,7 @@ Pick the smallest bundle that covers the app. The last one adds tracing to any o
 cargo tree -p scalo --features "cli-service,transport-kafka,deployment"
 
 # Does the library build with each feature by itself?
-cargo hack -p scalo --each-feature --no-dev-deps check --lib
+cargo hack -p scalo --each-feature check --lib
 
 # Build with only defaults -- should compile clean
 cargo check -p scalo --no-default-features --features "config,logger"

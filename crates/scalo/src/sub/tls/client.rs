@@ -17,9 +17,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::client::{KeyShareSelection, KeyShareSelector, WebPkiServerVerifier};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
@@ -365,11 +365,15 @@ pub(crate) fn build_client_tls_with(
         (None, Some(pem)) => Some(parse_identity_pem(pem)?),
         (None, None) => None,
     };
-    let config = match identity {
+    let mut config = match identity {
         Some((chain, key)) => builder
             .with_client_auth_cert(chain, key)
             .map_err(|e| TlsError::Build(format!("client certificate: {e}")))?,
         None => builder.with_no_client_auth(),
+    };
+    config.kx_selector = match tls.key_share {
+        KeyShare::Classical => &OneShare { takes_hint: false },
+        KeyShare::Profile => &OneShare { takes_hint: true },
     };
     settings.log_exception(tls.connection.as_deref());
     tracing::info!(
@@ -384,6 +388,26 @@ pub(crate) fn build_client_tls_with(
         "TLS client config built"
     );
     Ok(Arc::new(config))
+}
+
+/// Sends one key share, for the first group. rustls would add its first classical
+/// one, and it counts the P-384 hybrid as that.
+#[derive(Debug)]
+struct OneShare {
+    /// Whether the group a server last agreed goes first. It can be a large one,
+    /// which a classical share is there to hold back.
+    takes_hint: bool,
+}
+
+impl KeyShareSelector for OneShare {
+    fn select_key_shares(
+        &self,
+        hint: Option<usize>,
+        _: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        let first = hint.filter(|_| self.takes_hint).unwrap_or(0);
+        KeyShareSelection::new().with(first)
+    }
 }
 
 /// A verifier with nothing to trust: every server's issuer is unknown.

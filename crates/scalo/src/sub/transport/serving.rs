@@ -38,8 +38,8 @@ pub(super) enum ListenError {
 }
 
 impl Listen<'_> {
-    /// Load the TLS files, bind the address and serve `router` on it.
-    pub(super) async fn serve(self, router: Router) -> Result<Serving, ListenError> {
+    /// Load the TLS files and bind the address.
+    pub(super) async fn bind(self) -> Result<Listening, ListenError> {
         let tls = match self.tls {
             None => None,
             Some(config) => {
@@ -62,18 +62,33 @@ impl Listen<'_> {
             connections: self.connections,
             server: self.server,
         };
+        Ok(Listening { address, bound })
+    }
+}
+
+/// A receiver's address, bound and not yet served.
+pub(super) struct Listening {
+    address: SocketAddr,
+    bound: Bound,
+}
+
+impl Listening {
+    /// Serve `router`.
+    pub(super) fn serve(self, router: Router) -> Serving {
+        let Self { address, bound } = self;
         let (stop, gone) = (CancellationToken::new(), CancellationToken::new());
         let (stopped, freed) = (stop.clone(), gone.clone().drop_guard());
         tokio::spawn(async move {
-            // Each connection ends with its requests, with nobody waiting.
-            bound.accept(router, stopped.cancelled_owned()).await;
+            let left = bound.accept(router, stopped.cancelled_owned()).await;
             drop(freed);
+            // Each connection ends with its requests.
+            left.finished().await;
         });
-        Ok(Serving {
+        Serving {
             address,
             stop,
             gone,
-        })
+        }
     }
 }
 

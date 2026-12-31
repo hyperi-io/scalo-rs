@@ -230,7 +230,7 @@ transport-kafka = ["transport-kafka-config", "concurrency", "rdkafka", "strmatch
 transport-kafka-test-support = ["transport-kafka", "deployment-test-support", "dep:tempfile", "tokio/process"]
 # Shaped senders and delivery approaches for tests and benches: src/sub/transport/test_support/mod.rs
 transport-test-support = ["transport", "memory", "tokio", "dep:futures-util"]
-transport-grpc = ["transport", "transport-proxy", "http-server", "dep:tonic", "tonic/default", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tonic-prost-build", "dep:prost-build", "dep:hyper-util", "tls", "tonic/gzip", "dep:flate2", "dep:http-body-util"]
+transport-grpc = ["transport", "transport-proxy", "http-server", "dep:tonic", "tonic/default", "dep:tonic-prost", "dep:prost", "dep:prost-types", "dep:tonic-prost-build", "dep:prost-build", "dep:hyper-util", "tls", "tonic/gzip", "dep:flate2", "dep:futures-util", "dep:http-body-util"]
 transport-grpc-vector-compat = ["transport-grpc"]
 transport-file = ["transport", "io"]
 transport-pipe = ["transport"]
@@ -379,7 +379,6 @@ tonic-prost = { version = ">=0.14.11, <0.15", optional = true }
 tonic-types = { version = ">=0.14.11, <0.15", optional = true }
 prost = { workspace = true, optional = true }
 prost-types = { version = ">=0.14.6, <0.15", optional = true }
-# A three-component floor: `net` does not exist before 0.1.1.
 # Endpoint::connect_with_connector_lazy takes it, so the connect timeout covers the TLS handshake.
 hyper-util = { version = ">=0.1.22, <0.2", features = ["client-legacy", "tokio"], optional = true }
 # The request body type the HTTP server's connections hand to axum. Already in the graph through axum.

@@ -316,13 +316,14 @@ impl OtlpReceiverBuilder<'_> {
             ),
             server: "otlp",
         };
-        let server = listen.serve(router).await.map_err(|e| match e {
+        let listening = listen.bind().await.map_err(|e| match e {
             ListenError::Tls(e) => TransportError::Config(format!("OTLP listen: TLS: {e}")),
             ListenError::Bind(e) => {
                 TransportError::Connection(format!("OTLP listen: {address}: {e}"))
             }
         })?;
         // Nothing from here on fails, so a start tried again adds no source twice.
+        let server = listening.serve(router);
         #[cfg(feature = "governor")]
         if let Some(pressure) = &self.pressure {
             pending.report_to(pressure);

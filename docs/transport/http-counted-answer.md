@@ -17,6 +17,8 @@ transport:
       acknowledgements: { enabled: true }
 ```
 
+A keyed record is posted to `/ingest/<key>`, so give the receiver `recv_path: "/ingest/{*key}"` for those. A 404 is held.
+
 The two names must differ, neither may end in `-bin`, and both sides need the same two.
 
 ## The sender
@@ -25,7 +27,7 @@ Each request says how many records its body has in `sent_header`. Only a success
 
 - Any other answer but a 413 leaves the body to the next `failover` endpoint, and then holds the records. That covers a missing or different number, a 400 or 422, and a credential turned down.
 - A 413 is `MessageTooLarge`, whatever `success_status` lists, so [`StoreForward`](../pipeline/store-and-forward.md) and the other callers that halve a block still do.
-- `link_fault()` is `Unconfirmed` after a missing or different number and `Refused` after a 400 or 422, until a body is confirmed. A busy endpoint (429, 5xx) sets none. One that turns a body down for good holds everything behind it, so alert on the fault and on how long records have waited.
+- `link_fault()` is `Unconfirmed` after a missing or different number and `Refused` after a 400 or 422, until a body is confirmed. A 202, a bad credential, a failed TLS handshake and a proxy's refusal are faults too ([http.md](http.md)). A busy endpoint (429, 5xx) sets none. One that turns a body down for good holds everything behind it, so alert on the fault and on how long records have waited.
 - An outbound `drop` filter fails the build, because it answers `Ok` for a record that is never sent. So does a name that `headers`, `header_files`, `auth` or the protocol sets.
 
 ## The receiver

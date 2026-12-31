@@ -200,8 +200,7 @@ pub(crate) fn vector_server<S: vector::vector_server::Vector>(
     max_message_size: usize,
 ) -> vector::vector_server::VectorServer<S> {
     let mut server = vector::vector_server::VectorServer::new(service)
-        .max_decoding_message_size(max_message_size)
-        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+        .max_decoding_message_size(max_message_size);
     for &encoding in crate::transport::tonic_channel::ACCEPTED_ENCODINGS {
         server = server.accept_compressed(encoding);
     }

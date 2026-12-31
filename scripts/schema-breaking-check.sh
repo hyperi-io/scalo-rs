@@ -54,9 +54,15 @@ highest_version() {
   echo "$highest"
 }
 
-released_files="$(git ls-tree --name-only "$ref" -- "$schema_dir/" || true)"
+released_files="$(git ls-tree --name-only "$ref" -- "$schema_dir/")"
 released_version="$(highest_version <<< "$released_files")"
-current_version="$(find "$schema_dir" -maxdepth 1 -name 'deployment-contract.v*.schema.json' | highest_version)"
+# The version the code writes, since a schema file nothing uses is no handshake.
+contract="crates/scalo/src/sub/deployment/contract.rs"
+current_version="$(sed -n 's/^pub const CONTRACT_SCHEMA_VERSION: u32 = \([0-9]*\);$/\1/p' "$contract")"
+if [[ -z "$current_version" ]]; then
+  echo "schema-breaking-check: no CONTRACT_SCHEMA_VERSION in $contract" >&2
+  exit 2
+fi
 
 cargo build --locked --quiet -p scalo --example schema_breaking --no-default-features --features deployment
 compare="${CARGO_TARGET_DIR:-$root/target}/debug/examples/schema_breaking"

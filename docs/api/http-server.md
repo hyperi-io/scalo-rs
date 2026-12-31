@@ -121,7 +121,7 @@ HttpServer::new(config.http_server).with_tls(tls).serve(app).await?;
 http_server:
   bind_address: "0.0.0.0:8080"
   request_timeout_ms: 30000
-  max_connections: 10000          # in-flight requests, excess requests queue
+  max_connections: 10000          # the app's requests at once, excess requests queue
   max_open_connections: 10000     # open sockets, excess closed at accept, 0 none
   header_read_timeout_ms: 30000   # HTTP/1: time to finish a request's headers. 0 none, and no idle limit
   keep_alive_timeout_ms: 75000    # time to sit with no request, or with a client that reads nothing
@@ -131,7 +131,7 @@ http_server:
   shutdown_timeout_ms: 30000
 ```
 
-`max_body_bytes` applies to every route, so a handler that takes the body through a custom extractor or streams it is capped too. A declared `Content-Length` over the limit is answered 413 before the handler runs. A `tls` section turns on TLS, see [TLS](#tls).
+`max_connections`, `request_timeout_ms` and `max_body_bytes` apply to every route of the app's router, so a handler that takes the body through a custom extractor or streams it is capped too. A `Service` has its own limits, and the probes none, so `/livez` answers while the app's requests queue. A declared `Content-Length` over the limit is answered 413 before the handler runs. A `tls` section turns on TLS, see [TLS](#tls).
 
 A connection over `max_open_connections` is closed at accept and counted in `http_server_connections_closed_total{server, reason="over_limit"}`. A connection in its TLS handshake counts towards the limit. A drain past `shutdown_timeout_ms` cuts the connections left. An HTTP/1 client has `header_read_timeout_ms` to finish a request's headers from their first byte, and can take up to twice that. A connection with no request open closes after `keep_alive_timeout_ms`, and so does one whose client has stopped reading its answer. Keep it longer than the idle time of a load balancer in front (60 s on most), or the balancer can send a request as the server closes. A longer `header_read_timeout_ms` takes its place.
 

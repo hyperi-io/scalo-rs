@@ -642,6 +642,45 @@ fn roots_in_memory_keep_the_os_store() {
     );
 }
 
+/// One share goes out, for the group last agreed with the server if there is one,
+/// and a classical one is always under what a middlebox drops.
+#[test]
+fn a_client_sends_one_key_share() {
+    use rustls::NamedGroup;
+    use rustls::client::{ClientSessionMemoryCache, ClientSessionStore as _, Resumption};
+
+    let pki = Pki::new();
+    // ML-KEM-1024's is 1,568 bytes, and the P-384 hybrid's 1,665.
+    let (large, small) = (1568..2 * 1568, 97..1000);
+    for profile in [CryptoProfile::Cnsa2, CryptoProfile::PublicWeb] {
+        for (key_share, agreed, len) in [
+            (KeyShare::Profile, None, &large),
+            (KeyShare::Profile, Some(NamedGroup::secp384r1), &small),
+            (KeyShare::Classical, None, &small),
+            (KeyShare::Classical, Some(NamedGroup::MLKEM1024), &small),
+        ] {
+            let tls = ClientTls::pinned(pki.path("ca_a.pem"))
+                .with_profile(profile)
+                .with_key_share(key_share);
+            let name = ServerName::try_from("localhost").unwrap();
+            let mut config = Arc::unwrap_or_clone(build_client_tls(&tls).unwrap());
+            if let Some(group) = agreed {
+                let seen = ClientSessionMemoryCache::new(8);
+                seen.set_kx_hint(name.clone(), group);
+                config.resumption = Resumption::store(Arc::new(seen));
+            }
+            let mut client = ClientConnection::new(Arc::new(config), name).unwrap();
+            let mut hello = Vec::new();
+            client.write_tls(&mut hello).unwrap();
+            assert!(
+                len.contains(&hello.len()),
+                "{profile:?} {key_share:?} after {agreed:?}: {}",
+                hello.len()
+            );
+        }
+    }
+}
+
 /// A connection named by a URL keeps its host and port and drops the
 /// scheme, credentials and path, so none of them reach the log.
 #[test]

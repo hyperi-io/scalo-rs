@@ -507,10 +507,12 @@ impl OtlpTransport {
         )?;
         let refusals = crate::transport::proxy::Refusals::default();
         // Not by a link fault, which only another send can end: a service fed by
-        // push would get none once it isn't ready.
+        // push would get none once it isn't ready. To a counted sender a proxy's
+        // refusal is one.
         let lifecycle = {
             let refusals = refusals.clone();
-            Lifecycle::new::<Self>(move || !refusals.is_refused())
+            let is_counted = config.stored_count.is_some();
+            Lifecycle::new::<Self>(move || is_counted || !refusals.is_refused())
         };
 
         #[cfg(any(feature = "otel-metrics", feature = "otel-tracing"))]

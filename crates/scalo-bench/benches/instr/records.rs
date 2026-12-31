@@ -38,11 +38,17 @@ pub fn weigh(place: usize, payload: &[u8], key: &str) -> u64 {
     (place as u64 + 1).wrapping_mul(payload.len() as u64 ^ first << 16 ^ last << 24 ^ key << 32)
 }
 
-/// The fixture's lines, each selected for the row's fingerprint.
+/// The fixture's lines.
 #[must_use]
 pub fn fixture() -> Vec<Vec<u8>> {
+    first_lines(B)
+}
+
+/// The fixture's first `size` lines, each selected for the row's fingerprint.
+#[must_use]
+pub fn first_lines(size: usize) -> Vec<Vec<u8>> {
     let text = bench_harness::fixture(FIXTURE);
-    let lines: Vec<Vec<u8>> = text
+    let mut lines: Vec<Vec<u8>> = text
         .split(|&b| b == b'\n')
         .filter(|line| !line.is_empty())
         .map(<[u8]>::to_vec)
@@ -53,6 +59,7 @@ pub fn fixture() -> Vec<Vec<u8>> {
         "{FIXTURE} holds {} records, not {B}",
         lines.len()
     );
+    lines.truncate(size);
     select_all(&lines);
     lines
 }

@@ -90,6 +90,8 @@ use super::types::PayloadFormat;
 use super::types::SendResult;
 use super::work_batch::WorkBatch;
 use crate::compression::{Accepts, Codec, Compression};
+use crate::http_server::whole::{Sent, off_worker};
+use crate::http_server::{Refusal, ServiceLimits};
 use crate::tls_config::Removed;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -839,6 +841,11 @@ impl HttpTransport {
                 .parse()
                 .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
             let in_flight = in_flight_budget(config)?;
+            let limits = ServiceLimits {
+                max_body_bytes: config.max_body_bytes,
+                budget: in_flight.clone(),
+                ..ServiceLimits::default()
+            };
             let capacity =
                 super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
             let split = split::BodySplit::new(&config.framing)?;
@@ -855,8 +862,7 @@ impl HttpTransport {
                         .transpose()?,
                     key_param: key_param(&config.recv_path, config.recv_key_param.as_deref())?,
                     intake,
-                    in_flight: in_flight.clone(),
-                    max_body_bytes: config.max_body_bytes,
+                    limits: Arc::new(limits),
                     split,
                     #[cfg(feature = "governor")]
                     pressure: pressure.clone(),
@@ -892,6 +898,7 @@ impl HttpTransport {
         );
 
         let refusals = sender.as_ref().map_or_default(send::Sender::refusals);
+        let is_counted = sender.is_some() && config.stored_count.is_some();
 
         Ok(Self {
             sender,
@@ -900,8 +907,9 @@ impl HttpTransport {
             #[cfg(test)]
             in_flight,
             // Not by a link fault, which only another send can end: a service
-            // fed by push would get none once it isn't ready.
-            lifecycle: Lifecycle::new::<Self>(move || !refusals.is_refused()),
+            // fed by push would get none once it isn't ready. To a counted sender a
+            // proxy's refusal is one.
+            lifecycle: Lifecycle::new::<Self>(move || is_counted || !refusals.is_refused()),
             recv_timeout_ms: config.recv_timeout_ms,
             is_counted: config.listen.is_some() && config.stored_count.is_some(),
             acknowledgements: options.acknowledgements,
@@ -1012,7 +1020,7 @@ fn build_receiver_router(
             "recv_path {recv_path:?} doesn't start with a /"
         )));
     }
-    let max_body_bytes = state.max_body_bytes;
+    let max_body_bytes = state.limits.max_body_bytes;
     let route = if recv_path.contains('{') {
         post(ingest_with_captures)
     } else {
@@ -1024,7 +1032,7 @@ fn build_receiver_router(
         .layer(axum::extract::DefaultBodyLimit::max(max_body_bytes));
     // Bounds the body read alone, so a held answer can still wait max_hold_ms.
     let router = if body_timeout_ms > 0 {
-        router.layer(tower_http::timeout::RequestBodyTimeoutLayer::new(
+        router.layer(tower_http::timeout::RequestBodyDeadlineLayer::new(
             std::time::Duration::from_millis(body_timeout_ms),
         ))
     } else {
@@ -1058,12 +1066,13 @@ async fn serve_receiver(
         ),
         server: "transport",
     };
-    listen.serve(app).await.map_err(|e| match e {
+    let listening = listen.bind().await.map_err(|e| match e {
         ListenError::Tls(e) => TransportError::Config(format!("HTTP recv_tls: {e}")),
         ListenError::Bind(e) => {
             TransportError::Connection(format!("failed to bind to {addr}: {e}"))
         }
-    })
+    })?;
+    Ok(listening.serve(app))
 }
 
 /// The capture `recv_key_param` names, which must be a `{name}` or `{*name}`
@@ -1098,9 +1107,8 @@ struct ReceiverState {
     key_param: Option<Arc<str>>,
     /// Where a request's records wait for `recv`, and its answer for them.
     intake: RequestIntake<HttpToken>,
-    /// Body bytes read or queued, see [`HttpTransportConfig::max_in_flight_bytes`].
-    in_flight: InFlightBudget,
-    max_body_bytes: usize,
+    /// `max_body_bytes`, and the budget for body bytes read or queued.
+    limits: Arc<ServiceLimits>,
     /// How a body splits into records, from `framing`.
     split: split::BodySplit,
     /// Optional pressure governor (`governor` feature). `None` by default
@@ -1109,26 +1117,6 @@ struct ReceiverState {
     /// shedding ON TOP of the channel-full and byte-budget 503s.
     #[cfg(feature = "governor")]
     pressure: Option<Arc<crate::governor::UnifiedPressure>>,
-}
-
-/// `body` decoded, held to `limit` bytes, on the blocking pool.
-async fn decode_body(
-    codec: Codec,
-    body: bytes::Bytes,
-    mut in_flight: InFlight,
-    limit: usize,
-) -> std::io::Result<(Vec<u8>, InFlight)> {
-    // The job holds the reservation, because it runs on when the client goes.
-    tokio::task::spawn_blocking(move || {
-        let mut decoded = crate::http_server::whole::decode(codec, &body, limit)?;
-        drop(body);
-        // The records wait in it, so it gives back the room it grew into.
-        decoded.shrink_to_fit();
-        in_flight.shrink_to(decoded.capacity());
-        Ok((decoded, in_flight))
-    })
-    .await
-    .map_err(std::io::Error::other)?
 }
 
 /// POST handler that accepts raw bytes and queues their records into the mpsc channel.
@@ -1259,14 +1247,14 @@ async fn ingest(
         .and_then(|v| v.parse::<usize>().ok());
     match declared {
         Some(0) => return empty(),
-        Some(n) if n > state.max_body_bytes => {
+        Some(n) if n > state.limits.max_body_bytes => {
             return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
         }
         _ => {}
     }
     // A body with no Content-Length can run to max_body_bytes.
-    let reserved = declared.unwrap_or(state.max_body_bytes);
-    let Some(mut in_flight) = state.in_flight.try_reserve(reserved) else {
+    let reserved = declared.unwrap_or(state.limits.max_body_bytes);
+    let Some(mut in_flight) = state.limits.budget.try_reserve(reserved) else {
         return budget_spent();
     };
 
@@ -1312,30 +1300,29 @@ async fn ingest(
     let body = if codec == Codec::None {
         body
     } else {
-        // Decoding holds the body and up to `max_body_bytes` decoded at once.
-        // A budget of under twice that decodes to what is left of it.
-        let most = state
-            .max_body_bytes
-            .min(state.in_flight.max_bytes().saturating_sub(body.len()));
-        if !in_flight.try_grow(most) {
-            return budget_spent();
-        }
-        let decoded = match decode_body(codec, body, in_flight, most).await {
-            Ok((decoded, held)) => {
-                in_flight = held;
-                decoded
-            }
-            Err(e) => return undecoded(e.kind()),
+        let sent = Sent {
+            body,
+            in_flight,
+            codec,
+            limits: Arc::clone(&state.limits),
         };
-        if decoded.is_empty() {
+        let plain = match sent.plain().await {
+            Ok(plain) => plain,
+            Err(refusal) => return refused(refusal),
+        };
+        if plain.body.is_empty() {
             return empty();
         }
-        bytes::Bytes::from(decoded)
+        in_flight = plain.in_flight;
+        plain.body
     };
 
     let body_len = body.len();
     let sent = count.and_then(|(_, sent)| sent);
-    let (parts, in_flight) = split_body(state.split.clone(), body, sent, in_flight).await;
+    let (parts, in_flight) = match split_body(state.split.clone(), body, sent, in_flight).await {
+        Ok(split) => split,
+        Err(refusal) => return refused(refusal),
+    };
     let records = match &parts {
         Split::Whole(_) => 1,
         Split::Each(records) => records.len(),
@@ -1414,7 +1401,7 @@ async fn split_body(
     body: bytes::Bytes,
     sent: Option<usize>,
     in_flight: InFlight,
-) -> (Split, InFlight) {
+) -> Result<(Split, InFlight), Refusal> {
     let len = body.len();
     let run = move || {
         let parts = match split.parts(&body, sent) {
@@ -1430,11 +1417,9 @@ async fn split_body(
         (parts, in_flight)
     };
     if len < SPLIT_OFF_WORKER_BYTES {
-        return run();
+        return Ok(run());
     }
-    tokio::task::spawn_blocking(run)
-        .await
-        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    off_worker(run).await
 }
 
 /// Split the records of `parts` into messages and queue them together.
@@ -1532,17 +1517,11 @@ fn capture_cost(captures: &Captures, records: usize) -> usize {
     records.saturating_mul(vector).saturating_add(held_once)
 }
 
-/// The answer for a body that wasn't decoded: too large, a host short of
-/// memory, which the sender retries, or bytes that never will decode.
-fn undecoded(error: std::io::ErrorKind) -> axum::response::Response {
+/// The answer for a body that wasn't decoded or split, counted.
+fn refused(refusal: Refusal) -> axum::response::Response {
     use axum::response::IntoResponse as _;
-    match error {
-        std::io::ErrorKind::FileTooLarge => {
-            axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response()
-        }
-        std::io::ErrorKind::OutOfMemory => shed_503(),
-        _ => axum::http::StatusCode::BAD_REQUEST.into_response(),
-    }
+    refusal.count("http", None);
+    refusal.into_response()
 }
 
 /// The 503 for a spent in-flight budget, counted.
@@ -3021,21 +3000,6 @@ pub(in crate::transport) mod tests {
         assert!(no_hold.start().await.is_err());
     }
 
-    /// Only bytes that can't decode are the sender's fault, so a host short of
-    /// memory gets a status the sender retries.
-    #[test]
-    fn a_body_that_is_not_decoded_is_answered_by_its_cause() {
-        use std::io::ErrorKind;
-        for (error, status) in [
-            (ErrorKind::FileTooLarge, 413),
-            (ErrorKind::OutOfMemory, 503),
-            (ErrorKind::InvalidData, 400),
-            (ErrorKind::UnexpectedEof, 400),
-        ] {
-            assert_eq!(undecoded(error).status().as_u16(), status, "{error:?}");
-        }
-    }
-
     /// The charge for the path captures is one header vector a record plus the
     /// name and value bytes once, and none without captures.
     #[test]
@@ -3652,13 +3616,19 @@ pub(in crate::transport) mod tests {
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
         gzip.write_all(&text).unwrap();
         let body = bytes::Bytes::from(gzip.finish().unwrap());
-        let held = InFlightBudget::new(LIMIT)
-            .unwrap()
-            .try_reserve(LIMIT)
-            .unwrap();
-        let (decoded, held) = decode_body(Codec::Gzip, body, held, LIMIT).await.unwrap();
-        assert_eq!(decoded, text);
-        assert_eq!(held.bytes(), text.len());
+        let limits = ServiceLimits {
+            max_body_bytes: LIMIT,
+            ..ServiceLimits::default()
+        };
+        let sent = Sent {
+            in_flight: limits.budget.try_reserve(body.len()).unwrap(),
+            body,
+            codec: Codec::Gzip,
+            limits: Arc::new(limits),
+        };
+        let plain = sent.plain().await.unwrap();
+        assert_eq!(plain.body, text);
+        assert_eq!(plain.in_flight.bytes(), text.len());
     }
 
     /// A budget below the largest accepted body could never admit one.
@@ -3686,8 +3656,7 @@ pub(in crate::transport) mod tests {
             count: None,
             key_param: None,
             intake,
-            in_flight: InFlightBudget::new(1024).unwrap(),
-            max_body_bytes: 1024,
+            limits: Arc::default(),
             split: split::BodySplit::Single,
             #[cfg(feature = "governor")]
             pressure: None,

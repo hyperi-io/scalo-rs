@@ -48,7 +48,7 @@ use super::{
     body_bytes, log_records,
 };
 use crate::compression::{Codec, Compression};
-use crate::http_server::whole::PART_BYTES;
+use crate::http_server::whole::{CHUNK_BYTES, PART_BYTES};
 use crate::tls::PeerCertificate;
 use crate::tls::test_pki::TestCa;
 use crate::transport::core::capture::Capture;
@@ -566,7 +566,8 @@ async fn a_body_in_parts_is_joined_or_given_back() {
         let waited = tokio::time::timeout(Duration::from_millis(50), async {
             tokio::join!(waiting, async {
                 tokio::task::yield_now().await;
-                let held = 9 + 2 * PART_BYTES;
+                // The second part is small, so it is copied into a chunk.
+                let held = 3 + CHUNK_BYTES + 2 * PART_BYTES;
                 assert_eq!(budget.available(), BUDGET - held, "{protocol:?}");
             })
         });
@@ -669,10 +670,10 @@ async fn a_request_past_its_deadline_is_not_queued() {
     }
 }
 
-/// A body in tiny parts takes more memory than its bytes, and is turned down for
-/// that. Empty parts take none.
+/// A body in tiny parts is copied into chunks, so it takes little more than its
+/// bytes. Empty parts take nothing.
 #[tokio::test]
-async fn tiny_parts_count_against_the_budget() {
+async fn a_body_in_tiny_parts_is_taken() {
     const BUDGET: usize = 256 * 1024;
     let config = OtlpListenConfig {
         max_body_bytes: 64 * 1024,
@@ -689,7 +690,7 @@ async fn tiny_parts_count_against_the_budget() {
         }],
     };
     let body = Bytes::from(body.encode_to_vec());
-    for (step, empty, want) in [(1, 0, 413), (100, 0, 200), (100, 50_000, 200)] {
+    for (step, empty) in [(1, 0), (100, 0), (100, 50_000)] {
         let whole = (0..body.len()).step_by(step);
         let parts = whole.map(|at| Ok(body.slice(at..body.len().min(at + step))));
         let parts = std::iter::repeat_with(|| Ok(Bytes::new()))
@@ -699,10 +700,7 @@ async fn tiny_parts_count_against_the_budget() {
         let request = logs_request(OtlpProtocol::Http, b"", None);
         let request = request.map(|_| Body::new(Parts { parts, ends: true }));
         let got = call(router.clone(), request).await;
-        assert_eq!(
-            got.code, want,
-            "{step} bytes a part, {empty} empty: {got:?}"
-        );
+        assert_eq!(got.code, 200, "{step} bytes a part, {empty} empty: {got:?}");
     }
 }
 
@@ -948,6 +946,10 @@ async fn a_grpc_path_takes_grpc_alone() {
         let got = call(router.clone(), request.body(body).unwrap()).await;
         assert_eq!(got.code, if is_taken { 0 } else { 415 }, "{content_type:?}");
     }
+    let request = Request::post("/v1/logs").header(CONTENT_TYPE, "application/grpc");
+    let request = request.version(http::Version::HTTP_2);
+    let got = router.oneshot(request.body(Body::empty()).unwrap()).await;
+    assert_eq!(got.unwrap().status(), 415, "gRPC on an HTTP path");
 }
 
 /// A request with no room now is told to try again, and one that would never
@@ -1056,7 +1058,7 @@ async fn a_text_of_the_size_it_names_needs_no_room_to_move() {
     }
 }
 
-/// zstd takes the buffer of a text far larger than its body in steps, so under an
+/// The buffer of a text far larger than its body is taken in steps, so under an
 /// app's own small budget the text is held to what leaves room to move.
 #[cfg(feature = "compression")]
 #[tokio::test]
@@ -1075,15 +1077,14 @@ async fn a_text_far_larger_than_its_body_is_held_to_the_room_to_move() {
     }
     .encode_to_vec();
     let zstd = ::zstd::bulk::compress(&plain, 3).unwrap();
-    // gzip makes its one buffer first, and is refused later, for the decoding.
-    for (body, coding, held) in [(zstd, "zstd", true), (gzip(&plain), "gzip", false)] {
+    for (body, coding) in [(zstd, "zstd"), (gzip(&plain), "gzip")] {
         let service = OtlpService::builder(&config, App(|_| OtlpAnswer::stored())).unwrap();
         let budget = InFlightBudget::new(LIMIT).unwrap();
         let router = service.budget(budget.clone()).build().router();
         let got = call(router, logs_request(PROTOCOLS[1], &body, Some(coding))).await;
         assert_eq!(got.code, 413, "{coding}: {got:?}");
         let text = String::from_utf8_lossy(&got.body);
-        assert_eq!(text.contains("once decompressed"), held, "{coding}: {text}");
+        assert!(text.contains("once decompressed"), "{coding}: {text}");
         assert_eq!(budget.available(), LIMIT, "{coding}");
     }
 }

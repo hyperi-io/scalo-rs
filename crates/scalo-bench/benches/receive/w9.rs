@@ -15,13 +15,11 @@
 //! - `<kind>_b1`: one record, where the cost of a request shows.
 //! - `<kind>_b64`: the whole fixture.
 
-use std::rc::Rc;
-
 use bench_harness::{Arm, BatchIteration};
 use scalo::transport::Record;
 
-use crate::digests::{FIRST, UNKEYED};
-use crate::records::{B, digest, fixture, records};
+use crate::digests::{FIRST, FIRST_LINE, UNKEYED};
+use crate::records::{B, digest, first_lines, fixture, records};
 use crate::requests::{Client, Kind, Ready, Receiver};
 
 /// Whether `got` is the fixture's `lines`. Vector's protocol keeps a line's fields
@@ -53,13 +51,13 @@ fn control() -> Arm {
 }
 
 fn arm(name: &'static str, kind: Kind, size: usize) -> Arm {
-    let (n, expected) = if size == 1 {
-        (100_000, FIRST)
-    } else {
-        (30_000, UNKEYED)
+    let (n, expected) = match kind {
+        Kind::Ingest if size == 1 => (100_000, FIRST_LINE),
+        _ if size == 1 => (100_000, FIRST),
+        _ => (30_000, UNKEYED),
     };
     Arm::batch(name, n, size, move || {
-        let lines: Rc<[Vec<u8>]> = fixture().into_iter().take(size).collect();
+        let lines = first_lines(size);
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -77,11 +75,9 @@ fn arm(name: &'static str, kind: Kind, size: usize) -> Arm {
         };
         let first = exchange();
         assert!(is_same(kind, &first, &lines), "{name}: other records came");
-        let whole = digest(&first);
         let iteration: BatchIteration = Box::new(move |_: usize| {
             let got = exchange();
-            let is_whole = digest(&got) == whole;
-            (if is_whole { expected } else { 0 }, got.len() as u64)
+            (digest(&got), got.len() as u64)
         });
         iteration
     })

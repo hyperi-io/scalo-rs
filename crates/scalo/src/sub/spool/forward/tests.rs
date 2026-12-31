@@ -835,6 +835,12 @@ async fn a_full_disk_ends_the_gathering() {
     until(|| !relay.takes_records()).await;
     relay.store(&[record("small")]).await.unwrap();
     assert_eq!(far.stored(1).await, ["small"]);
+    for name in ["reserve", PROBE] {
+        tokio::fs::remove_dir(dir.path().join(name)).await.unwrap();
+    }
+    until(|| relay.takes_records()).await;
+    // What the check of the disk wrote isn't left to age.
+    until(|| relay.status().waiting_blocks == 0).await;
 }
 
 /// What the queue holds at open doesn't wait, nor does what is behind an entry

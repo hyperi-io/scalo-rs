@@ -47,6 +47,10 @@ const MOST_DELETED: usize = 512;
 /// Names of starts nobody has signed for yet, tried from one look.
 const MOST_UNKNOWN: usize = 1024;
 
+/// The longest finished files are compared and deleted before others have a turn at
+/// the reader.
+const TURN: Duration = Duration::from_secs(1);
+
 /// Files that failed and are remembered, for each start of a site.
 const MOST_TROUBLED: usize = 1024;
 
@@ -263,6 +267,8 @@ pub(super) struct Reader {
     /// Why files of a site's unknown starts were rejected, each reason logged once
     /// until a new start of the site is accepted.
     told: BTreeSet<(String, String)>,
+    /// Sites with a start that the disk had no room to note down.
+    unwritten: BTreeSet<String>,
     /// Since when a site's first list has been looked for.
     opened_ms: i64,
     /// When finished files are compared again.
@@ -303,6 +309,7 @@ impl Reader {
             compare_again: Instant::now() + settings.settle,
             quiet: BTreeSet::new(),
             told: BTreeSet::new(),
+            unwritten: BTreeSet::new(),
             opened_ms: epoch_millis(),
             settings,
             keys,
@@ -451,10 +458,20 @@ impl Reader {
         Ok(())
     }
 
-    /// The next file whose records can go out, `None` once the last look at the
-    /// folder has no more. An error is this side's disk.
+    /// Whether the last look at the folder has no more.
+    pub(super) fn is_done(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// The next file whose records can go out. `None` when the last look at the
+    /// folder has no more, or after a while of deletes, since whoever waits for the
+    /// reader has a turn first. An error is this side's disk.
     pub(super) fn next(&mut self) -> io::Result<Option<Checked>> {
-        while let Some(name) = self.queue.pop_front() {
+        let until = Instant::now() + TURN;
+        while !self.queue.is_empty()
+            && Instant::now() < until
+            && let Some(name) = self.queue.pop_front()
+        {
             let origin = (name.site.clone(), name.generation);
             if !self.starts.contains_key(&origin) {
                 let is_manifest = name.part == Part::Manifest;
@@ -517,7 +534,9 @@ impl Reader {
         };
         let start = self.start(origin)?;
         start.ledger.hear(heard, list.last)?;
-        start.trouble.remove(&(false, name.number));
+        // A list before this one is never read again.
+        let is_after = |&(is_manifest, number): &(bool, u64)| is_manifest || number > name.number;
+        start.trouble.retain(|file, _| is_after(file));
         Ok(())
     }
 
@@ -619,15 +638,18 @@ impl Reader {
     /// none and one for a site still to come.
     fn has_place(&self, site: &str) -> bool {
         let most = self.settings.max_open_files;
+        let taken: usize = self.starts.values().map(|start| start.in_hand.len()).sum();
+        if taken >= most {
+            return false;
+        }
         let mut out: BTreeMap<&str, usize> = BTreeMap::new();
         for ((of, _), start) in &self.starts {
             if !start.in_hand.is_empty() {
                 *out.entry(of).or_default() += start.in_hand.len();
             }
         }
-        let taken: usize = out.values().sum();
         let Some(&of_site) = out.get(site) else {
-            return taken < most;
+            return true;
         };
         let has_none = |of: &&String| !out.contains_key(of.as_str());
         let others = self.waiting.iter().filter(has_none).count() + 1;
@@ -657,6 +679,7 @@ impl Reader {
             }
             self.starts.insert(origin.clone(), Start::new(ledger));
             self.told.retain(|(of, _)| of != site);
+            self.unwritten.remove(site);
         }
         self.starts
             .get_mut(origin)
@@ -671,8 +694,16 @@ impl Reader {
         state: SignedFileState,
         why: &str,
     ) {
-        // Nothing more is kept for a start that nothing signed has named.
         let Some(start) = self.starts.get_mut(origin) else {
+            if state == SignedFileState::NoRoom {
+                // It is signed, and this side couldn't note it down.
+                if self.unwritten.insert(origin.0.clone()) {
+                    count_rejected(state);
+                    tracing::warn!(%name, why, "signed files: a file can't be used and is tried again");
+                }
+                return;
+            }
+            // Nothing more is kept for a start that nothing signed has named.
             count_rejected(state);
             if self.told.insert((origin.0.clone(), why.to_owned())) {
                 tracing::warn!(

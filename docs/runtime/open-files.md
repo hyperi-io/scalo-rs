@@ -1,6 +1,6 @@
 # Open-file limit
 
-A service built on `run_app` raises its soft limit on open files to the hard one at start, up to 1,048,576. It logs one line with both numbers, and nothing when there is no room to raise it. When the OS turns the new limit down it logs a warning and runs on with the old one. Windows has no such limit.
+A service built on `run_app` raises its soft limit on open files to the hard one at start, up to 1,048,576, or 10,240 on macOS. It logs one line with both numbers, and nothing when there is no room to raise it. When the OS turns the new limit down it logs a warning and runs on with the old one. Windows has no such limit.
 
 Docker can start a container with a soft limit of 1,024 and a hard one of 524,288. Without the raise, a listener that allows 10,000 connections fails near 1,000.
 

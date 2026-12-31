@@ -32,12 +32,19 @@ if ! command -v jq >/dev/null; then
   exit 2
 fi
 
-if ! [[ "$max" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+if ! jq -en --argjson max "$max" '$max | numbers >= 0' >/dev/null 2>&1; then
   echo "bench-gate: MAX_REGRESSION is a number like 0.05, not '$max'" >&2
   exit 2
 fi
 
-mapfile -t changes < <(find "$dir" -path '*/change/estimates.json' -print | sort)
+if ! found="$(find "$dir" -path '*/change/estimates.json' -print | sort)"; then
+  echo "bench-gate: $dir can't be searched" >&2
+  exit 2
+fi
+changes=()
+while IFS= read -r file; do
+  [[ -z "$file" ]] || changes+=("$file")
+done <<< "$found"
 if (( ${#changes[@]} == 0 )); then
   echo "bench-gate: no change/estimates.json under $dir; run the bench with --baseline first" >&2
   exit 2

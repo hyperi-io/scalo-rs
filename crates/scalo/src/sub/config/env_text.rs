@@ -173,8 +173,10 @@ fn read_apart(text: &str) -> Option<Value> {
     };
     let ascii = ascii?;
     Some(match parsed(&ascii) {
-        // Nothing in it could be read, so it is the text as set.
-        Value::String(_, same) if same == ascii => Value::from(text),
+        // figment has fewer escapes than JSON. Else it is the text as set.
+        Value::String(_, same) if same == ascii => {
+            Value::from(serde_json::from_str(text).unwrap_or_else(|_| text.to_owned()))
+        }
         value => value,
     })
 }

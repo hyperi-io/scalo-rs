@@ -1100,6 +1100,7 @@ async fn a_pickup_folder_of_the_senders_own_is_refused() {
     std::os::unix::fs::symlink(site.path("files/outbox"), &link).unwrap();
     assert!(sender.send_batch(&block("a")).await.is_ok());
     sender.close().await.unwrap();
+    assert!(!site.path("files/picked_up.json").exists());
     let list = site.newest_list(&site.path("files/outbox"));
     assert_eq!((list.last, list.not_picked_up), (1, 1));
 }

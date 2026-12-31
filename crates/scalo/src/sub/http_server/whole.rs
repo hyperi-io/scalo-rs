@@ -12,15 +12,16 @@ use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::{FromRequest, Request};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::request::Parts;
 use http::{HeaderMap, HeaderName};
 use hyper::body::Body as _;
+use tokio::sync::Semaphore;
 
 use super::plain_size::{decoder_needs, named_size, takes_one_buffer};
-use super::service::{Refusal, ServiceLimits, is_grpc};
+use super::service::{Refusal, ServiceLimits};
 use crate::compression::Codec;
-use crate::compression::limited::{buffer_for, read_limited};
+use crate::compression::limited::{RESERVE_PER_BYTE, buffer_for, read_limited};
 #[cfg(feature = "compression")]
 use crate::compression::{Compression, CompressorPool};
 use crate::transport::{BytesKind, InFlight, NoRoom};
@@ -28,6 +29,13 @@ use crate::transport::{BytesKind, InFlight, NoRoom};
 /// What a part of a body takes beside its bytes: its handle, in a list that
 /// doubles as it grows, and its framing in the connection's read buffer.
 pub(crate) const PART_BYTES: usize = 128;
+
+/// A part with fewer bytes than this is copied off the buffer it came in, which
+/// is 8 KiB at least and stays whole while any slice of it is held.
+const OWN_BELOW: usize = 4096;
+
+/// What small parts are copied into.
+pub(crate) const CHUNK_BYTES: usize = 2 * OWN_BELOW;
 
 /// The compressed flag and the length before a gRPC message.
 pub(crate) const GRPC_PREFIX: usize = 5;
@@ -51,7 +59,9 @@ pub(crate) const CODINGS: &str = if cfg!(feature = "compression") {
 ///
 /// The body is read within the service's [`ServiceLimits`], and each part is
 /// reserved from its budget as it arrives. It is as it was sent, so a signature
-/// over it can be checked, and [`plain`](Self::plain) decompresses it.
+/// over it can be checked, and [`plain`](Self::plain) decompresses it. It is for
+/// HTTP: a gRPC call's body has its messages framed, and is a tonic service's to
+/// read.
 ///
 /// ```rust,ignore
 /// async fn hook(State(hook): State<Arc<Hook>>, whole: Whole) -> Result<StatusCode, Refusal> {
@@ -84,7 +94,10 @@ impl<S: Sync> FromRequest<S> for Whole {
         let (mut head, body) = request.into_parts();
         let limits = head.extensions.remove::<Arc<ServiceLimits>>();
         let limits = limits.unwrap_or_else(|| Arc::clone(&UNMOUNTED));
-        let sent = Sent::read(&head.headers, body, is_grpc(&head), limits).await?;
+        let mut sent = Sent::read(&head.headers, body, false, limits).await?;
+        if sent.body.len() < OWN_BELOW {
+            sent.body = Bytes::copy_from_slice(&sent.body);
+        }
         Ok(Self::of(head, sent))
     }
 }
@@ -116,17 +129,36 @@ impl Whole {
         if self.codec == Codec::None {
             return Ok(self);
         }
-        let mut sent = Sent {
+        let sent = Sent {
             body: self.body,
             in_flight: self.in_flight,
             codec: self.codec,
             limits: self.limits,
         };
-        // The job has the reservation, because it runs on when the client goes.
-        let sent = tokio::task::spawn_blocking(move || sent.unpack().map(|()| sent))
-            .await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
-        Ok(Self::of(self.head, sent))
+        Ok(Self::of(self.head, sent.plain().await?))
+    }
+}
+
+/// `work` on the blocking pool, as many at once as there are cores, so that the
+/// pool has threads left for files and names.
+pub(crate) async fn off_worker<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Refusal> {
+    static PLACES: LazyLock<Semaphore> = LazyLock::new(|| {
+        Semaphore::new(std::thread::available_parallelism().map_or(1, usize::from))
+    });
+    // It is never closed.
+    let place = PLACES.acquire().await;
+    let job = move || {
+        let _place = place;
+        work()
+    };
+    match tokio::task::spawn_blocking(job).await {
+        Ok(done) => Ok(done),
+        Err(e) => match e.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => Err(Refusal::busy("the receiver is stopping: send it again")),
+        },
     }
 }
 
@@ -135,10 +167,20 @@ pub(crate) struct Sent {
     pub(crate) body: Bytes,
     pub(crate) in_flight: InFlight,
     pub(crate) codec: Codec,
-    limits: Arc<ServiceLimits>,
+    pub(crate) limits: Arc<ServiceLimits>,
 }
 
 impl Sent {
+    /// The body decompressed on the blocking pool, in a buffer of its size. The
+    /// job has the reservation, because it runs on when the client goes.
+    pub(crate) async fn plain(mut self) -> Result<Self, Refusal> {
+        off_worker(move || {
+            self.unpack(true)?;
+            Ok(self)
+        })
+        .await?
+    }
+
     /// `body` whole, within `limits`.
     pub(crate) async fn read(
         headers: &HeaderMap,
@@ -172,16 +214,22 @@ impl Sent {
         })
     }
 
-    /// Decompress the body here. Call it on the blocking pool.
-    pub(crate) fn unpack(&mut self) -> Result<(), Refusal> {
+    /// Decompress the body here, in a buffer of its size when it `is_kept`. Call
+    /// it on the blocking pool.
+    pub(crate) fn unpack(&mut self, is_kept: bool) -> Result<(), Refusal> {
         let codec = std::mem::replace(&mut self.codec, Codec::None);
         if codec == Codec::None {
             return Ok(());
         }
-        let sent = self.in_flight.bytes();
-        let plain = decompress(codec, &self.body, &self.limits, &mut self.in_flight)?;
+        let before = self.in_flight.bytes();
+        let mut plain = decompress(codec, &self.body, &self.limits, &mut self.in_flight)?;
+        if is_kept {
+            plain.shrink_to_fit();
+        }
+        // The body as sent goes. The app may have reserved more beside it.
+        let held = (before + plain.capacity()).saturating_sub(self.body.len());
         self.body = Bytes::from(plain);
-        self.in_flight.shrink_to(self.in_flight.bytes() - sent);
+        self.in_flight.shrink_to(held);
         Ok(())
     }
 }
@@ -204,6 +252,7 @@ async fn read(
     // Nothing always fits.
     let mut held = limits.budget.try_reserve(0).ok_or_else(out_of_memory)?;
     let mut parts: Vec<Bytes> = Vec::new();
+    let mut small = BytesMut::new();
     let mut read = 0_usize;
     loop {
         let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
@@ -221,9 +270,28 @@ async fn read(
         if read + data.len() > most {
             return Err(too_long());
         }
-        reserve(&mut held, data.len() + PART_BYTES, BytesKind::Arrived)?;
         read += data.len();
-        parts.push(data);
+        // The first is often the whole body, and stays where it is.
+        let is_small = data.len() < OWN_BELOW && read > data.len();
+        if is_small && data.len() <= small.capacity() - small.len() {
+            small.extend_from_slice(&data);
+            continue;
+        }
+        parts.try_reserve(2).map_err(|_| out_of_memory())?;
+        if !small.is_empty() {
+            parts.push(small.split().freeze());
+        }
+        if is_small {
+            reserve(&mut held, CHUNK_BYTES + PART_BYTES, BytesKind::Arrived)?;
+            small = BytesMut::with_capacity(CHUNK_BYTES);
+            small.extend_from_slice(&data);
+        } else {
+            reserve(&mut held, data.len() + PART_BYTES, BytesKind::Arrived)?;
+            parts.push(data);
+        }
+    }
+    if !small.is_empty() {
+        parts.push(small.freeze());
     }
     let body = match parts.len() {
         0 => Bytes::new(),
@@ -298,7 +366,7 @@ fn decompress(
     let fits = limits.max_body_bytes.min(left);
     let named = named_size(codec, body);
     let whole = named
-        .filter(|&size| size <= fits && takes_one_buffer(codec, body, size))
+        .filter(|&size| size <= fits && takes_one_buffer(body, size))
         .unwrap_or_default();
     let most = fits.min(left / 3 * 2).max(whole);
     // A size that lies costs a second try.
@@ -311,7 +379,8 @@ fn decompress(
         in_flight.shrink_to(sent);
         // One that needs more than the budget gets all of it, alone. With none
         // left, one byte is still asked for, and refused.
-        let needed = (decoder.bytes + limit + limit.div_ceil(2)).min(left.max(1));
+        let text = limit.saturating_add(limit.div_ceil(2));
+        let needed = decoder.bytes.saturating_add(text).min(left.max(1));
         reserve(in_flight, needed, BytesKind::ToAllocate)?;
         match decode(codec, body, limit) {
             Ok(plain) => {
@@ -339,12 +408,11 @@ pub(crate) fn decode(codec: Codec, body: &[u8], limit: usize) -> io::Result<Vec<
     let mut decoded = Vec::new();
     match codec {
         Codec::Gzip => {
-            // A gzip body ends with its size, and a false one costs copies.
-            let named = body.last_chunk().map_or(0, |size| {
-                usize::try_from(u32::from_le_bytes(*size)).unwrap_or(limit)
-            });
+            // A false size costs copies.
+            let named = named_size(codec, body).unwrap_or_default();
+            let named = named.min(body.len().saturating_mul(RESERVE_PER_BYTE));
             decoded.try_reserve_exact(buffer_for(named, limit))?;
-            let gzip = flate2::read::MultiGzDecoder::new(body);
+            let gzip = flate2::bufread::MultiGzDecoder::new(body);
             read_limited(gzip, &mut decoded, limit)?;
         }
         #[cfg(feature = "compression")]
@@ -376,5 +444,107 @@ pub(crate) fn body_codec(headers: &http::HeaderMap, name: &HeaderName) -> Option
         "gzip" | "x-gzip" => Some(Codec::Gzip),
         "zstd" if cfg!(feature = "compression") => Some(Codec::Zstd),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write as _;
+
+    use super::*;
+    use crate::transport::InFlightBudget;
+
+    fn gzip(text: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(text).expect("in memory");
+        encoder.finish().expect("in memory")
+    }
+
+    fn limits(most: usize) -> Arc<ServiceLimits> {
+        Arc::new(ServiceLimits {
+            max_body_bytes: most,
+            budget: InFlightBudget::new(4 * most).expect("a budget"),
+            ..ServiceLimits::default()
+        })
+    }
+
+    async fn whole(limits: &Arc<ServiceLimits>, headers: &[(&str, &str)], body: Body) -> Whole {
+        let mut request = http::Request::post("/").version(http::Version::HTTP_2);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request.body(body).expect("a request");
+        request.extensions_mut().insert(Arc::clone(limits));
+        Whole::from_request(request, &()).await.expect("whole")
+    }
+
+    /// A slice keeps the whole buffer it came in, so a small one is copied and
+    /// its buffer goes as the next arrives.
+    #[tokio::test]
+    async fn small_parts_do_not_keep_their_buffers() {
+        const PARTS: usize = 3 * CHUNK_BYTES;
+        let limits = limits(1 << 20);
+        let buffer: Arc<[u8]> = vec![b'x'; CHUNK_BYTES].into();
+        let (kept, budget) = (Arc::clone(&buffer), limits.budget.clone());
+        let parts = (0..PARTS).map(move |at| {
+            assert!(Arc::strong_count(&kept) <= 4, "{at} parts keep theirs");
+            let taken = budget.max_bytes() - budget.available();
+            assert!(taken >= at, "{at} bytes read, {taken} reserved");
+            assert!(
+                taken <= at + 2 * (CHUNK_BYTES + PART_BYTES),
+                "{at}: {taken}"
+            );
+            let part = Bytes::from_owner(Arc::clone(&kept)).slice(..1);
+            Ok::<_, std::convert::Infallible>(hyper::body::Frame::data(part))
+        });
+        let body = Body::new(http_body_util::StreamBody::new(tokio_stream::iter(parts)));
+        let got = whole(&limits, &[], body).await;
+        assert_eq!(got.body, vec![b'x'; PARTS]);
+        assert_eq!(got.in_flight.bytes(), PARTS);
+
+        let one = Body::from(Bytes::from_owner(Arc::clone(&buffer)).slice(..9));
+        let got = whole(&limits, &[], one).await;
+        assert_eq!((&got.body[..], got.in_flight.bytes()), (&[b'x'; 9][..], 9));
+        assert_eq!(
+            Arc::strong_count(&buffer),
+            1,
+            "the first test's parts and this"
+        );
+    }
+
+    /// What the app reserves beside the body is still held once it is
+    /// decompressed, and all of it comes back.
+    #[tokio::test]
+    async fn what_the_app_reserved_stays() {
+        const TEXT: usize = 3000;
+        let limits = limits(1 << 20);
+        let zipped = gzip(&[b'x'; TEXT]);
+        // A route that isn't a gRPC one reads the body as HTTP, whatever it says.
+        for media in ["text/plain", "application/grpc"] {
+            let headers = [("content-encoding", "gzip"), ("content-type", media)];
+            let mut got = whole(&limits, &headers, Body::from(zipped.clone())).await;
+            assert_eq!(got.in_flight.bytes(), zipped.len());
+            assert!(got.in_flight.try_grow(500));
+            let got = got.plain().await.expect("gzip");
+            assert_eq!(got.body, vec![b'x'; TEXT], "{media}");
+            assert_eq!(got.in_flight.bytes(), TEXT + 500, "{media}");
+            drop(got);
+            assert_eq!(limits.budget.available(), limits.budget.max_bytes());
+        }
+    }
+
+    /// A gzip body can name any size, and is taken at its word only as far as its
+    /// own bytes could make.
+    #[test]
+    fn a_small_body_that_names_a_large_size_reserves_little() {
+        const MOST: usize = 16 << 20;
+        let limits = limits(MOST);
+        let size = u32::try_from(MOST).expect("a size").to_le_bytes();
+        assert_eq!(named_size(Codec::Gzip, &size), Some(4 * 1032));
+        let others = limits.budget.try_reserve(3 * MOST + MOST / 2);
+        let mut held = limits.budget.try_reserve(4).expect("room");
+        let refused = decompress(Codec::Gzip, &size, &limits, &mut held).expect_err("no gzip");
+        assert!(refused.message().starts_with("the gzip body"), "{refused}");
+        drop(others);
     }
 }

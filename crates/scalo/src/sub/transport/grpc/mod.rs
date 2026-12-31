@@ -96,6 +96,8 @@ use crate::backoff::Backoff;
 use crate::http_server::Connections;
 use crate::http_server::listen::{GRPC, limit};
 use batch::{BlockId, Body, Framed, Sample};
+use futures_util::FutureExt as _;
+use futures_util::future::{Either, Map};
 use passing::Passing;
 use pending::{Held, Outcome, PendingRegistry};
 use std::collections::{HashMap, VecDeque};
@@ -105,6 +107,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::time::Timeout;
+use tokio::time::error::Elapsed;
 use tonic::codegen::BoxFuture;
 use tonic::{Request, Response, Status};
 
@@ -633,7 +637,10 @@ impl<S: tonic::server::NamedService> tonic::server::NamedService for Timed<S> {
     const NAME: &'static str = S::NAME;
 }
 
+type Served = Result<http::Response<tonic::body::Body>, Infallible>;
 type Answered = BoxFuture<http::Response<tonic::body::Body>, Infallible>;
+/// An answer with a limit, which takes no allocation of its own.
+type Limited = Map<Timeout<Answered>, fn(Result<Served, Elapsed>) -> Served>;
 
 impl<S, B> tower::Service<http::Request<B>> for Timed<S>
 where
@@ -646,23 +653,23 @@ where
 {
     type Response = S::Response;
     type Error = Infallible;
-    type Future = Answered;
+    type Future = Either<Answered, Limited>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
         self.0.poll_ready(cx)
     }
 
-    fn call(&mut self, request: http::Request<B>) -> Answered {
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
         let theirs = request.headers().get("grpc-timeout");
         let theirs = theirs.and_then(|value| super::hold::grpc_timeout(value.to_str().ok()?));
         let answer = self.0.call(request);
         let Some(limit) = self.1.into_iter().chain(theirs).min() else {
-            return answer;
+            return Either::Left(answer);
         };
-        Box::pin(async move {
-            let answer = tokio::time::timeout(limit, answer).await;
+        let answered: fn(Result<Served, Elapsed>) -> Served = |answer| {
             answer.unwrap_or_else(|_| Ok(Status::cancelled("Timeout expired").into_http()))
-        })
+        };
+        Either::Right(tokio::time::timeout(limit, answer).map(answered))
     }
 }
 
@@ -913,14 +920,15 @@ impl GrpcTransport {
                 server: GRPC,
             };
             // Bound when `new()` returns, so a caller can connect at once.
-            server = Some(listen.serve(routes.into_axum_router()).await.map_err(|e| {
+            let listening = listen.bind().await.map_err(|e| {
                 TransportError::Config(match e {
                     ListenError::Tls(e) => format!("gRPC listen_tls: {e}"),
                     ListenError::Bind(e) => format!("failed to bind {addr}: {e}"),
                 })
-            })?);
+            })?;
             // Both reach past this receiver, so nothing after them fails the build.
             bounded::lower_max_entries(config.max_batch_records);
+            server = Some(listening.serve(routes.into_axum_router()));
             // Held bytes near the ceiling hold the same latch the governor's
             // other sources do. Nothing is held while unarmed or disabled.
             #[cfg(feature = "governor")]
@@ -2044,6 +2052,8 @@ impl TransportReceiver for GrpcTransport {
 
         let taken = |m: &Message<GrpcToken>| record_bytes(m.key.as_deref(), &m.payload, &m.headers);
         self.queue_bytes.release(messages.iter().map(taken).sum());
+        #[cfg(feature = "metrics")]
+        report_queued(rx.len());
 
         // Apply inbound filters via the shared partition helper. DLQ entries
         // are returned in the RecvBatch for the caller to route onward.
@@ -2134,6 +2144,12 @@ struct ReceiveQueue {
     pressure: Option<Arc<crate::governor::UnifiedPressure>>,
 }
 
+/// Report how many messages wait in the channel for `recv`.
+#[cfg(feature = "metrics")]
+fn report_queued(messages: usize) {
+    metrics::gauge!("transport_queue_size", "transport" => "grpc").set(messages as f64);
+}
+
 impl ReceiveQueue {
     /// Count a refusal of a push while responses are held: `closed` for a
     /// closed receiver, `full` for a receive queue with no room.
@@ -2165,11 +2181,7 @@ impl ReceiveQueue {
             permit.send(message);
         }
         #[cfg(feature = "metrics")]
-        metrics::gauge!("transport_queue_size", "transport" => "grpc").set(
-            self.sender
-                .max_capacity()
-                .saturating_sub(self.sender.capacity()) as f64,
-        );
+        report_queued(self.sender.max_capacity() - self.sender.capacity());
         Ok(())
     }
 }
@@ -2182,12 +2194,13 @@ impl Take for ReceiveQueue {
     }
 
     async fn take(&self, request: RecordRequest) -> Result<(), Status> {
+        // Its headers go now, not once a held answer is given.
         let RecordRequest {
             records,
             bytes,
             sender_deadline,
             ..
-        } = request;
+        } = { request };
         let count = records.len();
         // Nothing to hold or queue, but a closed receiver still says so.
         if count == 0 {
@@ -2493,6 +2506,46 @@ mod tests {
                     .any(|line| line.contains("left out") && line.contains("events.land")),
                 "no warning names the destination:\n{out}"
             );
+        }
+    }
+
+    /// A service that never answers ends at the sender's deadline or the
+    /// receiver's own limit, whichever is sooner.
+    #[tokio::test(start_paused = true)]
+    async fn the_shorter_deadline_ends_a_call() {
+        #[derive(Clone)]
+        struct Stuck;
+
+        impl tower::Service<http::Request<()>> for Stuck {
+            type Response = http::Response<tonic::body::Body>;
+            type Error = Infallible;
+            type Future = Answered;
+
+            fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn call(&mut self, _: http::Request<()>) -> Answered {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        for (ours, theirs, ends) in [
+            (Some(5), None, 5),
+            (None, Some("2S"), 2),
+            (Some(5), Some("2S"), 2),
+            (Some(2), Some("5S"), 2),
+        ] {
+            let mut request = http::Request::new(());
+            if let Some(theirs) = theirs {
+                let theirs = http::HeaderValue::from_static(theirs);
+                request.headers_mut().insert("grpc-timeout", theirs);
+            }
+            let started = tokio::time::Instant::now();
+            let mut timed = Timed(Stuck, ours.map(Duration::from_secs));
+            let Ok(answer) = tower::Service::call(&mut timed, request).await;
+            assert_eq!(started.elapsed().as_secs(), ends, "{ours:?} {theirs:?}");
+            assert_eq!(answer.headers()["grpc-status"], "1", "{ours:?} {theirs:?}");
         }
     }
 

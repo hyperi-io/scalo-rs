@@ -13,8 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -24,6 +25,9 @@ use super::outbox::{State, names, remove, step};
 use crate::io::{same_file, sync_dir, sync_file, write_durable};
 
 const MARK: &str = "picked_up.json";
+
+/// How long the start waits for the mount to say what `pickup_path` is.
+const MOUNT_ANSWERS: Duration = Duration::from_secs(5);
 
 #[derive(Serialize, Deserialize)]
 struct Mark {
@@ -90,29 +94,20 @@ impl Pickup {
             list: 0,
             _lock: lock,
         };
-        pickup.is_apart().map(|()| pickup)
-    }
-
-    /// Refuse a `to` that is one of the sender's folders, by any path: a file
-    /// copied onto itself counts as a copy, which lets a full disk drop it.
-    fn is_apart(&self) -> io::Result<()> {
-        // One that isn't there yet can be mounted later.
-        let Ok(to) = fs::metadata(&self.to) else {
-            return Ok(());
-        };
-        for ours in &self.ours {
-            if same_file(&fs::metadata(ours)?, &to) {
-                let why = format!("pickup_path is {}, the sender's folder", ours.display());
-                return Err(io::Error::new(ErrorKind::InvalidInput, why));
-            }
+        // A dead mount answers never, and each run asks again.
+        let (tell, told) = mpsc::channel();
+        let (ours, to) = (pickup.ours.clone(), pickup.to.clone());
+        std::thread::spawn(move || tell.send(is_apart(&ours, &to)));
+        match told.recv_timeout(MOUNT_ANSWERS) {
+            Ok(Err(e)) => Err(e),
+            Ok(Ok(())) | Err(_) => Ok(pickup),
         }
-        Ok(())
     }
 
     /// Copy every file after the mark, then the newest list. A mark that can't be
     /// written stops neither: each file copied is one a full disk can lose.
     pub(super) fn run(&mut self) -> io::Result<()> {
-        self.is_apart()?;
+        is_apart(&self.ours, &self.to)?;
         let mut marked = if self.is_marked { Ok(()) } else { self.mark() };
         let last = self.last.load(Ordering::Acquire);
         let (files, newest_list) = look(last, || names(&self.ours[0]))?;
@@ -202,4 +197,19 @@ pub(super) fn look(
     let lists = there.into_iter().filter(|name| name.part == Part::List);
     let newest_list = lists.max_by_key(|name| name.number);
     Ok((files.into_values().collect(), newest_list))
+}
+/// Refuse a `to` that is one of the sender's folders `ours`, by any path: a file
+/// copied onto itself counts as a copy, which lets a full disk drop it.
+fn is_apart(ours: &[PathBuf], to: &Path) -> io::Result<()> {
+    // One that isn't there yet can be mounted later.
+    let Ok(to) = fs::metadata(to) else {
+        return Ok(());
+    };
+    for ours in ours {
+        if same_file(&fs::metadata(ours)?, &to) {
+            let why = format!("pickup_path is {}, the sender's folder", ours.display());
+            return Err(io::Error::new(ErrorKind::InvalidInput, why));
+        }
+    }
+    Ok(())
 }

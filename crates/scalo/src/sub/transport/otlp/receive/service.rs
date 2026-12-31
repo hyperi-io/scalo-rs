@@ -27,7 +27,7 @@ use super::tokens::Tokens;
 use super::wire::{Protocol, Taken, is_grpc};
 use crate::compression::Codec;
 use crate::http_server::service::Checks;
-use crate::http_server::whole::{Sent, reserve};
+use crate::http_server::whole::{Sent, off_worker, reserve};
 use crate::http_server::{Asked, Refusal, Service, ServiceLimits};
 use crate::tls::PeerCertificate;
 use crate::transport::error::TransportResult;
@@ -336,6 +336,10 @@ impl<H: OtlpHandler> OtlpService<H> {
     }
 }
 
+/// When a request's token was looked at, which its sender's own deadline counts.
+#[derive(Clone)]
+struct Started(Instant);
+
 /// The id of the token a request came with.
 #[derive(Clone)]
 struct TokenId(Arc<str>);
@@ -350,6 +354,7 @@ impl<H: OtlpHandler> Service for OtlpService<H> {
     }
 
     async fn sign_in(&self, head: &mut Parts) -> Result<(), Refusal> {
+        let started = Started(Instant::now());
         let Some(tokens) = &self.inner.tokens else {
             return Ok(());
         };
@@ -357,6 +362,7 @@ impl<H: OtlpHandler> Service for OtlpService<H> {
             let needed = "a bearer token this receiver takes is needed";
             Refusal::unauthenticated(rejection, needed)
         })?;
+        head.extensions.insert(started);
         head.extensions.insert(TokenId(id));
         Ok(())
     }
@@ -472,7 +478,8 @@ impl<H: OtlpHandler> Inner<H> {
         body: Body,
         limits: Arc<ServiceLimits>,
     ) -> Result<(usize, OtlpAnswer), Refusal> {
-        let started = Instant::now();
+        let started = head.extensions.remove();
+        let started = started.map_or_else(Instant::now, |Started(at)| at);
         let is_grpc = protocol == Protocol::Grpc;
         let mut sent = Sent::read(&head.headers, body, is_grpc, limits).await?;
         (sent.body, sent.codec) = protocol.message(sent.body, sent.codec)?;
@@ -527,9 +534,7 @@ impl<H: OtlpHandler> Inner<H> {
             return self.decode_now(signal, protocol, sent);
         }
         let inner = Arc::clone(self);
-        tokio::task::spawn_blocking(move || inner.decode_now(signal, protocol, sent))
-            .await
-            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+        off_worker(move || inner.decode_now(signal, protocol, sent)).await?
     }
 
     fn decode_now(
@@ -538,7 +543,7 @@ impl<H: OtlpHandler> Inner<H> {
         protocol: Protocol,
         mut sent: Sent,
     ) -> Result<Decoded, Refusal> {
-        sent.unpack()?;
+        sent.unpack(false)?;
         let Sent {
             // Goes after the body, which it is for.
             mut in_flight,

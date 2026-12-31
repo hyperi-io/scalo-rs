@@ -117,6 +117,11 @@ def digests(text: str) -> str:
         ),
         ("UNKEYED", "Every record with no key.", keyed(lines, lambda _: "")),
         ("FIRST", "The first record, with no key.", keyed(lines[:1], lambda _: "")),
+        (
+            "FIRST_LINE",
+            "The first record with its line end, with no key.",
+            keyed([lines[0] + b"\n"], lambda _: ""),
+        ),
         ("DLQ_SHARE", "Each record's first byte and length.", dlq_share(lines)),
         (
             "WITHOUT_DEBUG",
@@ -162,7 +167,7 @@ def main(argv: list[str]) -> int:
         stale = [
             path
             for path, want in files.items()
-            if not path.is_file() or path.read_text(encoding="utf-8") != want
+            if not path.is_file() or path.read_bytes() != want.encode()
         ]
         for path in stale:
             sys.stderr.write(f"{path} differs from the generator's output\n")

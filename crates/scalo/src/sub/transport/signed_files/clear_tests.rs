@@ -224,15 +224,15 @@ fn a_wait_ends() {
     drain(&mut link.reader(LONG));
     fs::remove_file(link.arrived("a", 1, Part::Data)).unwrap();
     let mut reader = deleting(&link, Duration::from_millis(300));
+    let start = Instant::now();
     look(&mut reader);
     assert_eq!(here(&link), [(1, true)]);
-    let start = Instant::now();
     while !here(&link).is_empty() && start.elapsed() < Duration::from_secs(30) {
         std::thread::sleep(Duration::from_millis(20));
         look(&mut reader);
     }
     assert_eq!(here(&link), []);
-    assert!(start.elapsed() > Duration::from_millis(100));
+    assert!(start.elapsed() >= Duration::from_millis(300));
 }
 
 /// A delete cut off between the two leaves the manifest, which goes later. Each

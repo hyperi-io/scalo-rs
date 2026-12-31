@@ -15,6 +15,7 @@ use bytes::Bytes;
 use http::HeaderMap;
 use tonic::metadata::MetadataMap;
 use tonic::{Extensions, Request, Response, Status};
+use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use super::{batch, proto, sender_deadline};
 use crate::http_server::{Asked, Cause, Refusal, Service, ServiceLimits};
@@ -84,8 +85,9 @@ pub(crate) trait Take: Send + Sync + 'static {
     }
 }
 
-/// The native service, reading and answering in every encoding this build
-/// compiles, within `max_message_size` both ways.
+/// The native service, reading every encoding this build compiles, within
+/// `max_message_size` both ways. An answer is one number, and an encoder costs
+/// more than the rest of a small request, so none is compressed.
 pub(super) fn native_server<T: Take>(
     to: T,
     max_message_size: usize,
@@ -94,7 +96,7 @@ pub(super) fn native_server<T: Take>(
         .max_decoding_message_size(max_message_size)
         .max_encoding_message_size(max_message_size);
     for &encoding in crate::transport::tonic_channel::ACCEPTED_ENCODINGS {
-        server = server.accept_compressed(encoding).send_compressed(encoding);
+        server = server.accept_compressed(encoding);
     }
     server
 }
@@ -116,9 +118,10 @@ impl<T: Take> proto::transport_server::Transport for Native<T> {
                 .get(crate::transport::propagation::TRACEPARENT_HEADER)
                 .map(String::as_str),
         );
-        // A payload that is little of its request would keep the rest, which
-        // isn't counted.
-        if push.payload.len() < prost::Message::encoded_len(&push) / 2 {
+        // It would keep the buffer it came in, or a request it is little of, and
+        // neither is counted.
+        let len = push.payload.len();
+        if len < OWN_BELOW || len < prost::Message::encoded_len(&push) / 2 {
             push.payload = Bytes::copy_from_slice(&push.payload);
         }
         let format = if push.format == i32::from(proto::Format::Auto) {
@@ -136,7 +139,7 @@ impl<T: Take> proto::transport_server::Transport for Native<T> {
             },
         };
         let request = RecordRequest::new(vec![record], metadata, extensions);
-        self.0.take(request.owned()).await?;
+        self.0.take(request).await?;
         Ok(Response::new(proto::PushResponse { accepted: 1 }))
     }
 
@@ -277,8 +280,8 @@ impl<H: RecordHandler> RecordService<H> {
         }
     }
 
-    /// In place of 16 MiB a message and the other defaults. `budget` and
-    /// `body_timeout` do nothing here, because tonic reads the body.
+    /// In place of 16 MiB a message and the other defaults. `budget` does nothing
+    /// here, because tonic reads the body.
     #[must_use]
     pub fn with_limits(mut self, limits: ServiceLimits) -> Self {
         self.limits = limits;
@@ -307,7 +310,11 @@ impl<H: RecordHandler> Service for RecordService<H> {
                 routes.add_service(vector_server(Events(to), max))
             }
         };
-        routes.into_axum_router()
+        let routes = routes.into_axum_router();
+        match self.limits.body_timeout {
+            None => routes,
+            Some(limit) => routes.layer(RequestBodyDeadlineLayer::new(limit)),
+        }
     }
 
     fn limits(&self) -> ServiceLimits {

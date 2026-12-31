@@ -27,6 +27,7 @@ use tokio::time::Instant;
 use tower::{ServiceExt as _, layer::layer_fn, service_fn};
 
 use super::inbound::{Rejection, record_rejection};
+use super::serve::places;
 use super::whole::CODINGS;
 use crate::transport::InFlightBudget;
 
@@ -364,6 +365,7 @@ fn percent_encoded(text: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Asked {
     uri: Uri,
+    version: Version,
     content_type: Option<HeaderValue>,
 }
 
@@ -371,6 +373,7 @@ impl Asked {
     fn of(head: &Parts) -> Self {
         Self {
             uri: head.uri.clone(),
+            version: head.version,
             content_type: head.headers.get(CONTENT_TYPE).cloned(),
         }
     }
@@ -390,16 +393,17 @@ impl Asked {
     /// Whether it is a gRPC call.
     #[must_use]
     pub fn is_grpc(&self) -> bool {
-        self.media_type().is_some_and(is_grpc_media)
+        self.version == Version::HTTP_2 && self.media_type().is_some_and(is_grpc_media)
     }
 }
 
-fn media_type(value: &HeaderValue) -> Option<&str> {
+/// `value` without its parameters.
+pub(crate) fn media_type(value: &HeaderValue) -> Option<&str> {
     Some(value.to_str().ok()?.split(';').next()?.trim())
 }
 
 /// `application/grpc`, and `application/grpc+proto` and the like.
-fn is_grpc_media(media: &str) -> bool {
+pub(crate) fn is_grpc_media(media: &str) -> bool {
     let grpc = "application/grpc";
     let (head, rest) = media.split_at_checked(grpc.len()).unwrap_or((media, ""));
     head.eq_ignore_ascii_case(grpc) && (rest.is_empty() || rest.starts_with('+'))
@@ -418,6 +422,9 @@ pub(crate) fn is_grpc(head: &Parts) -> bool {
 pub fn mount<S: Service>(service: S) -> Router {
     let checks = Arc::new(Checks::new(service));
     let routes = Arc::clone(&checks.service).routes();
+    if !routes.has_routes() {
+        return routes;
+    }
     // axum's own middleware copies and boxes the route more often than this.
     routes.route_layer(layer_fn(move |route: Route| {
         let (checks, route) = (Arc::clone(&checks), Arc::new(route));
@@ -447,7 +454,7 @@ impl<S: Service> Checks<S> {
     pub(crate) fn new(service: S) -> Self {
         let limits = Arc::new(service.limits());
         Self {
-            places: limits.max_requests.map(Semaphore::new),
+            places: limits.max_requests.map(places),
             limits,
             service: Arc::new(service),
         }
@@ -462,7 +469,7 @@ impl<S: Service> Checks<S> {
         let (mut head, body) = request.into_parts();
         let asked = Asked::of(&head);
         let caller = self.service.caller(&head);
-        let time = self.time(&head.headers);
+        let time = self.time(&head);
         let until = time.and_then(|time| Instant::now().checked_add(time));
         let admitted = within(until, pin!(self.admit(&mut head))).await;
         let refusal = match admitted.flatten() {
@@ -509,10 +516,13 @@ async fn within<T>(
 
 impl<S> Checks<S> {
     /// The service's time for a request, or the sender's when it is less.
-    fn time(&self, headers: &HeaderMap) -> Option<Duration> {
+    fn time(&self, head: &Parts) -> Option<Duration> {
         let ours = self.limits.timeout?;
-        let theirs = headers.get("grpc-timeout").and_then(|v| v.to_str().ok());
-        let theirs = theirs.and_then(crate::transport::hold::grpc_timeout);
+        if !is_grpc(head) {
+            return Some(ours);
+        }
+        let theirs = head.headers.get("grpc-timeout");
+        let theirs = theirs.and_then(|v| crate::transport::hold::grpc_timeout(v.to_str().ok()?));
         Some(theirs.map_or(ours, |theirs| theirs.min(ours)))
     }
 
@@ -585,6 +595,7 @@ mod tests {
             (1, "application/grpc+proto", 200, Some("16")),
         ] {
             let request = Request::get("/").header(CONTENT_TYPE, media);
+            let request = request.version(Version::HTTP_2);
             let request = request.body(Body::empty()).unwrap();
             let answer = mount(Closed { places }).oneshot(request).await.unwrap();
             let said = answer.headers().get("grpc-status");
@@ -595,6 +606,102 @@ mod tests {
                 "{places} {media}"
             );
         }
+    }
+
+    /// A service with nothing to answer, or with a time for each request.
+    struct Timed(bool);
+
+    impl Service for Timed {
+        fn name(&self) -> &'static str {
+            "timed"
+        }
+
+        fn routes(self: Arc<Self>) -> Router {
+            if !self.0 {
+                return Router::new();
+            }
+            let answer = || tokio::time::sleep(Duration::from_secs(1));
+            Router::new().route("/", axum::routing::get(answer))
+        }
+
+        fn limits(&self) -> ServiceLimits {
+            ServiceLimits {
+                timeout: Some(Duration::from_secs(5)),
+                ..ServiceLimits::default()
+            }
+        }
+    }
+
+    #[test]
+    fn a_service_with_no_routes_mounts() {
+        assert!(!mount(Timed(false)).has_routes());
+    }
+
+    /// A gRPC sender's deadline is kept, and the same header on an HTTP request
+    /// means nothing.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_grpc_call_brings_a_deadline() {
+        for (version, media, status) in [
+            (Version::HTTP_2, "application/grpc", Some("14")),
+            (Version::HTTP_2, "application/json", None),
+            (Version::HTTP_11, "application/grpc", None),
+        ] {
+            let request = Request::get("/").version(version);
+            let request = request
+                .header(CONTENT_TYPE, media)
+                .header("grpc-timeout", "9m");
+            let request = request.body(Body::empty()).unwrap();
+            let answer = mount(Timed(true)).oneshot(request).await.unwrap();
+            let said = answer.headers().get("grpc-status");
+            let said = said.map(|code| code.to_str().unwrap());
+            assert_eq!((answer.status(), said), (StatusCode::OK, status), "{media}");
+        }
+    }
+
+    /// Takes one request at a time, and answers once it has a permit.
+    struct Slow(Arc<Semaphore>);
+
+    impl Service for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn routes(self: Arc<Self>) -> Router {
+            let answer = move || {
+                let answers = Arc::clone(&self.0);
+                async move { answers.acquire().await.map(drop).unwrap() }
+            };
+            Router::new().route("/", axum::routing::get(answer))
+        }
+
+        fn limits(&self) -> ServiceLimits {
+            ServiceLimits {
+                max_requests: Some(1),
+                ..ServiceLimits::default()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_has_its_place_until_it_is_answered_or_dropped() {
+        let answers = Arc::new(Semaphore::new(0));
+        let router = mount(Slow(Arc::clone(&answers)));
+        let get = || {
+            let request = Request::get("/").body(Body::empty()).unwrap();
+            Box::pin(router.clone().oneshot(request))
+        };
+        let (mut first, mut second) = (get(), get());
+        let wait = Duration::from_millis(20);
+        assert!(tokio::time::timeout(wait, &mut first).await.is_err());
+        assert_eq!(
+            get().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        drop(first);
+        assert!(tokio::time::timeout(wait, &mut second).await.is_err());
+        answers.add_permits(1);
+        assert_eq!(second.await.unwrap().status(), StatusCode::OK);
+        assert_eq!(get().await.unwrap().status(), StatusCode::OK);
     }
 
     #[cfg(feature = "logger")]

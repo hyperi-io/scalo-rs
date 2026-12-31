@@ -1066,7 +1066,7 @@ async fn contradicting_settings_fail_the_build() {
         ),
         (
             "the protocol uses it",
-            &|c| c.stored_count = Some(StoredCount::new(SENT, "Content-Length")),
+            &|c| c.stored_count = Some(StoredCount::new(SENT, "Keep-Alive")),
             false,
         ),
         (

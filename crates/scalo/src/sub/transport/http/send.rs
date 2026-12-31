@@ -550,8 +550,11 @@ impl Sender {
         records: &[(&str, &[u8])],
         deadline: Option<Instant>,
     ) -> SendResult {
-        let left = deadline.map_or(self.send_timeout, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
+        let by = || deadline.unwrap_or_else(|| Instant::now() + self.send_timeout);
+        // The first body's time has the look at the files in it.
+        let mut first = Some(by());
+        let left = first.map_or(Duration::ZERO, |by| {
+            by.saturating_duration_since(Instant::now())
         });
         self.refresh(Check::Due, left / 2).await;
         for run in records.chunk_by(|a, b| a.0 == b.0) {
@@ -572,7 +575,7 @@ impl Sender {
                         "HTTP body framing took none of the records".into(),
                     ));
                 }
-                let by = deadline.unwrap_or_else(|| Instant::now() + self.send_timeout);
+                let by = first.take().unwrap_or_else(by);
                 let result = self.post(destination, body, taken, by).await;
                 if !result.is_ok() {
                     return result;
