@@ -19,9 +19,9 @@ let relay = StoreForward::open(&config, Arc::new(sender)).await?;
 relay.store(&batch.records).await?;
 ```
 
-`sender` is any `TransportSender` whose `Ok` means stored: Kafka with `acks` `all` (with 1, a leader that fails can lose records), gRPC to an armed receiver ([acknowledgements.md](acknowledgements.md)), or OTLP ([otlp.md](../transport/otlp.md)) or HTTP ([http-counted-answer.md](../transport/http-counted-answer.md)) with `stored_count` set.
+`sender` is any `TransportSender` whose `Ok` means stored: Kafka with `acks` `all` (with 1, a leader that fails can lose records), gRPC to an armed receiver with `acknowledgements.enabled` ([acknowledgements.md](acknowledgements.md)), or OTLP ([otlp.md](../transport/otlp.md)) or HTTP ([http-counted-answer.md](../transport/http-counted-answer.md)) with `stored_count` set.
 
-A gRPC receiver that isn't armed and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A record that a `drop` rule in `filters_out` matches is `Ok` too, so it leaves the disk unsent, and only `stored_count` rejects such a rule. A scalo receiver also confirms a record that its own rules dropped or dead-lettered. The warning at open catches none of these. It covers only a sender whose `confirms_delivery` is `None`, which Kafka, gRPC, OTLP and HTTP with `stored_count` never answer. A sender with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
+A gRPC receiver without both and a plain OTLP collector can answer `Ok` with the records in memory alone, and a crash there loses them. A record that a `drop` rule in `filters_out` matches is `Ok` too, so it leaves the disk unsent, and only `stored_count` rejects such a rule. A scalo receiver also confirms a record that its own rules dropped or dead-lettered. The warning at open catches none of these. It covers only a sender whose `confirms_delivery` is `None`, which Kafka, gRPC, OTLP and HTTP with `stored_count` never answer. A sender with a `dlq` rule in `filters_out` doesn't open, because a relay has no dead-letter queue.
 
 ---
 
@@ -97,8 +97,8 @@ With the `metrics` feature:
 | Metric | |
 | --- | --- |
 | `store_forward_link_up` | 0 after a send or read that held the queue, 1 after the next block stored |
-| `store_forward_oldest_seconds` | age of the oldest block on disk, 0 with none |
-| `store_forward_last_stored_timestamp_seconds` | when the far end last stored a block |
+| `store_forward_oldest_seconds` | age of the oldest block on disk, 0 with none. It keeps its last value while that block can't be read |
+| `store_forward_last_stored_timestamp_seconds` | when a block last left with `Ok`, one that a `drop` rule took included |
 | `store_forward_set_aside_total{reason}` | kept aside: `refused`, `damaged` or `undecodable` |
 | `spool_queue_depth` | entries on disk, one for each `store` of records and a few from disk checks |
 

@@ -95,13 +95,13 @@ A block over the collector's size limit goes again in halves, down to single rec
 
 ### A counted answer
 
-A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many records it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. Over HTTP that answer has to be a 200, the one success OTLP has. The two names must differ and can't end in `-bin`. Neither can be in `headers` or `header_files`, or be one the protocol sets, such as `content-length`. With it set:
+A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many log records or metric data points it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. Over HTTP that answer has to be a 200, the one success OTLP has. The two names must differ and can't end in `-bin`. Neither can be in `headers` or `header_files`, or be one the protocol sets, such as `content-length`. With it set:
 
 - every other answer is `Backpressured`, or `RetryAfter` when a success, a 429 or a 502 to 504 named a wait, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
 - a size still halves the block, and a record too big by itself is the one `Reject`
 - an outbound `drop` filter is rejected at build, because it answers `Ok` for a record that was never sent. A `dlq` filter is allowed
 
-`link_fault()` says why the last answer took nothing: `Unconfirmed`, `StatusNotStored` with any 2xx but 200, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. Each start and end is logged once. Logs and metrics have a fault each, and `link_fault()` gives the logs' first. A collector that refuses one block for good holds everything behind it, so alert on it.
+`link_fault()` says why nothing is taken, until an export is. A busy answer leaves it as it was: `Unconfirmed`, `StatusNotStored` with any 2xx but 200, `Refused`, `Misconfigured`, or `ProxyRefused` for the tunnel. Each start and end is logged once. Logs and metrics have a fault each, and `link_fault()` gives the logs' first. A collector that refuses one block for good holds everything behind it, so alert on it.
 
 ## Metrics
 

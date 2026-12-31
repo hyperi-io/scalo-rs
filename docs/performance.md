@@ -16,7 +16,7 @@ Run it on a quiet Linux host with `perf` access, one job at a time.
 4. Run pinned: `env GLIBC_TUNABLES=glibc.malloc.tcache_count=4096 taskset -c 0,2 cargo bench -p scalo-bench --bench instr --features transport-memory,transport-grpc,compression,dlq,tiered-sink,sink-stack -- --default-tool=perf`.
 5. To run one workload, add a filter. It matches the whole `FILE::GROUP::FUNCTION::ID` path, so W4 is `'*::dlq_entry::*'`.
 
-The bench fails when a count isn't N x B, a batch digest differs from the arm's entry in `crates/scalo-bench/benches/instr/digests.rs`, or a thread starts or ends during the run. With `BENCH_ROWS_FILE` set, each arm's teardown appends one `BENCH_ROW` JSON line to it. Without it, step 4 runs the checks and records no row.
+The bench fails when a count isn't N x B, a batch digest differs from the arm's entry in `crates/scalo-bench/benches/instr/digests.rs`, or the process has other threads at the end than at the start. With `BENCH_ROWS_FILE` set, each arm's teardown appends one `BENCH_ROW` JSON line to it. Without it, step 4 runs the checks and records no row.
 
 The target compiles on Windows and macOS to an empty `main`, because Gungraun is Linux only.
 
@@ -62,7 +62,7 @@ W3 turns a batch into its protobuf message. It enters `crates/scalo/src/sub/tran
 | `gzip_b64` | gzip at its default level |
 | `zstd_b64` | zstd at its default level |
 
-W6 is the outbound filter engine, what a sender does to a batch when outbound filters are set. It enters `partition_outbound` in `crates/scalo/src/sub/transport/filter/mod.rs` and the tier-1 rules in `crates/scalo/src/sub/transport/filter/compiled.rs`. `miss_b64`, `drop_b64` and `dlq_b64` are each an A/B against `none_b64`. The expected kept set comes from the fixture text, not the engine. Each arm checks the sender returns `Ok`, or `FilteredDlq` for `dlq_b64`.
+W6 is the outbound filter engine, what a sender does to a batch when outbound filters are set. It enters `partition_outbound` in `crates/scalo/src/sub/transport/filter/mod.rs` and the tier-1 rules in `crates/scalo/src/sub/transport/filter/compiled.rs`. `miss_b64`, `drop_b64` and `dlq_b64` are each an A/B against `none_b64`. The expected kept set comes from the fixture text, not the engine. Each arm checks the engine's result is `Ok`, or `FilteredDlq` for `dlq_b64`.
 
 | Arm | Adds |
 | --- | --- |
@@ -85,7 +85,7 @@ W4 is the DLQ entry, what a service does to dead-letter a batch, up to the NDJSO
 
 `capped_b64` is an A/B against `write_b64`, where a longer record keeps its header and its payload is cut to 1 KiB. Setup checks each written buffer parses back into the fixture's entries. The digest weighs each record's original length and first byte, which a cut payload keeps.
 
-W5 is ingest framing and the spill codec: an NDJSON body framed into records, then each spilled and replayed as the tiered sink does. It enters `Ndjson` in `crates/scalo/src/sub/framing/mod.rs`, and `WorkBatch::from_ndjson`, `Record::encode` and `Record::decode` in `crates/scalo/src/sub/transport/work_batch.rs`. Setup checks `encode_b64`'s frames decode to the fixture.
+W5 is ingest framing and the spill codec: an NDJSON body framed into records, then each encoded and decoded in memory as the tiered sink does. W8 is the disk. It enters `Ndjson` in `crates/scalo/src/sub/framing/mod.rs`, and `WorkBatch::from_ndjson`, `Record::encode` and `Record::decode` in `crates/scalo/src/sub/transport/work_batch.rs`. Setup checks `encode_b64`'s frames decode to the fixture.
 
 | Arm | Adds |
 | --- | --- |

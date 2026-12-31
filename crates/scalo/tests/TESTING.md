@@ -8,7 +8,7 @@ The general rules are hyperi-ai's testing standard (`standards/universal/testing
 | --- | --- | --- |
 | core | locally, every push and PR | `cargo nextest run --all-features` |
 | full | nightly (`schedule` in `.github/workflows/ci.yml`) and before every release (`test.full.required_for_release: true`) | `cargo nextest run --all-features --run-ignored all --ignore-default-filter` |
-| proofs | every push to main and before every release | `cargo kani` |
+| proofs | every push to main that changes more than docs, and before every release | `cargo kani` |
 
 Core is nextest's default selection. The `default-filter` in `.config/nextest.toml` holds every test that needs a real broker, OpenBao or a docker build out of it, bar one main-cases test per service and `kafka_tls_floor`. Full adds those and the `#[ignore]` tests. hyperi-ci runs core on push and PR, and full on the schedule, on a release, or on a dispatch with `test-tier: full`.
 
@@ -16,7 +16,7 @@ The test profile in `Cargo.toml` sets `debug = "line-tables-only"`: panic backtr
 
 Core holds:
 
-- the unit tests in `crates/scalo/src/`, the smoke test and the integration tests that need no server
+- the unit tests in `crates/scalo/src/`, the smoke test and most integration tests that need no server (the filter leaves out whole Kafka modules)
 - `transport_pairs`: the gRPC, HTTP, OTLP, file, syslog, UDP, signed-files (Unix) and Kafka senders, each against its own receiver and both built from config, Kafka on the shared broker
 - `secrets_vault_resolve`: a `vault:` spec resolving a real secret, a missing path and a refused token, on the shared OpenBao
 
@@ -42,6 +42,6 @@ The Kafka pin is `transport::kafka::test_support::KAFKA_IMAGE`, the line the tes
 - Containers carry `io.hyperi.test.suite=scalo-rs-integration`, `io.hyperi.test.run`, and the owner: `owner-host`, `owner-pidns`, `owner-pid`, `owner-start` and `lease-until`. Each create sweeps the suite's containers whose owner has gone on this host, and another host's only once their 4-hour lease has lapsed.
 - Ports bind 127.0.0.1 on the daemon host. An `ssh://` daemon gets an `ssh -L` tunnel per port, and a remote `tcp://` daemon is refused unless `HYPERI_TEST_DOCKER_BIND` names a private address on it.
 
-Tests on the shared instances keep to their own topics (four `test_kafka_*` ones share `scalo-test`), consumer groups and secret paths, unique to the test as well as the process because `cargo test` runs a whole file in one process (`scalo_testkit::unique`, `common::openbao::kv_path(scalo::test_name!())`). A test that stops or pauses its broker holds one alone (`common::kafka::broker_alone`, `shared_service::start_alone`), on a host port kept across the restart: the outage tests and the DLQ tests that take the broker away. A broker-down-at-start test starts its own on a port its client was given first. `broker_alone` names it `<prefix>-integration-<test>-kafka-<attempt>-p<pid>`, and the broker-down-at-start tests leave out the attempt. nextest runs at most three of those at once (`own-broker`). `TlsBroker` is one of its own too, with the certificates from a named openssl container.
+Tests on the shared instances keep to their own topics (four `test_kafka_*` ones share `scalo-test` and its group, and the DLQ ones a warm-up topic), consumer groups and secret paths, unique to the test as well as the process because `cargo test` runs a whole file in one process (`scalo_testkit::unique`, `common::openbao::kv_path(scalo::test_name!())`). A test that stops or pauses its broker holds one alone (`common::kafka::broker_alone`, `shared_service::start_alone`), on a host port kept across the restart: the outage tests and the DLQ tests that take the broker away. A broker-down-at-start test starts its own on a port its client was given first. `broker_alone` names it `<prefix>-integration-<test>-kafka-<attempt>-p<pid>`, and the broker-down-at-start tests leave out the attempt. nextest runs at most three of those at once (`own-broker`). `TlsBroker` is one of its own too, with the certificates from a named openssl container.
 
 The OTLP collector and Prometheus tests start their containers through testcontainers, and the operational tests through `docker run` in their scripts. Each pauses, configures or builds a container for one test, so none can share, and none is yet named for the suite.

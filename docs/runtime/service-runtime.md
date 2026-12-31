@@ -87,9 +87,9 @@ For the default `run` subcommand, `run_app`:
    - Construct `MemoryGuard` from the `memory` config section with the
      `{PREFIX}_MEMORY_*` env vars over it (cgroup auto-detect).
    - Construct the self-regulation governor from the same guard if
-     `governor` is on and not opted out. Built before the worker pool,
-     batch engine, and transports so its pressure and byte budget can
-     reach them.
+     `governor` is on and not opted out. Built before the
+     batch engine, which takes its byte budget, and the receivers,
+     which take its pressure.
    - Construct `ScalingPressure` from cascade if `scaling` is on,
      wire it into the metrics manager.
    - Construct `AdaptiveWorkerPool` from cascade if `worker-pool`

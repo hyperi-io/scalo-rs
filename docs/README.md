@@ -107,7 +107,7 @@ Runtime:
 - [transport/syslog-receiving.md](transport/syslog-receiving.md): the syslog listeners, who they let in, UDP loss.
 - [transport/grpc.md](transport/grpc.md): gRPC `send_batch` blocks joined into one call.
 - [transport/http.md](transport/http.md): HTTP sending: credentials, body framing, compression, failover, proxy, redirects, status answers.
-- [transport/http-counted-answer.md](transport/http-counted-answer.md): an HTTP answer that counts the records it stored.
+- [transport/http-counted-answer.md](transport/http-counted-answer.md): an HTTP answer that counts the records it took.
 - [transport/otlp.md](transport/otlp.md): OTLP log records and metrics to a collector over gRPC or HTTP, and how each answer maps.
 - [transport/otlp-receiving.md](transport/otlp-receiving.md): OTLP received on one port, as a transport or as a service an app mounts.
 - [transport/udp.md](transport/udp.md): records sent one way over UDP, for a network with no path back.

@@ -24,7 +24,7 @@ Both modes take a `&[Record]` slice, chunk it at `max_chunk_size` (default 10 00
 ```mermaid
 flowchart LR
     accTitle: L4 Detail -- Batch engine stages
-    accDescr: For each chunk of records the engine runs the pre-route filters when any are listed, parses each payload by its format, JSON with sonic_rs or MsgPack with rmpv under worker-msgpack, extracts the known fields, then runs the transform in parallel. The parse-error policy defaults to sending the record to the DLQ, and can skip it or stop the batch.
+    accDescr: For each chunk of records the engine runs the pre-route filters when any are listed, parses each payload by its format, JSON with sonic_rs or MsgPack with rmpv under worker-msgpack, extracts the known fields, then runs the transform in parallel. By default a record that fails to parse comes back as an error for the app to dead-letter, and the policy can skip it or stop the batch.
 
     prefilter["Pre-route<br/>filter"]
     parse["Parse JSON<br/>or MsgPack"]

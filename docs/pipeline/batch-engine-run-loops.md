@@ -35,7 +35,7 @@ When the shutdown token fires, the loop closes the source and runs every block i
 - A permanent sink error stops the drain at once and is returned as the run's error, as it is before shutdown.
 - A source that returns nothing for 5 s without reporting `Closed` ends the drain.
 
-The source is closed when the method returns, so the app's own final flush comes after it. Source: [`driver.rs`](../../crates/scalo/src/sub/worker/engine/driver.rs).
+At shutdown the loop closes the source before it returns, and logs a close that fails, so the app's own final flush comes after it. A loop that ends on an error can leave the source open. Source: [`driver.rs`](../../crates/scalo/src/sub/worker/engine/driver.rs).
 
 ---
 
