@@ -858,8 +858,11 @@ fn a_copy_counts_before_its_mark_is_written() {
     assert_eq!(copied.load(Ordering::Relaxed), 3, "the mark says so too");
     let ahead = serde_json::json!({"generation": outbox.generation(), "last": 4});
     fs::write(&mark, ahead.to_string()).unwrap();
-    outbox.pickup(to).unwrap();
+    outbox.pickup(to.clone()).unwrap();
     assert_eq!(copied.load(Ordering::Relaxed), 0, "one ahead of the files");
+    outbox.put(&block("d")).unwrap();
+    outbox.pickup(to).unwrap();
+    assert_eq!(copied.load(Ordering::Relaxed), 0, "nor once they reach it");
 }
 
 /// Stopped at each step, the copies go on where they were, in order, and a file

@@ -2376,7 +2376,8 @@ async fn a_body_that_reads_as_other_records_is_refused() {
 async fn a_counted_receiver_takes_framings_that_keep_a_record_whole() {
     use crate::transport::{AcknowledgementsConfig, StoredCount};
 
-    for &name in crate::framing::BUILT_IN {
+    let names = crate::framing::BUILT_IN.iter().copied();
+    for name in names.chain([crate::transport::http::JSON_FRAMING]) {
         let config = HttpTransportConfig {
             listen: Some("127.0.0.1:0".to_string()),
             stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),

@@ -74,6 +74,11 @@ impl Pickup {
         // One ahead of the files would count the next ones as copied.
         let is_ours = |mark: &Mark| mark.generation == state.generation && mark.last <= state.last;
         let mark = mark.filter(is_ours);
+        if mark.is_none() {
+            // Left there, the files to come would catch up with it.
+            remove(&mark_file)?;
+            sync_dir(root)?;
+        }
         last.store(mark.map_or(0, |mark| mark.last), Ordering::Release);
         let pickup = Self {
             ours,
