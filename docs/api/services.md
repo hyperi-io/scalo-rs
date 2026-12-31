@@ -27,7 +27,7 @@ Everything else has a default to override:
 
 | Method | What it says | Default |
 | --- | --- | --- |
-| `limits` | the `ServiceLimits` below | |
+| `limits` | the `ServiceLimits` below | its own defaults |
 | `sign_in` | who is calling, before the body is read | anyone |
 | `caller` | the address logged with a rejected credential | the peer's |
 | `refuse` | what a `Refusal` looks like to the sender | a gRPC status or an HTTP one |

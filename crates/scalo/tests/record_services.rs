@@ -36,6 +36,12 @@ const TOKEN: &str = "a-token-for-the-record-service";
 #[derive(Default)]
 struct Store {
     taken: Mutex<Vec<RecordRequest>>,
+    /// What came by another way than a record handler.
+    #[cfg_attr(
+        not(all(feature = "transport-otlp", feature = "transport-http")),
+        expect(dead_code, reason = "the test over TLS alone has other senders")
+    )]
+    others: Mutex<Vec<http::HeaderValue>>,
     refusal: Mutex<Option<Refusal>>,
     ready: AtomicBool,
 }
@@ -51,6 +57,19 @@ impl RecordHandler for Store {
 
     fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(all(feature = "transport-otlp", feature = "transport-http"))]
+impl scalo::transport::otlp::OtlpHandler for Store {
+    fn receive(
+        &self,
+        request: scalo::transport::otlp::OtlpRequest,
+    ) -> impl Future<Output = scalo::transport::otlp::OtlpAnswer> + Send {
+        assert_eq!(request.export.len(), 1);
+        let media = request.headers["content-type"].clone();
+        self.others.lock().push(media);
+        ready(scalo::transport::otlp::OtlpAnswer::stored())
     }
 }
 
@@ -284,4 +303,109 @@ async fn a_wrapper_signs_senders_in_for_both_protocols() {
     let taken = store.taken.lock();
     let callers: Vec<_> = taken.iter().map(|r| r.extensions.get::<Caller>()).collect();
     assert_eq!(callers, [Some(&Caller("a site"))]);
+}
+
+/// One port, one certificate and one server for gRPC, Vector, OTLP over gRPC
+/// and HTTP, and a route of the app's own, each with scalo's own sender.
+#[cfg(all(feature = "transport-otlp", feature = "transport-http"))]
+#[tokio::test]
+async fn one_tls_port_serves_every_protocol() {
+    use scalo::http_server::{State, Whole, post};
+    use scalo::tls::{ClientTlsConfig, ServerTlsConfig, TrustChoice};
+    use scalo::transport::otlp::{
+        OtlpConfig, OtlpListenConfig, OtlpProtocol, OtlpService, OtlpTransport,
+    };
+    use scalo::transport::{HttpTransport, HttpTransportConfig};
+
+    struct Hook(Arc<Store>);
+
+    impl Service for Hook {
+        fn name(&self) -> &'static str {
+            "hook"
+        }
+
+        fn routes(self: Arc<Self>) -> Router {
+            Router::new().route("/hook", post(hook)).with_state(self)
+        }
+    }
+
+    async fn hook(State(hook): State<Arc<Hook>>, whole: Whole) -> Result<(), Refusal> {
+        assert_eq!(&whole.plain().await?.body[..], b"{\"a\":1}");
+        hook.0.others.lock().push("the hook".parse().expect("text"));
+        Ok(())
+    }
+
+    let folder = tempfile::tempdir().expect("a folder");
+    let file = |name: &str| folder.path().join(name);
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).expect("a P-384 key");
+    let params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]);
+    let cert = params.and_then(|params| params.self_signed(&key));
+    std::fs::write(file("cert"), cert.expect("a certificate").pem()).expect("written");
+    std::fs::write(file("key"), key.serialize_pem()).expect("written");
+    let tls = ClientTlsConfig {
+        trust: TrustChoice::Bundle,
+        ca_paths: vec![file("cert")],
+        ..ClientTlsConfig::default()
+    };
+
+    let store = Arc::new(Store::default());
+    let address = SocketAddr::from(([127, 0, 0, 1], scalo_testkit::free_port()));
+    let mut config = HttpServerConfig::new(address.to_string());
+    config.tls = Some(ServerTlsConfig {
+        cert_file: Some(file("cert")),
+        key_file: Some(file("key")),
+        ..ServerTlsConfig::default()
+    });
+    let otlp = OtlpService::new(&OtlpListenConfig::default(), Arc::clone(&store));
+    let server = HttpServer::new(config)
+        .service(RecordService::native(Arc::clone(&store)))
+        .service(RecordService::vector(Arc::clone(&store)))
+        .service(otlp.expect("a service"))
+        .service(Hook(Arc::clone(&store)));
+    let (handle, serving) = server
+        .serve_with_handle(Router::new())
+        .await
+        .expect("it starts");
+    tokio::spawn(async move {
+        let _handle = handle;
+        serving.await
+    });
+
+    let url = format!("https://{address}");
+    let sent = [record(None, "{\"a\":1}")];
+    let mut config = GrpcConfig::client(&url);
+    config.tls = Some(tls.clone());
+    let native = GrpcTransport::new(&config).await.expect("a sender");
+    let mut config = HttpTransportConfig::sender(&format!("{url}/hook"));
+    config.tls = tls.clone();
+    let http = HttpTransport::new(&config).await.expect("a sender");
+    let otlp = |protocol| {
+        let config = OtlpConfig {
+            endpoint: url.clone(),
+            protocol,
+            tls: Some(tls.clone()),
+            ..OtlpConfig::default()
+        };
+        OtlpTransport::new(&config).expect("a sender")
+    };
+    let by_grpc = otlp(OtlpProtocol::Grpc);
+    let by_http = otlp(OtlpProtocol::Http);
+    let results = [
+        native.send_batch(&sent).await,
+        http.send_batch(&sent).await,
+        by_grpc.send_batch(&sent).await,
+        by_http.send_batch(&sent).await,
+    ];
+    assert!(results.iter().all(SendResult::is_ok), "{results:?}");
+    let vector = VectorCompatClient::connect_lazy_tls(&url, 5_000, &tls).expect("a client");
+    vector
+        .send_events(&[serde_json::json!({})])
+        .await
+        .expect("taken");
+    assert_eq!(store.taken.lock().len(), 2, "the native and Vector ones");
+    let others = store.others.lock();
+    assert_eq!(
+        others[..],
+        ["the hook", "application/grpc", "application/x-protobuf"]
+    );
 }

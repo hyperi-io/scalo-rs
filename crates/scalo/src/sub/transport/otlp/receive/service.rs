@@ -177,6 +177,12 @@ pub trait OtlpHandler: Send + Sync + 'static {
     fn receive(&self, request: OtlpRequest) -> impl Future<Output = OtlpAnswer> + Send;
 }
 
+impl<H: OtlpHandler> OtlpHandler for Arc<H> {
+    fn receive(&self, request: OtlpRequest) -> impl Future<Output = OtlpAnswer> + Send {
+        H::receive(self, request)
+    }
+}
+
 /// OTLP receiving for an app's own server: gRPC and HTTP, protobuf and JSON,
 /// logs, metrics and traces.
 ///

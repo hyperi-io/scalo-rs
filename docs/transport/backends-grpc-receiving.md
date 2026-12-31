@@ -1,6 +1,6 @@
 # Receiving over gRPC
 
-How the gRPC server takes pushes, what it limits and how it closes. Setup is in [backends-grpc.md](backends-grpc.md) and held responses are in [backends-grpc-holds.md](backends-grpc-holds.md).
+How the gRPC server takes pushes, what it limits and how it closes. Setup is in [backends-grpc.md](backends-grpc.md) and held responses are in [backends-grpc-holds.md](backends-grpc-holds.md). An app that wants each request in a handler of its own, or gRPC beside HTTP on one port, uses `RecordService` ([../api/services.md](../api/services.md)).
 
 ---
 
