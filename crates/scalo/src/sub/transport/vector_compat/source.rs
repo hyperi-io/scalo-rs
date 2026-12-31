@@ -181,15 +181,18 @@ impl Skipped {
 fn payloads_of(events: Vec<event::EventWrapper>) -> Result<(Vec<bytes::Bytes>, Skipped), Status> {
     let mut payloads = Vec::with_capacity(events.len());
     let mut skipped = Skipped::default();
+    let mut json = Vec::new();
     // Each goes once it is JSON: no limit counts them while the answer waits.
     for event in events {
         let Some(json_value) = event_wrapper_to_json(&event) else {
             skipped.add(&event);
             continue;
         };
-        let payload = serde_json::to_vec(&json_value)
+        json.clear();
+        serde_json::to_writer(&mut json, &json_value)
             .map_err(|e| Status::internal(format!("json serialise failed: {e}")))?;
-        payloads.push(bytes::Bytes::from(payload));
+        // A `Vec` that grew would keep up to twice the bytes a payload counts as.
+        payloads.push(bytes::Bytes::copy_from_slice(&json));
     }
     Ok((payloads, skipped))
 }
@@ -230,7 +233,7 @@ impl<T: Take> vector::vector_server::Vector for Events<T> {
         };
         let records = payloads.into_iter().map(record).collect();
         let request = RecordRequest::new(records, metadata, extensions);
-        self.0.take(request).await?;
+        self.0.take(request.held(false)?).await?;
         skipped.count();
         Ok(Response::new(vector::PushEventsResponse {}))
     }

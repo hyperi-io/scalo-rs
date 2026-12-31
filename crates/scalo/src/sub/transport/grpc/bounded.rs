@@ -15,20 +15,26 @@
 //! is an element prost puts in a `Vec` or map: a record, a header, a metadata
 //! entry, a Vector event, a log field, a list item or a metric tag.
 
+use std::cell::Cell;
 use std::marker::PhantomData;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use bytes::Buf;
 use prost::{Message, Name};
+use tokio::task::futures::TaskLocalFuture;
 use tonic::codec::{BufferSettings, Codec, DecodeBuf, Decoder};
 use tonic::{Code, Status};
 use tonic_prost::{ProstDecoder, ProstEncoder};
 
 use super::proto;
-use crate::transport::wire_entries::{MAX_DEPTH, entries};
+use crate::http_server::Refusal;
+use crate::http_server::whole::reserve;
+use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget};
+use crate::transport::wire_entries::{Entries, MAX_DEPTH, entries, widest};
 
 /// The fields of every message the services carry, written by build.rs from
 /// the proto descriptors.
+#[allow(clippy::identity_op, reason = "generated code")]
 mod schema {
     include!(concat!(env!("OUT_DIR"), "/wire_schema.rs"));
 }
@@ -39,36 +45,97 @@ pub(crate) const DEFAULT_MAX_BATCH_RECORDS: usize = 1_000_000;
 /// How the refusal of a message over the cap starts.
 pub(crate) const OVER_CAP: &str = "gRPC message holds";
 
-/// The cap every receiver in the process decodes with: the lowest any has
-/// set, 0 until one starts.
-static MAX_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+/// The most fields a message of the services has in the schema.
+const FIELDS: usize = widest(schema::MESSAGES);
 
-/// Lower the process's cap to a receiver's `max_batch_records`, `0` being no
-/// cap. The generated service builds its codec with `Default`, so the cap
-/// can't be per receiver, and the lowest wins so no receiver loosens another's.
-pub(crate) fn lower_max_entries(max_batch_records: usize) {
-    let max = if max_batch_records == 0 {
-        usize::MAX
-    } else {
-        max_batch_records
-    };
-    let _ = MAX_ENTRIES.try_update(Ordering::Relaxed, Ordering::Relaxed, |cap| {
-        Some(if cap == 0 { max } else { cap.min(max) })
-    });
+/// What a service's calls may decode. Each call carries it to its decoder, as
+/// the generated service builds the codec with `Default`.
+#[derive(Debug, Clone)]
+pub(crate) struct Limits {
+    max_entries: usize,
+    budget: Option<InFlightBudget>,
 }
 
-pub(crate) fn max_entries() -> usize {
-    match MAX_ENTRIES.load(Ordering::Relaxed) {
-        0 => DEFAULT_MAX_BATCH_RECORDS,
-        max => max,
+impl Limits {
+    /// `max_entries` a message, `0` being no cap, reserved from `budget`.
+    pub(crate) fn new(max_entries: usize, budget: Option<InFlightBudget>) -> Self {
+        let max_entries = match max_entries {
+            0 => usize::MAX,
+            max => max,
+        };
+        Self {
+            max_entries,
+            budget,
+        }
     }
+}
+
+impl<S> tower::Layer<S> for Limits {
+    type Service = Limited<S>;
+
+    fn layer(&self, inner: S) -> Limited<S> {
+        Limited {
+            inner,
+            limits: self.clone(),
+        }
+    }
+}
+
+/// A service whose calls decode within [`Limits`].
+#[derive(Debug, Clone)]
+pub(crate) struct Limited<S> {
+    inner: S,
+    limits: Limits,
+}
+
+impl<S: tower::Service<R>, R> tower::Service<R> for Limited<S> {
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = TaskLocalFuture<Call, S::Future>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
+        self.inner.poll_ready(cx)
+    }
+
+    fn call(&mut self, request: R) -> Self::Future {
+        let call = Call {
+            limits: Cell::new(Some(self.limits.clone())),
+            held: Cell::new(None),
+        };
+        CALL.scope(call, self.inner.call(request))
+    }
+}
+
+/// One call to a [`Limited`] service.
+pub(crate) struct Call {
+    /// Taken by the request's decoder, so a client the handler calls doesn't
+    /// decode its answers within them.
+    limits: Cell<Option<Limits>>,
+    held: Cell<Option<Decoded>>,
+}
+
+/// The memory a request's message was decoded in.
+#[derive(Debug)]
+pub(crate) struct Decoded {
+    pub(crate) in_flight: InFlight,
+    /// The message's length.
+    pub(crate) len: usize,
+}
+
+tokio::task_local! {
+    static CALL: Call;
+}
+
+/// What the call's message was decoded in, once. `None` with no budget.
+pub(crate) fn take_decoded() -> Option<Decoded> {
+    CALL.try_with(|call| call.held.take()).ok().flatten()
 }
 
 /// The repeated entries in `wire`, a message of type `M`.
 #[cfg(test)]
 pub(crate) fn entries_of<M: Name>(wire: &[u8]) -> Option<usize> {
     let message = schema::message_index(M::PACKAGE, M::NAME)?;
-    entries::<false>(schema::MESSAGES, message, wire, MAX_DEPTH, usize::MAX)
+    entries::<0>(schema::MESSAGES, message, wire, MAX_DEPTH, usize::MAX)
         .map(|counted| counted.count)
 }
 
@@ -131,11 +198,21 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
     type Error = Status;
 
     fn decode(&mut self, buf: &mut DecodeBuf<'_>) -> Result<Option<U>, Status> {
-        if let Some(message) = self.message {
-            let (wire, len) = (buf.chunk(), buf.remaining());
-            refuse_over(message, wire, len, max_entries(), self.over_cap)?;
-        }
-        self.prost.decode(buf)
+        let Some(message) = self.message else {
+            return self.prost.decode(buf);
+        };
+        let limits = CALL.try_with(|call| call.limits.take()).ok().flatten();
+        let limits = limits.unwrap_or_else(|| Limits::new(DEFAULT_MAX_BATCH_RECORDS, None));
+        let (max, len) = (limits.max_entries, buf.remaining());
+        let Some(budget) = limits.budget.filter(|_| len > 0) else {
+            count::<0>(message, buf.chunk(), len, max, self.over_cap)?;
+            return self.prost.decode(buf);
+        };
+        let counted = count::<FIELDS>(message, buf.chunk(), len, max, self.over_cap)?;
+        let in_flight = hold(&budget, len, counted)?;
+        let decoded = self.prost.decode(buf)?;
+        let _ = CALL.try_with(|call| call.held.set(Some(Decoded { in_flight, len })));
+        Ok(decoded)
     }
 
     fn buffer_settings(&self) -> BufferSettings {
@@ -143,27 +220,37 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
     }
 }
 
-/// `over_cap` for a message of more than `max` entries, and `Internal` (prost's
-/// code) for one that doesn't parse. `chunk` is the whole message, as tonic
-/// decodes from one contiguous buffer.
-fn refuse_over(
+/// Reserve what a message of `len` bytes takes while it is decoded and turned into
+/// records, which is its lists and strings twice.
+fn hold(budget: &InFlightBudget, len: usize, counted: Entries) -> Result<InFlight, Refusal> {
+    let mut in_flight = budget.try_reserve(0).unwrap_or_else(InFlight::uncounted);
+    reserve(&mut in_flight, len, BytesKind::Arrived)?;
+    let lists = counted.held.saturating_mul(2);
+    let more = lists.saturating_add(counted.moved).saturating_add(len);
+    reserve(&mut in_flight, more, BytesKind::ToAllocate)?;
+    Ok(in_flight)
+}
+
+/// What a message holds, or `over_cap` for one of more than `max` entries, and
+/// `Internal` (prost's code) for one that doesn't parse. `chunk` is the whole
+/// message, as tonic decodes from one contiguous buffer.
+fn count<const FIELDS: usize>(
     message: usize,
     chunk: &[u8],
     len: usize,
     max: usize,
     over_cap: Code,
-) -> Result<(), Status> {
+) -> Result<Entries, Status> {
     if chunk.len() < len {
         return Err(Status::internal("gRPC message split across buffers"));
     }
-    let counted = entries::<false>(schema::MESSAGES, message, chunk, MAX_DEPTH, max);
-    match counted.map(|counted| counted.count) {
+    match entries::<FIELDS>(schema::MESSAGES, message, chunk, MAX_DEPTH, max) {
         None => Err(Status::internal("failed to decode gRPC message")),
-        Some(n) if n > max => Err(Status::new(
+        Some(counted) if counted.count > max => Err(Status::new(
             over_cap,
             format!("{OVER_CAP} more repeated entries than max_batch_records ({max})"),
         )),
-        Some(_) => Ok(()),
+        Some(counted) => Ok(counted),
     }
 }
 
@@ -248,16 +335,6 @@ mod tests {
         }
     }
 
-    /// The lowest cap any receiver sets wins, and `0` sets none.
-    #[test]
-    fn the_lowest_receiver_cap_wins() {
-        assert_eq!(max_entries(), DEFAULT_MAX_BATCH_RECORDS);
-        for (set, want) in [(0, usize::MAX), (20, 20), (30, 20), (0, 20), (10, 10)] {
-            lower_max_entries(set);
-            assert_eq!(max_entries(), want, "after {set}");
-        }
-    }
-
     #[test]
     fn refuses_past_the_cap_before_decoding() {
         let wire = batch(4, 1);
@@ -265,12 +342,12 @@ mod tests {
         let over = over_cap::<proto::Batch>();
         assert_eq!(over, Code::OutOfRange);
         for (max, code) in [(8, None), (7, Some(over)), (usize::MAX, None)] {
-            let got = refuse_over(batch, &wire, wire.len(), max, over).err();
+            let got = count::<0>(batch, &wire, wire.len(), max, over).err();
             assert_eq!(got.map(|s| s.code()), code, "max {max}");
         }
-        let split = refuse_over(batch, &wire[..2], wire.len(), 100, over).err();
+        let split = count::<0>(batch, &wire[..2], wire.len(), 100, over).err();
         assert_eq!(split.map(|s| s.code()), Some(Code::Internal));
-        let bad = refuse_over(batch, &[0x0a, 0xff], 2, 100, over).err();
+        let bad = count::<0>(batch, &[0x0a, 0xff], 2, 100, over).err();
         assert_eq!(bad.map(|s| s.code()), Some(Code::Internal));
     }
 
@@ -289,7 +366,7 @@ mod tests {
         let index = index::<proto::Batch>();
         for (what, wire) in [("in a record", in_a_record), ("after", after_records)] {
             for (max, code) in [(10, Code::OutOfRange), (100, Code::Internal)] {
-                let got = refuse_over(index, &wire, wire.len(), max, Code::OutOfRange).err();
+                let got = count::<0>(index, &wire, wire.len(), max, Code::OutOfRange).err();
                 assert_eq!(got.map(|s| s.code()), Some(code), "{what}, max {max}");
             }
         }
@@ -301,7 +378,7 @@ mod tests {
     fn a_message_of_empty_records_is_refused_at_the_default() {
         let wire = [0x0a, 0x00].repeat(8 * 1024 * 1024);
         assert_eq!(entries_of::<proto::Batch>(&wire), Some(8 * 1024 * 1024));
-        let refused = refuse_over(
+        let refused = count::<0>(
             index::<proto::Batch>(),
             &wire,
             wire.len(),
@@ -416,12 +493,12 @@ mod tests {
             assert_eq!(entries_of::<PushEventsRequest>(&wire), Some(600_001));
             let request = index::<PushEventsRequest>();
             let over = over_cap::<PushEventsRequest>();
-            let refused = refuse_over(request, &wire, wire.len(), 600_000, over);
+            let refused = count::<0>(request, &wire, wire.len(), 600_000, over);
             assert_eq!(
                 refused.err().map(|s| s.code()),
                 Some(Code::ResourceExhausted)
             );
-            assert!(refuse_over(request, &wire, wire.len(), 600_001, over).is_ok());
+            assert!(count::<0>(request, &wire, wire.len(), 600_001, over).is_ok());
         }
 
         /// Lists nested past prost's limit fail to parse, not overflow the stack.

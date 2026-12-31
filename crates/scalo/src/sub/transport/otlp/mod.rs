@@ -602,7 +602,7 @@ impl OtlpTransport {
             .map(|v| format!("{v:?} records stored of {sent}"));
         self.unstored
             .of(signal)
-            .note(fault, "otlp", &self.endpoint, said.as_deref());
+            .note(fault, "otlp", &self.endpoint, None, said.as_deref());
         true
     }
 
@@ -628,7 +628,7 @@ impl OtlpTransport {
         let detail = error.to_string();
         self.unstored
             .of(signal)
-            .note(fault, "otlp", &self.endpoint, Some(&detail));
+            .note(fault, "otlp", &self.endpoint, None, Some(&detail));
         SendResult::Backpressured
     }
 
@@ -999,7 +999,7 @@ impl OtlpTransport {
                     let fault = LinkFault::Unconfirmed;
                     self.unstored
                         .of(signal)
-                        .note(fault, "otlp", &self.endpoint, Some(said));
+                        .note(fault, "otlp", &self.endpoint, None, Some(said));
                     retry(retry_after, self.max_retry_delay)
                 }
                 // It may have said that some were refused.

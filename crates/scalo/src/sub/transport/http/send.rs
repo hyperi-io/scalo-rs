@@ -739,7 +739,7 @@ impl Sender {
                     if let Some(tls) = tls {
                         // A handshake began, so the proxy opened the tunnel.
                         target.is_refused.store(false, Ordering::Relaxed);
-                        faults.unstored(LinkFault::Misconfigured, &shown);
+                        faults.unstored(LinkFault::Misconfigured, None, &shown);
                         reasons.push(format!("{shown}: TLS: {tls}"));
                         continue;
                     }
@@ -802,7 +802,7 @@ impl Sender {
                     reasons.push(format!("{shown}: HTTP {status}"));
                 }
                 Answer::Unstored(fault) => {
-                    faults.unstored(fault, &shown);
+                    faults.unstored(fault, Some(status), &shown);
                     HttpTransport::count_backpressured();
                     retry = true;
                     wait = wait.max(retry_after(response.headers(), self.max_retry_after));
@@ -819,7 +819,7 @@ impl Sender {
                     retry |= is_renewed || is_checking;
                     tracing::warn!(endpoint = %shown, records, status = status.as_u16(), "HTTP endpoint refused the request");
                     if !is_renewed {
-                        faults.unstored(LinkFault::Misconfigured, &shown);
+                        faults.unstored(LinkFault::Misconfigured, Some(status), &shown);
                     }
                     HttpTransport::count_send_error();
                     reasons.push(format!("{shown}: HTTP {status}"));
@@ -864,12 +864,13 @@ struct Faults<'a> {
     /// The first refused tunnel.
     tunnel: Option<ProxyRefused>,
     /// Why the first endpoint that answered stored nothing.
-    unstored: Option<(LinkFault, reqwest::Url)>,
+    unstored: Option<(LinkFault, Option<StatusCode>, reqwest::Url)>,
 }
 
 impl Faults<'_> {
-    fn unstored(&mut self, fault: LinkFault, shown: &reqwest::Url) {
-        self.unstored.get_or_insert_with(|| (fault, shown.clone()));
+    fn unstored(&mut self, fault: LinkFault, status: Option<StatusCode>, shown: &reqwest::Url) {
+        self.unstored
+            .get_or_insert_with(|| (fault, status, shown.clone()));
     }
 }
 
@@ -885,9 +886,10 @@ impl Drop for Faults<'_> {
             return;
         }
         self.sender.note_tunnels(self.tunnel.as_ref());
-        if let Some((fault, shown)) = &self.unstored {
+        if let Some((fault, status, shown)) = &self.unstored {
             let unstored = &self.sender.unstored;
-            unstored.note(*fault, "http", shown.as_str(), None);
+            let status = status.map(|status| status.as_u16());
+            unstored.note(*fault, "http", shown.as_str(), status, None);
         }
     }
 }

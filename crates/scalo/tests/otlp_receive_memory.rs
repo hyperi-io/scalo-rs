@@ -1,13 +1,13 @@
 // Project:   scalo
 // File:      crates/scalo/tests/otlp_receive_memory.rs
-// Purpose:   An OTLP request holds no more memory than it has reserved
+// Purpose:   A request holds no more memory than it has reserved
 // Language:  Rust
 //
 // License:   Apache-2.0
 // Copyright: (c) 2026 HYPERI PTY LIMITED
 
-//! `OtlpService` reserves what a request takes before it decodes it, so an app
-//! can answer for its memory. The allocator compares the two at each
+//! `OtlpService` and `RecordService` reserve what a request takes before they
+//! decode it, so an app can answer for its memory. The allocator compares the two at each
 //! allocation. This test owns the global allocator, so it is its own binary.
 #![cfg(feature = "transport-otlp")]
 
@@ -18,8 +18,12 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use axum::body::Body;
 use http::Request;
+#[cfg(feature = "transport-grpc-vector-compat")]
+use scalo::http_server::{Refusal, Service as _, ServiceLimits};
 use scalo::transport::otlp::{OtlpAnswer, OtlpHandler, OtlpListenConfig, OtlpRequest, OtlpService};
 use scalo::transport::{ByteHold, ByteSource, BytesKind, InFlightBudget, NoRoom};
+#[cfg(feature = "transport-grpc-vector-compat")]
+use scalo::transport::{RecordHandler, RecordRequest, RecordService};
 use tower::ServiceExt as _;
 
 /// What the service takes beside the request, in bytes.
@@ -137,6 +141,16 @@ impl OtlpHandler for App {
         drop(request.export);
         drop(request.in_flight);
         std::future::ready(OtlpAnswer::stored())
+    }
+}
+
+#[cfg(feature = "transport-grpc-vector-compat")]
+impl RecordHandler for App {
+    fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send {
+        live(0);
+        drop(request.records);
+        drop(request.in_flight);
+        std::future::ready(Ok(()))
     }
 }
 
@@ -744,6 +758,188 @@ fn copied_json_cases() -> Vec<Case> {
     ]
 }
 
+#[cfg(feature = "transport-grpc-vector-compat")]
+const BATCH: &str = "/scalo.transport.v1.Transport/RouteBatch";
+#[cfg(feature = "transport-grpc-vector-compat")]
+const PUSH: &str = "/scalo.transport.v1.Transport/Push";
+#[cfg(feature = "transport-grpc-vector-compat")]
+const EVENTS: &str = "/vector.Vector/PushEvents";
+
+/// Messages for `RecordService`, native and Vector.
+#[cfg(feature = "transport-grpc-vector-compat")]
+fn record_cases() -> Vec<Case> {
+    // A map keeps one entry of each key.
+    let map = |field: u8, value: &[u8], n: usize| -> Vec<u8> {
+        let entry = |n: usize| [nest(1, format!("k{n}").as_bytes()), nest(2, value)].concat();
+        (0..n).flat_map(|n| nest(field, &entry(n))).collect()
+    };
+    let text = nest(1, b"GET /index.html 200 in 12 ms, 5120 bytes for a browser");
+    let header = [nest(1, b"content-type"), nest(2, b"application/json")].concat();
+    let record = [
+        nest(1, &[b'x'; 400]),
+        nest(2, b"events.land"),
+        nest(3, &header).repeat(2),
+    ]
+    .concat();
+    let short = [nest(1, b"k"), nest(2, b"v")].concat();
+    let nested_map = within(&[7], &map(1, &nest(1, b"v"), 1));
+    vec![
+        ("ordinary batch", BATCH, nest(1, &record).repeat(1000)),
+        ("a batch of 20", BATCH, nest(1, &nest(2, b"key")).repeat(20)),
+        ("empty batch records", BATCH, empties(1, DOUBLED)),
+        ("a full batch list", BATCH, empties(1, DOUBLED - 1)),
+        ("empty headers", BATCH, nest(1, &empties(3, DOUBLED))),
+        (
+            "headers in records",
+            BATCH,
+            nest(1, &empties(3, 257)).repeat(257),
+        ),
+        (
+            "short headers",
+            BATCH,
+            nest(1, &nest(3, &short).repeat(DOUBLED)),
+        ),
+        ("short keys", BATCH, nest(1, &nest(2, b"k")).repeat(DOUBLED)),
+        (
+            "one large record",
+            BATCH,
+            nest(1, &nest(1, &vec![b'x'; 4 << 20])),
+        ),
+        (
+            "a batch cut off",
+            BATCH,
+            [empties(1, DOUBLED), vec![0x0a, 9]].concat(),
+        ),
+        (
+            "ordinary push",
+            PUSH,
+            [nest(1, &vec![b'x'; 100_000]), map(3, b"v", 3)].concat(),
+        ),
+        ("push metadata", PUSH, map(3, b"v", DOUBLED)),
+        (
+            "ordinary events",
+            EVENTS,
+            nest(1, &nest(1, &map(1, &text, 10))).repeat(1000),
+        ),
+        ("empty events", EVENTS, empties(1, DOUBLED)),
+        (
+            "empty logs",
+            EVENTS,
+            nest(1, &empties(1, 1)).repeat(DOUBLED),
+        ),
+        (
+            "a log's fields",
+            EVENTS,
+            within(&[1, 1], &map(1, &[], DOUBLED)),
+        ),
+        (
+            "logs of one field",
+            EVENTS,
+            nest(1, &nest(1, &map(1, &text, 1))).repeat(DOUBLED),
+        ),
+        (
+            "maps of one field",
+            EVENTS,
+            within(&[1, 1], &map(1, &nested_map, DOUBLED)),
+        ),
+        (
+            "an array of values",
+            EVENTS,
+            within(&[1, 1, 2, 8], &empties(1, DOUBLED)),
+        ),
+        (
+            "arrays of one value",
+            EVENTS,
+            within(
+                &[1, 1, 2, 8],
+                &nest(1, &within(&[8], &empties(1, 1))).repeat(DOUBLED),
+            ),
+        ),
+        (
+            "metrics' tags",
+            EVENTS,
+            within(&[1, 2], &map(3, b"v", DOUBLED)),
+        ),
+        (
+            "metrics' sample rates",
+            EVENTS,
+            within(&[1, 2, 8], &nest(2, &vec![1; DOUBLED])),
+        ),
+        (
+            "metrics' samples",
+            EVENTS,
+            within(&[1, 2, 12], &empties(1, DOUBLED)),
+        ),
+    ]
+}
+
+/// As [`measure`], for a gRPC message, its status being gRPC's.
+#[cfg(feature = "transport-grpc-vector-compat")]
+async fn measure_record(path: &str, message: &[u8]) -> (isize, isize, isize, u16) {
+    let mut limits = ServiceLimits::default();
+    limits.budget = InFlightBudget::from_source(Arc::new(Total));
+    let router = if path == EVENTS {
+        Arc::new(RecordService::vector(App).with_limits(limits)).routes()
+    } else {
+        Arc::new(RecordService::native(App).with_limits(limits)).routes()
+    };
+    let len = u32::try_from(message.len()).unwrap().to_be_bytes();
+    let body = [&[0], len.as_slice(), message].concat();
+    let sent = signed(body.len());
+    let request = Request::post(path)
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(Body::from(body))
+        .unwrap();
+    let answer = tally(sent, router.oneshot(request)).await.unwrap();
+    let status = answer.headers().get("grpc-status");
+    let status = status.map_or(0, |status| status.to_str().unwrap().parse().unwrap());
+    tallied(status)
+}
+
+/// Count what `answer` allocates and reserves, for a body of `sent` bytes.
+async fn tally<T>(sent: isize, answer: impl Future<Output = T>) -> T {
+    for count in [&SENT, &LIVE, &PEAK, &RESERVED, &MOST_RESERVED] {
+        count.store(sent, Ordering::SeqCst);
+    }
+    OVER.store(0, Ordering::SeqCst);
+    ARMED.store(true, Ordering::SeqCst);
+    let answer = answer.await;
+    ARMED.store(false, Ordering::SeqCst);
+    answer
+}
+
+fn tallied(status: u16) -> (isize, isize, isize, u16) {
+    let load = |count: &AtomicIsize| count.load(Ordering::SeqCst);
+    (load(&OVER), load(&PEAK), load(&MOST_RESERVED), status)
+}
+
+/// tonic reads the message, so what isn't reserved is the message as it comes: in
+/// the body, and in a buffer that doubles.
+#[cfg(feature = "transport-grpc-vector-compat")]
+#[tokio::test]
+async fn records_hold_no_more_than_they_reserved() {
+    let mut over = Vec::new();
+    for (name, path, message) in record_cases() {
+        let sent = signed(message.len());
+        let (beyond, live, reserved, status) = measure_record(path, &message).await;
+        let want = if name.ends_with("cut off") { 13 } else { 0 };
+        assert_eq!(status, want, "{name}");
+        let is_reserved = SENT.load(Ordering::SeqCst) == 0;
+        assert_eq!(is_reserved, want == 0, "{name}");
+        println!("{name}: {sent} sent, {live} live, {reserved} reserved, {beyond} beyond");
+        if name.starts_with("ordinary") && reserved > 3 * live {
+            over.push(format!("{name}: {reserved} reserved for {live}"));
+        }
+        if beyond > 2 * sent + 5 * SERVICE {
+            over.push(format!(
+                "{name}: {beyond} bytes beyond the {reserved} reserved"
+            ));
+        }
+    }
+    assert!(over.is_empty(), "{over:#?}");
+}
+
 /// Hand `body` to the service. Returns the most that was live beyond what was
 /// reserved, then the most of each, and the answer's status.
 async fn measure(
@@ -763,21 +959,10 @@ async fn measure(
         .header("content-encoding", coding)
         .body(Body::from(body.into_vec()))
         .unwrap();
-    for count in [&SENT, &LIVE, &PEAK, &RESERVED, &MOST_RESERVED] {
-        count.store(sent, Ordering::SeqCst);
-    }
-    OVER.store(0, Ordering::SeqCst);
-    ARMED.store(true, Ordering::SeqCst);
-    let response = router.oneshot(request).await.unwrap();
-    ARMED.store(false, Ordering::SeqCst);
-    assert_eq!(
-        SENT.load(Ordering::SeqCst),
-        0,
-        "the body was never reserved"
-    );
-    let load = |count: &AtomicIsize| count.load(Ordering::SeqCst);
-    let status = response.status().as_u16();
-    (load(&OVER), load(&PEAK), load(&MOST_RESERVED), status)
+    let response = tally(sent, router.oneshot(request)).await.unwrap();
+    let left = SENT.load(Ordering::SeqCst);
+    assert_eq!(left, 0, "the body was never reserved");
+    tallied(response.status().as_u16())
 }
 
 /// Lists, strings and numbers that have just moved to a larger buffer, on both

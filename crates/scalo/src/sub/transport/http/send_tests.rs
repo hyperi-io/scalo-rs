@@ -791,6 +791,37 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
     assert!(build_error(&bad).await.contains("success_status 42"));
 }
 
+/// A counted sender logs the status that stored nothing, once until it changes.
+#[cfg(feature = "logger")]
+#[tokio::test]
+async fn a_refusal_of_a_counted_send_is_logged_with_its_status() {
+    use crate::transport::StoredCount;
+
+    let left = Arc::new(Mutex::new(vec![404, 401, 401, 422, 400, 400]));
+    let server = Server::start(move |_| reply(left.lock().unwrap().pop().unwrap(), &[])).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let writer = Mutex::new(file.reopen().unwrap());
+    let subscriber = tracing_subscriber::fmt().with_ansi(false);
+    let subscriber = subscriber.with_writer(writer).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let sender = sender(&HttpTransportConfig {
+        stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
+        ..HttpTransportConfig::sender(&server.url())
+    })
+    .await;
+    for _ in 0..6 {
+        let _ = sender.send("", "{}".into()).await;
+    }
+    let log = tokio::fs::read_to_string(file.path()).await.unwrap();
+    let faults = log
+        .lines()
+        .filter(|line| line.contains("the records aren't stored"));
+    let statuses: Vec<&str> = faults
+        .filter_map(|line| line.split_once("status=")?.1.split(' ').next())
+        .collect();
+    assert_eq!(statuses, ["400", "422", "401", "404"], "{log}");
+}
+
 /// A 2xx left out of `success_status` is a link fault that names the status
 /// until a send is stored. Readiness stands.
 #[tokio::test]

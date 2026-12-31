@@ -261,6 +261,9 @@ impl InFlightBudget {
 pub struct InFlight(Held);
 
 enum Held {
+    /// Of a request with no budget to count against.
+    #[cfg(feature = "transport-grpc")]
+    Uncounted,
     Permit {
         permit: OwnedSemaphorePermit,
         max_bytes: usize,
@@ -278,10 +281,17 @@ impl Debug for InFlight {
 }
 
 impl InFlight {
+    #[cfg(feature = "transport-grpc")]
+    pub(crate) const fn uncounted() -> Self {
+        Self(Held::Uncounted)
+    }
+
     /// The bytes reserved.
     #[must_use]
     pub fn bytes(&self) -> usize {
         match &self.0 {
+            #[cfg(feature = "transport-grpc")]
+            Held::Uncounted => 0,
             Held::Permit { permit, .. } => permit.num_permits(),
             Held::Hold { hold, .. } => hold.bytes(),
         }
@@ -305,6 +315,8 @@ impl InFlight {
         }
         let needed = self.bytes().checked_add(bytes);
         let most = match &self.0 {
+            #[cfg(feature = "transport-grpc")]
+            Held::Uncounted => return Ok(()),
             Held::Permit { max_bytes, .. } => *max_bytes,
             Held::Hold { source, .. } => source.max_bytes(),
         };
@@ -315,6 +327,8 @@ impl InFlight {
             )));
         }
         match &mut self.0 {
+            #[cfg(feature = "transport-grpc")]
+            Held::Uncounted => Ok(()),
             Held::Permit { permit, .. } => {
                 let more = acquire(permit.semaphore(), bytes).ok_or_else(|| {
                     NoRoom::now("the receiver holds as many bytes as it may: send it again")
@@ -329,6 +343,8 @@ impl InFlight {
     /// Give back all but `bytes`.
     pub fn shrink_to(&mut self, bytes: usize) {
         match &mut self.0 {
+            #[cfg(feature = "transport-grpc")]
+            Held::Uncounted => {}
             Held::Permit { permit, .. } => {
                 drop(permit.split(permit.num_permits().saturating_sub(bytes)));
             }

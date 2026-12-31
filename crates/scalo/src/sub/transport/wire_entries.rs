@@ -22,23 +22,26 @@ pub(crate) type Schema = [&'static [(u32, usize, Option<usize>)]];
 
 /// In a [`Schema`], varints packed into one field. Each takes 8 bytes decoded
 /// and as little as one on the wire, so 32 of them count as an entry.
-#[cfg(feature = "transport-otlp")]
 pub(crate) const PACKED: usize = usize::MAX;
-#[cfg(not(feature = "transport-otlp"))]
-const PACKED: usize = usize::MAX;
 
 /// In a [`Schema`], 8-byte numbers packed into one field. They count as no
 /// entry, since each takes as much on the wire.
-#[cfg(feature = "transport-otlp")]
 pub(crate) const FIXED: usize = usize::MAX - 1;
-#[cfg(not(feature = "transport-otlp"))]
-const FIXED: usize = usize::MAX - 1;
 
 /// prost's nesting limit below the root, past which it refuses a message anyway.
 pub(crate) const MAX_DEPTH: u32 = 100;
 
-/// The most fields a message can have in the schema of a sized count.
-pub(crate) const MAX_SIZED_FIELDS: usize = 8;
+/// The most fields a message of `schema` has.
+pub(crate) const fn widest(schema: &Schema) -> usize {
+    let (mut most, mut at) = (0, 0);
+    while at < schema.len() {
+        if schema[at].len() > most {
+            most = schema[at].len();
+        }
+        at += 1;
+    }
+    most
+}
 
 /// What a message holds, nested messages included.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -92,11 +95,12 @@ impl Field {
     }
 }
 
-/// The repeated entries in the `wire` bytes of `schema[message]`, and with
-/// `SIZED` what they take. `None` when the bytes don't parse or nest more than
+/// The repeated entries in the `wire` bytes of `schema[message]`, and what they
+/// take where `FIELDS` is the most fields a message of the schema has, 0 leaving
+/// that out. `None` when the bytes don't parse or nest more than
 /// `depth` levels below it. The count ends past `max`, whatever follows, so a
 /// message far over it costs no more to refuse than one just over.
-pub(crate) fn entries<const SIZED: bool>(
+pub(crate) fn entries<const FIELDS: usize>(
     schema: &Schema,
     message: usize,
     mut wire: &[u8],
@@ -104,7 +108,8 @@ pub(crate) fn entries<const SIZED: bool>(
     max: usize,
 ) -> Option<Entries> {
     let fields = schema.get(message)?;
-    let mut sizes = [Field::default(); MAX_SIZED_FIELDS];
+    let is_sized = const { FIELDS > 0 };
+    let mut sizes = [Field::default(); FIELDS];
     let (mut total, mut moved) = (0_usize, 0_usize);
     let mut last_skipped = 0;
     while wire.has_remaining() && total <= max {
@@ -120,10 +125,10 @@ pub(crate) fn entries<const SIZED: bool>(
             // A packed field's number can come by itself.
             if let Some((at, (_, _, Some(kind @ (PACKED | FIXED))))) = field {
                 total = total.checked_add(usize::from(kind == PACKED))?;
-                if SIZED {
+                if is_sized {
                     sizes.get_mut(at)?.len += 1;
                 }
-            } else if SIZED && wire_type == WireType::LengthDelimited {
+            } else if is_sized && wire_type == WireType::LengthDelimited {
                 // A string that comes again can move to a larger buffer.
                 if tag <= last_skipped {
                     moved = moved.max(left - wire.len());
@@ -139,7 +144,7 @@ pub(crate) fn entries<const SIZED: bool>(
             Some(PACKED) => {
                 total = total.checked_add(len.div_ceil(32))?;
                 // A varint ends in its one byte without the high bit.
-                if SIZED {
+                if is_sized {
                     body.iter().filter(|byte| byte.is_ascii()).count()
                 } else {
                     0
@@ -153,11 +158,11 @@ pub(crate) fn entries<const SIZED: bool>(
             total = total.checked_add(list)?;
             if let Some(nested) = nested {
                 let left = max.saturating_sub(total);
-                inner = entries::<SIZED>(schema, nested, body, depth.checked_sub(1)?, left)?;
+                inner = entries::<FIELDS>(schema, nested, body, depth.checked_sub(1)?, left)?;
                 total = total.checked_add(inner.count)?;
             }
         }
-        if SIZED {
+        if is_sized {
             let field = sizes.get_mut(at)?;
             field.len += list;
             field.times += usize::from(size == 0);
@@ -167,7 +172,7 @@ pub(crate) fn entries<const SIZED: bool>(
         }
     }
     let mut held = 0_usize;
-    if SIZED {
+    if is_sized {
         for (field, &(_, size, _)) in sizes.iter().zip(*fields) {
             let (more, old) = field.total(size);
             held = held.saturating_add(more);

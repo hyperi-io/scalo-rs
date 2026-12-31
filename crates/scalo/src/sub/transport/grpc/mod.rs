@@ -99,7 +99,11 @@ use batch::{BlockId, Body, Framed, Sample};
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, Map};
 use passing::Passing;
+// build.rs needs it, and one feature turns it on for both. The library reads it
+// for Vector's protocol.
 use pending::{Held, Outcome, PendingRegistry};
+#[cfg(not(feature = "transport-grpc-vector-compat"))]
+use prost_types as _;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -926,9 +930,9 @@ impl GrpcTransport {
                     ListenError::Bind(e) => format!("failed to bind {addr}: {e}"),
                 })
             })?;
-            // Both reach past this receiver, so nothing after them fails the build.
-            bounded::lower_max_entries(config.max_batch_records);
-            server = Some(listening.serve(routes.into_axum_router()));
+            let limits = bounded::Limits::new(config.max_batch_records, None);
+            // The governor below keeps it, so nothing after it fails the build.
+            server = Some(listening.serve(routes.into_axum_router().layer(limits)));
             // Held bytes near the ceiling hold the same latch the governor's
             // other sources do. Nothing is held while unarmed or disabled.
             #[cfg(feature = "governor")]
@@ -3982,8 +3986,7 @@ mod tests {
             Hysteresis::new(0.8, 0.6).unwrap(),
         ));
         let start = |listen: String| {
-            let mut config = GrpcConfig::server(&listen);
-            config.max_batch_records = 7;
+            let config = GrpcConfig::server(&listen);
             let pressure = Arc::clone(&pressure);
             async move {
                 GrpcTransport::builder(&config)
@@ -3997,12 +4000,10 @@ mod tests {
         let taken = taken.local_addr().map(|addr| (taken, addr)).unwrap();
         assert!(start(taken.1.to_string()).await.is_err());
         assert_eq!(pressure.snapshot().sources.len(), 0);
-        assert_eq!(bounded::max_entries(), bounded::DEFAULT_MAX_BATCH_RECORDS);
 
         for _ in 0..3 {
             let server = start("127.0.0.1:0".to_string()).await.unwrap();
             assert_eq!(pressure.snapshot().sources.len(), 1);
-            assert_eq!(bounded::max_entries(), 7);
             server.close().await.unwrap();
         }
     }

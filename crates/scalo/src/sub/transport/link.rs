@@ -52,8 +52,9 @@ impl std::fmt::Display for LinkFault {
 /// status is itself, and starts at 100.
 const NONE: u16 = 0;
 const UNCONFIRMED: u16 = 1;
-const REFUSED: u16 = 2;
-const MISCONFIGURED: u16 = 3;
+/// Each added to the answer's own status, or to 0 with none.
+const REFUSED: u16 = 0x1000;
+const MISCONFIGURED: u16 = 0x2000;
 
 /// Whether the destination's last answer left the records unstored.
 #[derive(Debug, Clone, Default)]
@@ -64,8 +65,8 @@ impl Unstored {
         match self.0.load(Ordering::Relaxed) {
             NONE => None,
             UNCONFIRMED => Some(LinkFault::Unconfirmed),
-            REFUSED => Some(LinkFault::Refused),
-            MISCONFIGURED => Some(LinkFault::Misconfigured),
+            MISCONFIGURED.. => Some(LinkFault::Misconfigured),
+            REFUSED.. => Some(LinkFault::Refused),
             status => Some(LinkFault::StatusNotStored(status)),
         }
     }
@@ -74,26 +75,29 @@ impl Unstored {
         self.fault().is_none()
     }
 
-    /// Record an answer that stored nothing, `detail` being what it said. Logged
-    /// when the fault starts or changes.
+    /// Record an answer that stored nothing, `status` being its own and `detail`
+    /// what it said. Logged when the fault or its status changes.
     pub(crate) fn note(
         &self,
         fault: LinkFault,
         transport: &'static str,
         endpoint: &str,
+        status: Option<u16>,
         detail: Option<&str>,
     ) {
+        let own = status.unwrap_or(0);
         let code = match fault {
             LinkFault::StatusNotStored(status) => status,
             LinkFault::Unconfirmed => UNCONFIRMED,
-            LinkFault::Refused => REFUSED,
-            LinkFault::Misconfigured => MISCONFIGURED,
+            LinkFault::Refused => REFUSED + own,
+            LinkFault::Misconfigured => MISCONFIGURED + own,
             LinkFault::ProxyRefused => return,
         };
         if self.0.swap(code, Ordering::Relaxed) != code {
             tracing::warn!(
                 transport,
                 endpoint,
+                status,
                 detail,
                 "the destination {fault}, so the records aren't stored"
             );

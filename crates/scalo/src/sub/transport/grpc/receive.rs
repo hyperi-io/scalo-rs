@@ -18,11 +18,14 @@ use tonic::metadata::MetadataMap;
 use tonic::{Extensions, Request, Response, Status};
 use tower_http::timeout::{DeadlineBody, RequestBodyDeadlineLayer, TimeoutError};
 
+use super::bounded::{DEFAULT_MAX_BATCH_RECORDS, Decoded, Limits, take_decoded};
 use super::{batch, proto, sender_deadline};
+use crate::http_server::whole::reserve;
 use crate::http_server::{Asked, Cause, Refusal, Service, ServiceLimits};
+use crate::transport::in_flight::{BytesKind, InFlight};
 use crate::transport::queue_bytes::record_bytes;
 use crate::transport::types::PayloadFormat;
-use crate::transport::work_batch::{Record, RecordMeta};
+use crate::transport::work_batch::{Header, Record, RecordMeta};
 
 /// A request with fewer bytes than this is copied off the buffer it came in,
 /// which is 8 KiB at least and stays whole while any slice of it is held.
@@ -42,6 +45,9 @@ pub struct RecordRequest {
     pub extensions: Extensions,
     /// How long the sender waits for an answer, by its `grpc-timeout`.
     pub sender_deadline: Option<Duration>,
+    /// The memory reserved for the records, given back when this drops. Move it
+    /// out to keep them counted for longer.
+    pub in_flight: InFlight,
 }
 
 impl RecordRequest {
@@ -53,12 +59,43 @@ impl RecordRequest {
             sender_deadline: sender_deadline(&metadata),
             headers: metadata.into_headers(),
             extensions,
+            in_flight: InFlight::uncounted(),
         }
     }
 
+    /// With what the message was decoded in cut to what the records keep.
+    /// `is_shared` where they are slices of that message.
+    pub(crate) fn held(mut self, is_shared: bool) -> Result<Self, Status> {
+        /// An `Arc`'s two counts.
+        const COUNTS: usize = 2 * size_of::<usize>();
+        let Some(Decoded { mut in_flight, len }) = take_decoded() else {
+            return Ok(self);
+        };
+        let own = |bytes: &Bytes| if is_shared { 0 } else { bytes.len() };
+        let mut kept = self.records.capacity() * size_of::<Record>();
+        for record in &self.records {
+            kept += record.headers.capacity() * size_of::<Header>();
+            kept += record.key.as_ref().map_or(0, |key| key.len() + COUNTS);
+            let headers = record.headers.iter();
+            kept += headers
+                .map(|(name, value)| name.len() + COUNTS + own(value))
+                .sum::<usize>();
+            kept += own(&record.payload);
+        }
+        if is_shared {
+            kept += len;
+        }
+        let more = kept.saturating_sub(in_flight.bytes());
+        reserve(&mut in_flight, more, BytesKind::Arrived)?;
+        in_flight.shrink_to(kept);
+        self.in_flight = in_flight;
+        Ok(self)
+    }
+
     /// Copy a small request's bytes off the buffer it came in.
-    fn owned(mut self) -> Self {
-        if self.bytes < OWN_BELOW as u64 {
+    fn owned(mut self) -> Result<Self, Status> {
+        let is_small = self.bytes < OWN_BELOW as u64;
+        if is_small {
             for record in &mut self.records {
                 record.payload = Bytes::copy_from_slice(&record.payload);
                 for (_, value) in &mut record.headers {
@@ -66,7 +103,7 @@ impl RecordRequest {
                 }
             }
         }
-        self
+        self.held(!is_small)
     }
 }
 
@@ -122,7 +159,8 @@ impl<T: Take> proto::transport_server::Transport for Native<T> {
         // It would keep the buffer it came in, or a request it is little of, and
         // neither is counted.
         let len = push.payload.len();
-        if len < OWN_BELOW || len < prost::Message::encoded_len(&push) / 2 {
+        let is_copied = len < OWN_BELOW || len < prost::Message::encoded_len(&push) / 2;
+        if is_copied {
             push.payload = Bytes::copy_from_slice(&push.payload);
         }
         let format = if push.format == i32::from(proto::Format::Auto) {
@@ -131,7 +169,7 @@ impl<T: Take> proto::transport_server::Transport for Native<T> {
             batch::format_from_proto(push.format)
         };
         let record = Record {
-            key: push.metadata.get("topic").map(|s| Arc::from(s.as_str())),
+            key: push.metadata.remove("topic").map(Arc::from),
             payload: push.payload,
             headers: Vec::new(),
             metadata: RecordMeta {
@@ -139,8 +177,10 @@ impl<T: Take> proto::transport_server::Transport for Native<T> {
                 format,
             },
         };
+        // The record is counted without it.
+        drop(push.metadata);
         let request = RecordRequest::new(vec![record], metadata, extensions);
-        self.0.take(request).await?;
+        self.0.take(request.held(!is_copied)?).await?;
         Ok(Response::new(proto::PushResponse { accepted: 1 }))
     }
 
@@ -166,7 +206,7 @@ impl<T: Take> proto::transport_server::Transport for Native<T> {
         }
         let accepted = records.len() as u64;
         let request = RecordRequest::new(records, metadata, extensions);
-        self.0.take(request.owned()).await?;
+        self.0.take(request.owned()?).await?;
         Ok(Response::new(proto::BatchAck { accepted }))
     }
 
@@ -238,6 +278,7 @@ pub struct RecordService<H> {
     handler: Arc<H>,
     protocol: Protocol,
     limits: ServiceLimits,
+    max_entries: usize,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -253,6 +294,7 @@ impl<H> Clone for RecordService<H> {
             handler: Arc::clone(&self.handler),
             protocol: self.protocol,
             limits: self.limits.clone(),
+            max_entries: self.max_entries,
         }
     }
 }
@@ -278,14 +320,23 @@ impl<H: RecordHandler> RecordService<H> {
                 max_body_bytes: 16 * 1024 * 1024,
                 ..ServiceLimits::default()
             },
+            max_entries: DEFAULT_MAX_BATCH_RECORDS,
         }
     }
 
-    /// In place of 16 MiB a message and the other defaults. `budget` does nothing
-    /// here, because tonic reads the body.
+    /// In place of 16 MiB a message and the other defaults. tonic reads the body,
+    /// so `budget` counts a message from when it is whole, before it is decoded.
     #[must_use]
     pub fn with_limits(mut self, limits: ServiceLimits) -> Self {
         self.limits = limits;
+        self
+    }
+
+    /// The records, headers and other list entries a message can have, in place of
+    /// 1,000,000. `0` is any number.
+    #[must_use]
+    pub fn with_max_entries(mut self, max_entries: usize) -> Self {
+        self.max_entries = max_entries;
         self
     }
 }
@@ -321,7 +372,8 @@ impl<H: RecordHandler> Service for RecordService<H> {
                 routes.add_service(vector_server(Events(to), max))
             }
         };
-        let routes = routes.into_axum_router();
+        let limits = Limits::new(self.max_entries, Some(self.limits.budget.clone()));
+        let routes = routes.into_axum_router().layer(limits);
         match self.limits.body_timeout {
             None => routes,
             Some(limit) => routes.layer(

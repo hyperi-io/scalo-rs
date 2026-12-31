@@ -382,6 +382,155 @@ async fn a_slow_message_gives_its_place_back() {
     );
 }
 
+/// The code a batch of `n` records gets on either protocol at `url`.
+async fn send_empty(url: &str, n: usize) -> [Code; 2] {
+    let mut native = TransportClient::connect(url.to_owned()).await.expect("up");
+    let mut vector = VectorClient::connect(url.to_owned()).await.expect("up");
+    let records = vec![proto::Record::default(); n];
+    let native = native.route_batch(proto::Batch { records }).await;
+    let events = vec![json_to_event_wrapper(&serde_json::json!({})); n];
+    let vector = vector.push_events(PushEventsRequest { events }).await;
+    [
+        native.map_or_else(|status| status.code(), |_| Code::Ok),
+        vector.map_or_else(|status| status.code(), |_| Code::Ok),
+    ]
+}
+
+/// A message is counted against the app's budget before it is decoded, and its
+/// records for as long as the handler keeps them. The cap on its entries is the
+/// service's own.
+#[tokio::test]
+async fn each_service_decodes_within_its_budget_and_its_own_cap() {
+    use scalo::transport::InFlightBudget;
+
+    const MOST: usize = 256 * 1024;
+    let budget = InFlightBudget::new(MOST).expect("a budget");
+    let mut limits = ServiceLimits::default();
+    limits.budget = budget.clone();
+    let store = Arc::new(Store::default());
+    let start = async |max_entries| {
+        let native = RecordService::native(Arc::clone(&store));
+        let vector = RecordService::vector(Arc::clone(&store));
+        let native = native.with_limits(limits.clone());
+        let vector = vector.with_limits(limits.clone());
+        let native = native.with_max_entries(max_entries);
+        let vector = vector.with_max_entries(max_entries);
+        let address = serve(|server| server.service(native).service(vector)).await;
+        format!("http://{address}")
+    };
+    let (capped, open) = (start(3).await, start(0).await);
+
+    assert_eq!(send_empty(&open, 20).await, [Code::Ok; 2]);
+    let taken = std::mem::take(&mut *store.taken.lock());
+    let held: Vec<usize> = taken.iter().map(|taken| taken.in_flight.bytes()).collect();
+    let records = 20 * size_of::<Record>();
+    for held in &held {
+        assert!((records..3 * records).contains(held), "{held}");
+    }
+    assert_eq!(budget.available(), MOST - held.iter().sum::<usize>());
+    // The records have gone, and what they are counted as is still held.
+    let kept: Vec<_> = taken.into_iter().map(|taken| taken.in_flight).collect();
+    assert!(budget.available() < MOST);
+    drop(kept);
+    assert_eq!(budget.available(), MOST);
+
+    let rest = budget.try_reserve(MOST - 1024).expect("room");
+    let later = [Code::Unavailable; 2];
+    assert_eq!(send_empty(&open, 20).await, later, "no room for now");
+    drop(rest);
+    let never = [Code::OutOfRange; 2];
+    assert_eq!(send_empty(&open, 5000).await, never, "more than the budget");
+    // A Vector client sends a push over the cap again.
+    let over = [Code::OutOfRange, Code::ResourceExhausted];
+    assert_eq!(send_empty(&capped, 4).await, over);
+    assert_eq!(budget.available(), MOST);
+    assert!(store.taken.lock().is_empty());
+    assert_eq!(send_empty(&capped, 3).await, [Code::Ok; 2]);
+    assert_eq!(send_empty(&open, 4).await, [Code::Ok; 2]);
+}
+
+tokio::task_local! {
+    static SITE: &'static str;
+}
+
+/// An app's memory total that notes who each hold was opened for.
+#[derive(Debug, Default)]
+struct Ledger(Mutex<Vec<&'static str>>);
+
+struct Entry(usize);
+
+impl scalo::transport::ByteSource for Ledger {
+    fn max_bytes(&self) -> usize {
+        usize::MAX
+    }
+    fn available(&self) -> usize {
+        usize::MAX
+    }
+    fn open(&self) -> Box<dyn scalo::transport::ByteHold> {
+        let site = SITE.try_with(|site| *site).unwrap_or("nobody");
+        self.0.lock().push(site);
+        Box::new(Entry(0))
+    }
+}
+
+impl scalo::transport::ByteHold for Entry {
+    fn bytes(&self) -> usize {
+        self.0
+    }
+    fn try_grow(
+        &mut self,
+        bytes: usize,
+        _: scalo::transport::BytesKind,
+    ) -> Result<(), scalo::transport::NoRoom> {
+        self.0 += bytes;
+        Ok(())
+    }
+    fn shrink_to(&mut self, bytes: usize) {
+        self.0 = self.0.min(bytes);
+    }
+}
+
+/// An app's own layer goes round the routes, changes the body, and is where its
+/// total finds who a request is from.
+#[tokio::test]
+async fn an_apps_total_is_asked_inside_its_own_layer() {
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::middleware::{Next, from_fn};
+    use scalo::transport::InFlightBudget;
+
+    struct Layered<S>(S);
+
+    impl<S: Service + Clone> Service for Layered<S> {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn routes(self: Arc<Self>) -> Router {
+            let layer = from_fn(async |request: Request, next: Next| {
+                let request = request.map(|body| Body::from_stream(body.into_data_stream()));
+                SITE.scope("a site", next.run(request)).await
+            });
+            Arc::new(self.0.clone()).routes().layer(layer)
+        }
+        fn limits(&self) -> ServiceLimits {
+            self.0.limits()
+        }
+    }
+
+    let ledger = Arc::new(Ledger::default());
+    let mut limits = ServiceLimits::default();
+    limits.budget = InFlightBudget::from_source(ledger.clone());
+    let store = Arc::new(Store::default());
+    let native = RecordService::native(Arc::clone(&store)).with_limits(limits.clone());
+    let vector = RecordService::vector(Arc::clone(&store)).with_limits(limits);
+    let address = serve(|server| server.service(Layered(native)).service(Layered(vector))).await;
+    assert_eq!(
+        send_empty(&format!("http://{address}"), 2).await,
+        [Code::Ok; 2]
+    );
+    assert_eq!(*ledger.0.lock(), ["a site"; 2]);
+}
+
 /// A body made to break a decoder is turned down for good by every service. None
 /// reaches a handler, and the memory reserved for it is given back.
 #[cfg(all(feature = "transport-otlp", feature = "transport-http"))]
