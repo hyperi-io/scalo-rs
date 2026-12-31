@@ -20,6 +20,9 @@ pub const ROUTES_AB: u64 = 0x0003_1e2b_8770_2aaf;
 /// Every record with no key.
 pub const UNKEYED: u64 = 0x0000_03fb_876f_78c2;
 
+/// The first record, with no key.
+pub const FIRST: u64 = 0x0000_0000_7d7b_0241;
+
 /// Each record's first byte and length.
 pub const DLQ_SHARE: u64 = 0x0000_03eb_56d8_ca20;
 
