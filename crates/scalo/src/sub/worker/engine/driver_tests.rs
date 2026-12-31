@@ -2873,7 +2873,7 @@ async fn dlq_route_failure_is_terminal_and_blocks_commit() {
 }
 
 /// An ordered receiver that delivers ONE bad (unparseable) record then parks.
-/// Cumulative watermark via fetch_max, so a commit is observable. Used to
+/// Its watermark is `u64::MAX` until a commit stores a sequence. Used to
 /// prove FailBatch / DLQ-route-failure leave the watermark unmoved.
 struct OrderedReceiverBad {
     next: Arc<AtomicU64>,
@@ -2957,7 +2957,7 @@ impl TransportReceiver for OrderedReceiverBad {
 
     async fn commit(&self, tokens: &[Self::Token]) -> crate::transport::TransportResult<()> {
         if let Some(max_seq) = tokens.iter().map(|t| t.seq).max() {
-            self.committed_hwm.fetch_max(max_seq, Ordering::Relaxed);
+            self.committed_hwm.store(max_seq, Ordering::Relaxed);
         }
         Ok(())
     }

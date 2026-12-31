@@ -16,6 +16,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use super::*;
 
@@ -118,16 +119,23 @@ fn is_fresh_rejects_a_missing_file() {
 }
 
 #[test]
-fn is_fresh_accepts_a_new_file() {
+fn a_file_is_fresh_until_its_age_reaches_the_limit() {
     let file = tempfile::NamedTempFile::new().unwrap();
-    assert!(is_fresh(file.path(), 86_400));
-    assert!(is_fresh(file.path(), u64::MAX / 2));
-}
-
-#[test]
-fn is_fresh_rejects_everything_at_zero_max_age() {
-    let file = tempfile::NamedTempFile::new().unwrap();
-    assert!(!is_fresh(file.path(), 0));
+    let now = SystemTime::now();
+    let ago = |secs| now - Duration::from_secs(secs);
+    let ahead = now + Duration::from_secs(3_600);
+    for (modified, max_age_secs, want) in [
+        (now, 86_400, true),
+        (now, u64::MAX / 2, true),
+        (now, 0, false),
+        (ago(86_000), 86_400, true),
+        (ago(86_400), 86_400, false),
+        (ahead, 86_400, false),
+    ] {
+        file.as_file().set_modified(modified).unwrap();
+        let got = is_fresh(file.path(), max_age_secs);
+        assert_eq!(got, want, "{modified:?} within {max_age_secs} s");
+    }
 }
 
 #[test]
@@ -181,15 +189,20 @@ async fn custom_provider_without_paths_returns_nothing() {
 
 #[tokio::test]
 async fn a_single_explicit_path_still_bypasses_the_provider() {
-    let config = GeoIpConfig {
-        provider: GeoIpProvider::Custom,
-        asn_db_path: Some("/opt/asn.mmdb".into()),
-        ..Default::default()
-    };
+    let dir = tempfile::tempdir().unwrap();
+    for (city, asn) in [
+        (Some("/opt/city.mmdb"), None),
+        (None, Some("/opt/asn.mmdb")),
+    ] {
+        let mut config = config_in(dir.path(), GeoIpProvider::DbIpLite);
+        config.auto_download.enabled = false;
+        config.city_db_path = city.map(PathBuf::from);
+        config.asn_db_path = asn.map(PathBuf::from);
 
-    let paths = ensure_databases(&config).await.unwrap();
-    assert!(paths.city.is_none());
-    assert_eq!(paths.asn, Some(PathBuf::from("/opt/asn.mmdb")));
+        let paths = ensure_databases(&config).await.unwrap();
+        assert_eq!(paths.city, config.city_db_path);
+        assert_eq!(paths.asn, config.asn_db_path);
+    }
 }
 
 // ---------------------------------------------------------------------------
