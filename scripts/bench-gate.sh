@@ -32,7 +32,7 @@ if ! command -v jq >/dev/null; then
   exit 2
 fi
 
-if ! jq -en --argjson max "$max" '$max | numbers >= 0' >/dev/null 2>&1; then
+if ! jq -en --argjson max "$max" '$max | numbers | . >= 0 and isfinite' >/dev/null 2>&1; then
   echo "bench-gate: MAX_REGRESSION is a number like 0.05, not '$max'" >&2
   exit 2
 fi

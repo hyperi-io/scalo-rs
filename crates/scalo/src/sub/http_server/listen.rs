@@ -190,6 +190,8 @@ impl Bound {
         let cap = ConnectionCap::new(self.connections.max_open);
         let protocols = Arc::new(Protocols::new(&self.connections, server));
         let (stop, stopping) = watch::channel(Stop::No);
+        // A server dropped before its shutdown cuts its connections too.
+        let draining = Draining(stop);
         let mut shutdown = std::pin::pin!(shutdown);
         loop {
             let (tcp, peer) = tokio::select! {
@@ -221,8 +223,8 @@ impl Bound {
             };
             tokio::spawn(connection.run(Arc::clone(&protocols), router.clone()));
         }
-        stop.send_replace(Stop::Finish);
-        Draining(stop)
+        draining.0.send_replace(Stop::Finish);
+        draining
     }
 }
 
@@ -370,6 +372,19 @@ mod tests {
             let finished = tokio::time::timeout(LIMIT, draining.finished());
             finished.await.expect("none left");
         }
+    }
+
+    /// A server dropped while it takes connections leaves none open.
+    #[tokio::test]
+    async fn a_dropped_server_cuts_its_connections() {
+        let (bound, address) = bound(0).await;
+        let router = Router::new().route("/", get(std::future::pending::<()>));
+        let server = tokio::spawn(bound.accept(router, std::future::pending()));
+        let mut busy = TcpStream::connect(address).await.expect("connect");
+        busy.write_all(REQUEST).await.expect("write");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.abort();
+        assert_eq!(until_closed(&mut busy).await, "");
     }
 
     /// A client part way through its handshake has a place, so the next is

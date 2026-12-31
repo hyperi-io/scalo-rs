@@ -369,7 +369,10 @@ impl Reader {
                     &mut unknown
                 };
                 // Anyone can put a site's name on a file, so one rejected ends its wait.
-                if name.3 && !self.told.iter().any(|(of, _)| *of == name.0) {
+                if name.3
+                    && !self.unwritten.contains(&name.0)
+                    && !self.told.iter().any(|(of, _)| *of == name.0)
+                {
                     waiting.insert(name.0.clone());
                 }
                 keep_lowest(into, name, MOST_UNKNOWN);
@@ -491,7 +494,8 @@ impl Reader {
                     return Ok(Some(checked));
                 }
                 Err(Fault::Disk(e)) => return Err(e),
-                Err(Fault::NoRoom(_)) if self.has_copies() => {
+                // A start that can't be noted down holds up its site alone.
+                Err(Fault::NoRoom(_)) if self.has_copies() && self.starts.contains_key(&origin) => {
                     self.room_for = Some(name);
                     self.queue.clear();
                 }

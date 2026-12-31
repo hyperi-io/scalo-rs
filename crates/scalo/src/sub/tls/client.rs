@@ -27,7 +27,7 @@ use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
 
 use super::pin;
-use super::profile::ProfileSettings;
+use super::profile::{ProfileSettings, is_post_quantum};
 use super::{TlsError, check_path};
 use crate::crypto::{CryptoProfile, KeyShare, TlsException};
 use crate::tls_config::{
@@ -372,8 +372,8 @@ pub(crate) fn build_client_tls_with(
         None => builder.with_no_client_auth(),
     };
     config.kx_selector = match tls.key_share {
-        KeyShare::Classical => &OneShare { takes_hint: false },
-        KeyShare::Profile => &OneShare { takes_hint: true },
+        KeyShare::Classical => &OneShare { takes_large: false },
+        KeyShare::Profile => &OneShare { takes_large: true },
     };
     settings.log_exception(tls.connection.as_deref());
     tracing::info!(
@@ -390,23 +390,23 @@ pub(crate) fn build_client_tls_with(
     Ok(Arc::new(config))
 }
 
-/// Sends one key share, for the first group. rustls would add its first classical
-/// one, and it counts the P-384 hybrid as that.
+/// Sends one key share, for the group the server last agreed or the first. rustls
+/// would add its first classical one, and it counts the P-384 hybrid as that.
 #[derive(Debug)]
 struct OneShare {
-    /// Whether the group a server last agreed goes first. It can be a large one,
-    /// which a classical share is there to hold back.
-    takes_hint: bool,
+    /// Whether the group last agreed can be a post-quantum one.
+    takes_large: bool,
 }
 
 impl KeyShareSelector for OneShare {
     fn select_key_shares(
         &self,
         hint: Option<usize>,
-        _: &[&'static dyn SupportedKxGroup],
+        groups: &[&'static dyn SupportedKxGroup],
     ) -> KeyShareSelection {
-        let first = hint.filter(|_| self.takes_hint).unwrap_or(0);
-        KeyShareSelection::new().with(first)
+        let is_small = |at: usize| groups.get(at).is_some_and(|g| !is_post_quantum(g.name()));
+        let last = hint.filter(|&at| self.takes_large || is_small(at));
+        KeyShareSelection::new().with(last.unwrap_or(0))
     }
 }
 

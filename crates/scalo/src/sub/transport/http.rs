@@ -1284,7 +1284,14 @@ async fn ingest(
     // Under the DefaultBodyLimit layer, a body over max_body_bytes is a 413.
     let body = match axum::body::Bytes::from_request(request, &()).await {
         Ok(body) => body,
-        Err(rejection) => return rejection.into_response(),
+        Err(rejection) if rejection.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE => {
+            return rejection.into_response();
+        }
+        // Over body_timeout_ms, or the connection went: its records are good.
+        Err(rejection) => {
+            tracing::debug!(peer = %addr, error = %rejection, "a request's body broke off");
+            return shed_503();
+        }
     };
     if let (Some(auth), Some((headers, method, path))) = (&state.auth, &signed)
         && let Err(rejection) = auth.with_body(headers, method.as_str(), path, &body)
@@ -3458,7 +3465,7 @@ pub(in crate::transport) mod tests {
     }
 
     /// Read a response's status line, bounded so a silent server fails the test.
-    async fn status_line(stream: &mut tokio::net::TcpStream) -> String {
+    async fn status_line(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> String {
         use tokio::io::AsyncReadExt;
 
         let mut buf = Vec::new();
@@ -3816,10 +3823,12 @@ pub(in crate::transport) mod tests {
         assert_eq!(code, 503);
     }
 
-    /// A body that stalls past `body_timeout_ms` fails its request and frees
-    /// the bytes it reserved, so the next request is admitted.
+    /// A body still arriving at `body_timeout_ms` is answered as one to send again,
+    /// and frees the bytes it reserved, so the next request is admitted.
     #[tokio::test]
-    async fn a_stalled_body_frees_its_budget_at_the_body_timeout() {
+    async fn a_slow_body_frees_its_budget_at_the_body_timeout() {
+        use tokio::io::AsyncWriteExt as _;
+
         let receiver = HttpTransport::new(&HttpTransportConfig {
             max_body_bytes: 64,
             max_in_flight_bytes: 64,
@@ -3829,7 +3838,7 @@ pub(in crate::transport) mod tests {
         .await
         .expect("receiver");
         let addr = receiver.local_addr().expect("receiver bound");
-        let mut stalled = partial_post(addr, &[b'x'; 60], 2).await;
+        let mut slow = partial_post(addr, &[b'x'; 60], 2).await;
         // The handler reserves when it reads the head, which a busy host can delay.
         let in_flight = receiver.in_flight.as_ref().expect("receiving");
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
@@ -3838,15 +3847,24 @@ pub(in crate::transport) mod tests {
             }
         })
         .await
-        .expect("the stalled request reserves its bytes");
+        .expect("the slow request reserves its bytes");
         let (code, _) = post(&receiver, "{\"a\":1}").await.expect("post task");
-        assert_eq!(code, 503, "the stalled body holds the budget");
+        assert_eq!(code, 503, "the slow body holds the budget");
 
-        let line = status_line(&mut stalled).await;
-        assert!(
-            !line.contains(" 200 "),
-            "a stalled body was answered {line}"
-        );
+        let (mut answer, mut rest) = slow.split();
+        let sends = async {
+            for _ in 2..60 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                // The server closes once it has answered.
+                let _ = rest.write_all(b"x").await;
+            }
+            std::future::pending::<()>().await;
+        };
+        let line = tokio::select! {
+            line = status_line(&mut answer) => line,
+            () = sends => unreachable!("it never ends"),
+        };
+        assert!(line.contains(" 503 "), "a slow body was answered {line}");
         let (code, _) = post(&receiver, "{\"a\":1}").await.expect("post task");
         assert_eq!(code, 200, "the budget came back at the body timeout");
         receiver.close().await.unwrap();

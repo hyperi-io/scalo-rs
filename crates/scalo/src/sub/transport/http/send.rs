@@ -552,11 +552,10 @@ impl Sender {
     ) -> SendResult {
         let by = || deadline.unwrap_or_else(|| Instant::now() + self.send_timeout);
         // The first body's time has the look at the files in it.
-        let mut first = Some(by());
-        let left = first.map_or(Duration::ZERO, |by| {
-            by.saturating_duration_since(Instant::now())
-        });
+        let first = by();
+        let left = first.saturating_duration_since(Instant::now());
         self.refresh(Check::Due, left / 2).await;
+        let mut first = Some(first);
         for run in records.chunk_by(|a, b| a.0 == b.0) {
             let destination = run[0].0;
             let payloads: Vec<&[u8]> = run

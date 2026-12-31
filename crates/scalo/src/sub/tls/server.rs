@@ -854,17 +854,16 @@ fn certified_key(
 /// then fails its handshake, so say it here.
 fn warn_of_a_key_outside(settings: &ProfileSettings, key: &CertifiedKey, connection: Option<&str>) {
     let mut taken = settings.signatures().supported_schemes();
-    if !settings.allow_tls12() {
-        // TLS 1.3 takes these on a CA's signature and never a handshake's.
-        taken.retain(|scheme| {
-            !matches!(
-                scheme,
-                SignatureScheme::RSA_PKCS1_SHA256
-                    | SignatureScheme::RSA_PKCS1_SHA384
-                    | SignatureScheme::RSA_PKCS1_SHA512
-            )
-        });
-    }
+    // Every profile's clients offer TLS 1.3, which takes these on a CA's signature
+    // and never a handshake's.
+    taken.retain(|scheme| {
+        !matches!(
+            scheme,
+            SignatureScheme::RSA_PKCS1_SHA256
+                | SignatureScheme::RSA_PKCS1_SHA384
+                | SignatureScheme::RSA_PKCS1_SHA512
+        )
+    });
     if key.key.choose_scheme(&taken).is_none() {
         tracing::warn!(
             connection = connection.unwrap_or(""),

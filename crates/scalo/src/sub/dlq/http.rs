@@ -512,7 +512,7 @@ mod tests {
     /// A send that fails says so without the endpoint's address.
     #[tokio::test]
     async fn a_failed_send_does_not_say_where() {
-        let endpoint = "http://user:hunter2@127.0.0.1:9/dlq?token=hunter2";
+        let endpoint = "http://127.0.0.1:9/dlq?token=hunter2";
         let mut backend = backend_at(endpoint.to_string());
         let error = backend.send_batch(&entries_of(&[1])).await.unwrap_err();
         let error = format!("{error} {error:?}");

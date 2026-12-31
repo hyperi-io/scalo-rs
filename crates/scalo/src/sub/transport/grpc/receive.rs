@@ -10,12 +10,13 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
+use axum::{BoxError, Router};
 use bytes::Bytes;
 use http::HeaderMap;
+use http_body_util::BodyExt as _;
 use tonic::metadata::MetadataMap;
 use tonic::{Extensions, Request, Response, Status};
-use tower_http::timeout::RequestBodyDeadlineLayer;
+use tower_http::timeout::{DeadlineBody, RequestBodyDeadlineLayer, TimeoutError};
 
 use super::{batch, proto, sender_deadline};
 use crate::http_server::{Asked, Cause, Refusal, Service, ServiceLimits};
@@ -289,6 +290,16 @@ impl<H: RecordHandler> RecordService<H> {
     }
 }
 
+/// tonic answers an error it doesn't know with `UNKNOWN`, and a sender gives up on
+/// that after a while. The records of a late message are good.
+fn late(error: BoxError) -> BoxError {
+    if error.is::<TimeoutError>() {
+        Status::unavailable("the message took longer than body_timeout").into()
+    } else {
+        error
+    }
+}
+
 impl<H: RecordHandler> Service for RecordService<H> {
     fn name(&self) -> &'static str {
         match self.protocol {
@@ -313,7 +324,13 @@ impl<H: RecordHandler> Service for RecordService<H> {
         let routes = routes.into_axum_router();
         match self.limits.body_timeout {
             None => routes,
-            Some(limit) => routes.layer(RequestBodyDeadlineLayer::new(limit)),
+            Some(limit) => routes.layer(
+                tower::ServiceBuilder::new()
+                    .layer(RequestBodyDeadlineLayer::new(limit))
+                    .map_request(|request: http::Request<DeadlineBody<_>>| {
+                        request.map(|body: DeadlineBody<axum::body::Body>| body.map_err(late))
+                    }),
+            ),
         }
     }
 

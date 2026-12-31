@@ -337,12 +337,16 @@ async fn an_answer_is_not_compressed() {
     assert_eq!(answer.metadata().get("grpc-encoding"), None);
 }
 
-/// A sender that never finishes its message gives its place back at
-/// `body_timeout`.
+/// A message still arriving at `body_timeout` is answered as one to send again,
+/// and its place is given back.
 #[tokio::test]
-async fn a_stalled_message_gives_its_place_back() {
+async fn a_slow_message_gives_its_place_back() {
     use scalo::http_server::mount;
+    use tokio_stream::StreamExt as _;
     use tower::ServiceExt as _;
+
+    // The head of a message of 64 KiB, then five bytes of it at a time.
+    const PART: &[u8] = &[0, 0, 0, 255, 255];
 
     let mut limits = ServiceLimits::default();
     limits.max_requests = Some(1);
@@ -354,11 +358,13 @@ async fn a_stalled_message_gives_its_place_back() {
             .header("content-type", "application/grpc");
         app.clone().oneshot(request.body(body).expect("a request"))
     };
-    let stalled = axum::body::Body::from_stream(tokio_stream::pending::<
-        Result<bytes::Bytes, std::convert::Infallible>,
-    >());
+    let parts = tokio_stream::iter(std::iter::repeat(PART)).then(|part| async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        Ok::<_, std::convert::Infallible>(part)
+    });
+    let slow = axum::body::Body::from_stream(parts);
     let whole = || axum::body::Body::from(vec![0; 5]);
-    let (stalled, beside) = tokio::join!(push(stalled), async {
+    let (slow, beside) = tokio::join!(push(slow), async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         push(whole()).await
     });
@@ -367,8 +373,7 @@ async fn a_stalled_message_gives_its_place_back() {
         code.map(|code| code.to_str().expect("text").to_owned())
     };
     assert_eq!(code(&beside.expect("answered")).as_deref(), Some("14"));
-    let stalled = code(&stalled.expect("answered"));
-    assert!(stalled.is_some_and(|code| code != "0"), "it was cut off");
+    assert_eq!(code(&slow.expect("answered")).as_deref(), Some("14"));
     let after = push(whole()).await.expect("answered");
     assert_eq!(
         code(&after),

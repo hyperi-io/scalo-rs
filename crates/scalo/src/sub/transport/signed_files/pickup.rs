@@ -97,11 +97,14 @@ impl Pickup {
         // A dead mount answers never, and each run asks again.
         let (tell, told) = mpsc::channel();
         let (ours, to) = (pickup.ours.clone(), pickup.to.clone());
-        std::thread::spawn(move || tell.send(is_apart(&ours, &to)));
-        match told.recv_timeout(MOUNT_ANSWERS) {
-            Ok(Err(e)) => Err(e),
-            Ok(Ok(())) | Err(_) => Ok(pickup),
+        std::thread::Builder::new().spawn(move || tell.send(is_apart(&ours, &to)))?;
+        if let Ok(answer) = told.recv_timeout(MOUNT_ANSWERS) {
+            answer?;
+        } else {
+            let to = pickup.to.display();
+            tracing::warn!(%to, "signed files: pickup_path doesn't answer, so no file goes there");
         }
+        Ok(pickup)
     }
 
     /// Copy every file after the mark, then the newest list. A mark that can't be

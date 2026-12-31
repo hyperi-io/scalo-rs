@@ -15,7 +15,7 @@ use super::format::{Name, Part};
 use super::outbox::names;
 use super::outbox::steps::stop_after;
 use super::read_tests::{
-    LONG, Link, NONE, change, drain, finish, look, numbers, payloads, used_again,
+    LONG, Link, NONE, change, drain, finish, look, numbers, payloads, rest, used_again,
 };
 use super::reader::{Reader, Settings, stamp};
 use super::receive::SignedFileReceiver;
@@ -406,7 +406,7 @@ fn a_backlog_of_finished_files_holds_up_no_new_one() {
     let new = reader.next().unwrap().expect("the new file");
     assert_eq!(new.number, 201);
     assert!(here(&link).len() > 390, "it waited for {:?}", here(&link));
-    assert!(reader.next().unwrap().is_none());
+    assert!(rest(&mut reader).is_empty());
     assert_eq!(here(&link), [(201, false), (201, true)]);
 }
 

@@ -10,6 +10,7 @@
 
 use crate::http_server::Connections;
 use crate::http_server::listen::Bound;
+use crate::http_server::serve::places;
 use crate::http_server::{HttpServerConfig, HttpServerError, Result};
 #[cfg(feature = "tls")]
 use crate::tls::{ServerTls, ServerTlsOptions};
@@ -276,13 +277,16 @@ impl HttpServer {
     /// Applies `tower_http::TraceLayer` (per-request `tracing` spans, default
     /// DEBUG level so probe traffic doesn't flood at INFO) and
     /// `tower_http::TimeoutLayer` (per-request deadline from
-    /// [`HttpServerConfig::request_timeout`]). The layers wrap both the
-    /// user-supplied router and the framework probe/admin routes.
+    /// [`HttpServerConfig::request_timeout`], on the app's routes).
     fn build_router(&self, app: Router) -> Router {
         // Requests over the cap wait, and upstream sees backpressure through its
         // send timeout. A probe never waits behind them.
-        let cap = GlobalConcurrencyLimitLayer::new(self.config.max_connections);
-        let mut router = app.layer(cap);
+        let cap = Arc::new(places(self.config.max_connections));
+        let cap = GlobalConcurrencyLimitLayer::with_semaphore(cap);
+        // A request's time starts once it has a place.
+        let limit = self.config.request_timeout();
+        let limit = TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, limit);
+        let mut router = app.layer(limit).layer(cap);
 
         if self.config.enable_health_endpoints {
             // /livez and /readyz are the whole surface -- no aliases. A second
@@ -313,13 +317,7 @@ impl HttpServer {
             router = router.layer(RequestBodyLimitLayer::new(self.config.max_body_bytes));
         }
 
-        let router =
-            router
-                .layer(TraceLayer::new_for_http())
-                .layer(TimeoutLayer::with_status_code(
-                    StatusCode::REQUEST_TIMEOUT,
-                    self.config.request_timeout(),
-                ));
+        let router = router.layer(TraceLayer::new_for_http());
         // Merged into the app's router, which keeps the path checks it was made
         // with.
         if self.services.has_routes() {
@@ -628,6 +626,25 @@ mod tests {
         for answer in [held, other] {
             assert_eq!(answer.await.unwrap().unwrap().status(), StatusCode::OK);
         }
+    }
+
+    /// The wait for a place isn't taken from a request's time.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_waited_has_its_whole_time() {
+        let answers = |max_connections, takes_ms| async move {
+            let server = HttpServer::new(HttpServerConfig {
+                max_connections,
+                request_timeout_ms: 300,
+                ..HttpServerConfig::default()
+            });
+            let takes = move || tokio::time::sleep(Duration::from_millis(takes_ms));
+            let app = server.build_router(Router::new().route("/", get(takes)));
+            let ask = || app.clone().oneshot(Request::new(Body::empty()));
+            let (one, two) = tokio::join!(ask(), ask());
+            [one, two].map(|answer| answer.unwrap().status().as_u16())
+        };
+        assert_eq!(answers(1, 200).await, [200, 200]);
+        assert_eq!(answers(usize::MAX, 400).await, [408, 408]);
     }
 
     #[tokio::test]

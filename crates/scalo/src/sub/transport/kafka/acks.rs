@@ -389,6 +389,10 @@ impl PartitionHold {
     }
 }
 
+/// Tokens released under one lock. A receive, and the worker's other tasks, have
+/// a turn after each lot.
+const RELEASED_AT_ONCE: usize = 4096;
+
 /// The acknowledgement state a [`KafkaTransport`](super::KafkaTransport) holds.
 #[derive(Debug, Default)]
 pub(super) struct KafkaAcks {
@@ -479,15 +483,54 @@ impl KafkaAcks {
     }
 
     /// Release `tokens` and return the next-to-read offset each partition may
-    /// now commit to.
-    pub(super) fn release(
+    /// now commit to. A rebalance between two slices voids the partition's old
+    /// offsets, so what to commit is worked out after the last.
+    pub(super) async fn release(
         &self,
         tokens: &[KafkaToken],
         outcome: DeliveryStatus,
     ) -> Vec<(PartitionKey, i64)> {
+        let mut touched = BTreeSet::new();
+        for some in tokens.chunks(RELEASED_AT_ONCE) {
+            self.release_some(some, outcome, &mut touched);
+            if some.len() == RELEASED_AT_ONCE {
+                tokio::task::yield_now().await;
+            }
+        }
+        let mut partitions = self.partitions.lock();
+        touched
+            .into_iter()
+            .filter_map(|key| {
+                let target = partitions.get_mut(&key)?.commit_target()?;
+                Some((key, target))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn release_now(
+        &self,
+        tokens: &[KafkaToken],
+        outcome: DeliveryStatus,
+    ) -> Vec<(PartitionKey, i64)> {
+        let mut release = std::pin::pin!(self.release(tokens, outcome));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(targets) = release.as_mut().poll(&mut context) {
+                return targets;
+            }
+        }
+    }
+
+    /// Release `tokens`, adding their partitions to `touched`.
+    fn release_some(
+        &self,
+        tokens: &[KafkaToken],
+        outcome: DeliveryStatus,
+        touched: &mut BTreeSet<PartitionKey>,
+    ) {
         let mut partitions = self.partitions.lock();
         let mut oldest: Option<Instant> = None;
-        let mut touched: BTreeSet<PartitionKey> = BTreeSet::new();
         for tokens in tokens.chunk_by(|a, b| a.partition == b.partition && a.topic == b.topic) {
             let key = (Arc::clone(&tokens[0].topic), tokens[0].partition);
             let hold = partitions.entry(key.clone()).or_default();
@@ -509,20 +552,19 @@ impl KafkaAcks {
                 touched.insert(key);
             }
         }
-        let targets = touched
-            .into_iter()
-            .filter_map(|key| {
-                let target = partitions.get_mut(&key)?.commit_target()?;
-                Some((key, target))
-            })
-            .collect();
         drop(partitions);
         Self::note_released(tokens.len(), outcome, oldest);
-        targets
     }
 
-    /// Record an `Errored` release: the offsets stay held.
+    /// Record an `Errored` release: the offsets stay held. It never waits, because
+    /// an abandoned block's release is polled once.
     pub(super) fn withhold(&self, tokens: &[KafkaToken]) {
+        for some in tokens.chunks(RELEASED_AT_ONCE) {
+            self.withhold_some(some);
+        }
+    }
+
+    fn withhold_some(&self, tokens: &[KafkaToken]) {
         let oldest = {
             let mut partitions = self.partitions.lock();
             tokens
@@ -723,7 +765,7 @@ mod tests {
     }
 
     fn targets(acks: &KafkaAcks, tokens: &[KafkaToken]) -> Vec<i64> {
-        let targets = acks.release(tokens, DeliveryStatus::Delivered);
+        let targets = acks.release_now(tokens, DeliveryStatus::Delivered);
         acks.committed(&targets);
         targets.into_iter().map(|(_, next)| next).collect()
     }
@@ -882,6 +924,30 @@ mod tests {
         assert_eq!(targets(&acks, &read_again[5..]), vec![20]);
     }
 
+    /// A release of many offsets lets other work in between. What a rebalance there
+    /// voids is no longer committed, and a partition it leaves alone is.
+    #[tokio::test]
+    async fn a_rebalance_part_way_through_a_release_voids_what_went_before() {
+        let end = 2 * i64::try_from(RELEASED_AT_ONCE).expect("small") + 9;
+        for is_rebalanced in [false, true] {
+            let acks = KafkaAcks::default();
+            let mut both = register(&acks, 0, 0..end);
+            both.extend(register(&acks, 1, 0..end));
+            let rebalance = async {
+                if is_rebalanced {
+                    acks.rebalanced(vec![change(1, true, 0), change(2, false, 0)]);
+                    acks.withhold(&register(&acks, 0, 0..1));
+                }
+            };
+            let (targets, ()) =
+                tokio::join!(biased; acks.release(&both, DeliveryStatus::Delivered), rebalance);
+            let mut targets: Vec<_> = targets.iter().map(|((_, p), next)| (*p, *next)).collect();
+            targets.sort_unstable();
+            let want = if is_rebalanced { 1..2 } else { 0..2 };
+            assert_eq!(targets, want.map(|p| (p, end)).collect::<Vec<_>>());
+        }
+    }
+
     /// How one copy of a block is released.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Outcome {
@@ -1029,7 +1095,9 @@ mod tests {
     impl Drop for ReleasedOnDrop<'_> {
         fn drop(&mut self) {
             self.acks.withhold(&self.tokens);
-            let _ = self.acks.release(&self.tokens, DeliveryStatus::Delivered);
+            let _ = self
+                .acks
+                .release_now(&self.tokens, DeliveryStatus::Delivered);
             self.acks.rebalanced(vec![change(9, true, 0)]);
         }
     }
@@ -1317,7 +1385,7 @@ mod tests {
                 }
                 let want = held.first().copied().unwrap_or(offset + 1);
                 let want = (want > committed).then_some(want);
-                let got = acks.release(&tokens, DeliveryStatus::Delivered);
+                let got = acks.release_now(&tokens, DeliveryStatus::Delivered);
                 let next: Vec<_> = got.iter().map(|(_, next)| *next).collect();
                 assert_eq!(next, Vec::from_iter(want), "seed {seed}, owner {owner}");
                 acks.committed(&got);

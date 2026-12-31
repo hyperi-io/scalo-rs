@@ -21,6 +21,7 @@ use super::records::{has_records, log_records, records_cost};
 use super::service::{OtlpAnswer, OtlpHandler, OtlpRequest, OtlpService};
 use crate::http_server::Connections;
 use crate::http_server::listen::limit;
+use crate::http_server::whole::off_worker;
 use crate::transport::ack::{AckControl, AcknowledgementsConfig, AcknowledgingReceiver};
 use crate::transport::core::{Lifecycle, Meter};
 use crate::transport::delivery::DeliveryGuarantee;
@@ -136,9 +137,8 @@ impl OtlpHandler for Queue {
         } else {
             // The reservation goes with the work, which a client that leaves
             // doesn't stop.
-            tokio::task::spawn_blocking(move || into_messages(request, cost))
-                .await
-                .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+            let made = off_worker(move || into_messages(request, cost)).await;
+            made.unwrap_or_else(|_stopping| Err(OtlpAnswer::busy(None)))
         };
         let (mut messages, in_flight) = match made {
             Ok(made) => made,

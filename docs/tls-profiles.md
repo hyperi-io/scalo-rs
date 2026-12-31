@@ -50,7 +50,7 @@ A TLS 1.2 handshake logs a warning at most once an hour for each side and profil
 the peer has no TLS 1.3, which profile cnsa2 needs: add `versions: tls12` in this connection's TLS exception
 ```
 
-A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behind one sets `key_share: classical` in its `tls` section: it sends its profile's first classical group and lists the post-quantum ones, so a server that prefers them still gets them, one round trip later. It reorders the profile's own groups only, and an exception's groups stay after them.
+A hybrid key share is 1.2 to 1.7 KB, which some middleboxes drop. A client behind one sets `key_share: classical` in its `tls` section: it sends its profile's first classical group, or the classical one that server last agreed, and lists the post-quantum ones, so a server that prefers them still gets them, one round trip later. It reorders the profile's own groups only, and an exception's groups stay after them.
 
 `tls_handshakes_total{key_exchange}` reads `mlkem1024` for ML-KEM-1024 alone, `post_quantum` for the hybrids and ML-KEM-768, and `classical` for the rest.
 

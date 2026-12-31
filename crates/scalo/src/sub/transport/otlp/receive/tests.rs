@@ -48,7 +48,7 @@ use super::{
     body_bytes, log_records,
 };
 use crate::compression::{Codec, Compression};
-use crate::http_server::whole::{CHUNK_BYTES, PART_BYTES};
+use crate::http_server::whole::PART_BYTES;
 use crate::tls::PeerCertificate;
 use crate::tls::test_pki::TestCa;
 use crate::transport::core::capture::Capture;
@@ -566,8 +566,9 @@ async fn a_body_in_parts_is_joined_or_given_back() {
         let waited = tokio::time::timeout(Duration::from_millis(50), async {
             tokio::join!(waiting, async {
                 tokio::task::yield_now().await;
-                // The second part is small, so it is copied into a chunk.
-                let held = 3 + CHUNK_BYTES + 2 * PART_BYTES;
+                // The second part is copied into a buffer for all that can follow.
+                let most = 1024 + whole.len() - empty_logs(5).len();
+                let held = most + 2 * PART_BYTES;
                 assert_eq!(budget.available(), BUDGET - held, "{protocol:?}");
             })
         });

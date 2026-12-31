@@ -17,7 +17,7 @@ transport:
       acknowledgements: { enabled: true }
 ```
 
-A keyed record is posted to `/ingest/<key>`, so give the receiver `recv_path: "/ingest/{*key}"` for those. A 404 is held.
+A keyed record is posted to `/ingest/<key>`, so give the receiver `recv_path: "/ingest/{*key}"` and `recv_key_param: key` for those. That path answers 404 to a record with no key, and a 404 is held, so don't send both kinds to one receiver.
 
 The two names must differ, neither may end in `-bin`, and both sides need the same two.
 

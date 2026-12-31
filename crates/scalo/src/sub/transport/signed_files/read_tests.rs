@@ -176,7 +176,19 @@ pub(super) fn payloads(mut checked: Checked) -> Vec<Bytes> {
 /// What one look at the folder gives out.
 pub(super) fn look(reader: &mut Reader) -> Vec<Checked> {
     reader.scan().unwrap();
-    std::iter::from_fn(|| reader.next().unwrap()).collect()
+    rest(reader)
+}
+
+/// What is left of a look, which stops for a turn after a while of deletes.
+pub(super) fn rest(reader: &mut Reader) -> Vec<Checked> {
+    let mut given = Vec::new();
+    loop {
+        match reader.next().unwrap() {
+            Some(checked) => given.push(checked),
+            None if reader.is_done() => return given,
+            None => {}
+        }
+    }
 }
 
 pub(super) fn numbers(given: &[Checked]) -> Vec<u64> {
@@ -1195,6 +1207,21 @@ fn a_full_disk_for_the_notes_holds_up_no_other() {
         }
         assert_eq!(given.len(), 1, "step {step}");
     }
+}
+
+/// Nor while a file is in hand, whose room when it goes isn't what the notes need.
+#[test]
+fn a_full_disk_for_the_notes_waits_for_no_file_in_hand() {
+    let (link, _) = sized(["c", "b", "a"]);
+    let mut reader = link.reader(NONE);
+    reader.scan().unwrap();
+    let in_hand = reader.next().unwrap().expect("a file");
+    assert_eq!(in_hand.origin.0, "a");
+    full_after(0, std::io::ErrorKind::StorageFull);
+    let given = rest(&mut reader);
+    stop_after(None);
+    assert_eq!(sites(&given), ["c"]);
+    assert_eq!(sites(&look(&mut reader)), ["b"]);
 }
 
 /// A file the copies in hand leave no room for goes before any that would take

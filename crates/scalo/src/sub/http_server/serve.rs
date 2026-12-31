@@ -168,7 +168,7 @@ impl Protocols {
                 self.end(connection, activity, stopping, None).await
             }
             idle = activity.over(self.limits, None) => {
-                if activity.preface.load(Ordering::Relaxed) > 0 {
+                if !idle && activity.preface.load(Ordering::Relaxed) < PREFACE.len() {
                     count_closed(self.server, "no_preface");
                 }
                 // Tells an HTTP/2 client to send nothing more here. One
@@ -205,15 +205,15 @@ impl Protocols {
 }
 
 /// The bytes an HTTP/2 connection opens with, RFC 9113 section 3.4.
-const PREFACE_LEN: usize = 24;
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+/// A connection whose first bytes weren't the preface.
+const NO_PREFACE: usize = usize::MAX;
 
 /// A semaphore of `most` places, or as many as one can have.
 pub(super) fn places(most: usize) -> Semaphore {
     Semaphore::new(most.min(Semaphore::MAX_PERMITS))
 }
-
-/// How the preface starts, which no HTTP/1 request does.
-const PREFACE_START: &[u8] = b"PRI ";
 
 /// A limit is a year at most, which a clock can still add.
 const LONGEST: Duration = Duration::from_hours(8760);
@@ -242,7 +242,7 @@ struct Activity {
     /// When the first byte of an HTTP/1 request's headers came, 0 for none.
     headers_from: AtomicU64,
     http2: AtomicBool,
-    /// What is left of the preface, on a connection that must start with one.
+    /// How much of [`PREFACE`] has come, or [`NO_PREFACE`].
     preface: AtomicUsize,
     /// Bytes written to the client.
     written: AtomicU64,
@@ -257,7 +257,7 @@ impl Activity {
             // The time for a preface starts with the connection.
             headers_from: AtomicU64::new(u64::from(http2_alone)),
             http2: AtomicBool::new(http2_alone),
-            preface: AtomicUsize::new(if http2_alone { PREFACE_LEN } else { 0 }),
+            preface: AtomicUsize::new(0),
             written: AtomicU64::new(0),
         }
     }
@@ -275,18 +275,21 @@ impl Activity {
         {
             self.headers_from
                 .store(self.now().max(1), Ordering::Release);
-            if bytes.starts_with(PREFACE_START) {
-                self.http2.store(true, Ordering::Relaxed);
-                self.preface.store(PREFACE_LEN, Ordering::Relaxed);
-            }
         }
-        let preface = self.preface.load(Ordering::Relaxed);
-        if preface > 0 {
-            let left = preface.saturating_sub(bytes.len());
-            self.preface.store(left, Ordering::Relaxed);
-            if left == 0 {
-                self.headers_from.store(0, Ordering::Release);
-            }
+        let came = self.preface.load(Ordering::Relaxed);
+        if came >= PREFACE.len() {
+            return;
+        }
+        let next = &PREFACE[came..PREFACE.len().min(came + bytes.len())];
+        let came = if bytes.starts_with(next) {
+            came + next.len()
+        } else {
+            NO_PREFACE
+        };
+        self.preface.store(came, Ordering::Relaxed);
+        if came == PREFACE.len() {
+            self.http2.store(true, Ordering::Relaxed);
+            self.headers_from.store(0, Ordering::Release);
         }
     }
 
@@ -364,16 +367,13 @@ impl OpenRequest {
     fn pause(&mut self) {
         if !std::mem::replace(&mut self.paused, true) {
             let Activity { open, last_end, .. } = &*self.activity;
-            let ends = || last_end.fetch_max(self.activity.now(), Ordering::AcqRel);
-            // Marked before the count says none is open. Two that end at once can
-            // each see the other.
-            let is_last = open.load(Ordering::Acquire) == 1;
-            if is_last {
-                ends();
-            }
-            if open.fetch_sub(1, Ordering::AcqRel) == 1 && !is_last {
-                ends();
-            }
+            // Marked before the count says none is open.
+            open.update(Ordering::AcqRel, Ordering::Acquire, |requests| {
+                if requests == 1 {
+                    last_end.fetch_max(self.activity.now(), Ordering::AcqRel);
+                }
+                requests - 1
+            });
         }
     }
 
@@ -693,7 +693,6 @@ mod tests {
     /// more of it.
     #[tokio::test(start_paused = true)]
     async fn a_connection_has_a_limit_for_what_it_waits_on() {
-        const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
         const HEADERS: Duration = Duration::from_secs(30);
         const IDLE: Duration = Duration::from_secs(75);
         const AT: Duration = Duration::from_secs(40);
@@ -709,6 +708,14 @@ mod tests {
                 "half a preface",
                 None,
                 &PREFACE[..12],
+                false,
+                false,
+                AT + HEADERS,
+            ),
+            (
+                "a request that starts as a preface does",
+                None,
+                b"PRI /x HTTP/1.1\r\nA: bcdef",
                 false,
                 false,
                 AT + HEADERS,
@@ -746,8 +753,8 @@ mod tests {
                     request = None;
                 }
                 tokio::time::sleep(AT).await;
-                if !bytes.is_empty() {
-                    activity.bytes_came(bytes);
+                for part in bytes.chunks(3) {
+                    activity.bytes_came(part);
                 }
                 if let Some(request) = &mut request {
                     request.pause();
@@ -776,7 +783,7 @@ mod tests {
             idle: Some(IDLE),
         };
         let activity = Arc::new(Activity::new(true));
-        activity.bytes_came(&[0; PREFACE_LEN]);
+        activity.bytes_came(PREFACE);
         let started = Instant::now();
         let reads = async {
             while started.elapsed() < STOPS {
@@ -796,7 +803,7 @@ mod tests {
     /// nobody to cut it.
     #[tokio::test]
     async fn a_stop_ends_a_connection_with_half_a_request() {
-        for sent in [&b"GET / HT"[..], b"PRI * HTTP/2.0\r\n"] {
+        for sent in [&b"GET / HT"[..], b"PRI * HT"] {
             let (addr, stop) = server(limits(0, Duration::from_millis(300))).await;
             let mut stream = TcpStream::connect(addr).await.expect("connect");
             stream.write_all(sent).await.expect("write");

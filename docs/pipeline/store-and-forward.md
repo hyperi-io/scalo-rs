@@ -97,7 +97,7 @@ With the `metrics` feature:
 | Metric | |
 | --- | --- |
 | `store_forward_link_up` | 0 after a send or read that held the queue, 1 after the next block stored |
-| `store_forward_oldest_seconds` | age of the oldest block on disk, 0 with none. It keeps rising while that block can't be read, and after a restart it isn't there until the block is |
+| `store_forward_oldest_seconds` | age of the oldest block on disk, 0 with none. It keeps rising while a block whose age is known can't be read. Otherwise it stays as it was, and after a restart it isn't there, so alert on `store_forward_link_up` as well |
 | `store_forward_last_stored_timestamp_seconds` | when a block last left with `Ok`, one that a `drop` rule took included |
 | `store_forward_set_aside_total{reason}` | kept aside: `refused`, `damaged` or `undecodable` |
 | `spool_queue_depth` | entries on disk, one for each `store` of records and a few from disk checks |

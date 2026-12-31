@@ -84,7 +84,12 @@ done
 
 if git cat-file -e "$ref:$skeleton" 2>/dev/null; then
   git show "$ref:$skeleton" > "$work/skeleton.json"
-  if ! "$compare" "$work/skeleton.json" "$skeleton"; then
+  answer=0
+  "$compare" "$work/skeleton.json" "$skeleton" || answer=$?
+  if (( answer > 1 )); then
+    echo "schema-breaking-check: $skeleton could not be compared" >&2
+    exit 2
+  elif (( answer == 1 )); then
     if (( current_version > released_version )); then
       echo "schema-breaking-check: $skeleton breaks, beside a schema_version bump from $released_version to $current_version"
     else

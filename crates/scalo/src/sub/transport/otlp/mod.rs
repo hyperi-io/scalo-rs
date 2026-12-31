@@ -568,7 +568,7 @@ impl OtlpTransport {
     /// send lands. A fault with metrics alone is reported while logs have none.
     ///
     /// Only [`ProxyRefused`](LinkFault::ProxyRefused) makes
-    /// [`is_healthy`](TransportBase::is_healthy) false.
+    /// [`is_healthy`](TransportBase::is_healthy) false, and not with `stored_count`.
     #[must_use]
     pub fn link_fault(&self) -> Option<LinkFault> {
         if self.refusals.is_refused() {

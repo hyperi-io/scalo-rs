@@ -733,6 +733,11 @@ async fn a_key_outside_the_profile_is_warned_of() {
         (TestCa::rsa_2048("rsa ca"), takes("rsa_pkcs1_sha256"), true),
         (
             TestCa::rsa_2048("rsa ca"),
+            takes("rsa_pkcs1_sha256").map(|too| too.versions(["tls12"])),
+            true,
+        ),
+        (
+            TestCa::rsa_2048("rsa ca"),
             takes("rsa_pss_rsae_sha256"),
             false,
         ),

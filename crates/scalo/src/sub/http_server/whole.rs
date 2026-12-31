@@ -35,7 +35,7 @@ pub(crate) const PART_BYTES: usize = 128;
 const OWN_BELOW: usize = 4096;
 
 /// What small parts are copied into.
-pub(crate) const CHUNK_BYTES: usize = 2 * OWN_BELOW;
+const CHUNK_BYTES: usize = 2 * OWN_BELOW;
 
 /// The compressed flag and the length before a gRPC message.
 pub(crate) const GRPC_PREFIX: usize = 5;
@@ -282,8 +282,9 @@ async fn read(
             parts.push(small.split().freeze());
         }
         if is_small {
-            reserve(&mut held, CHUNK_BYTES + PART_BYTES, BytesKind::Arrived)?;
-            small = BytesMut::with_capacity(CHUNK_BYTES);
+            let room = CHUNK_BYTES.min(most - read + data.len());
+            reserve(&mut held, room + PART_BYTES, BytesKind::ToAllocate)?;
+            small = BytesMut::with_capacity(room);
             small.extend_from_slice(&data);
         } else {
             reserve(&mut held, data.len() + PART_BYTES, BytesKind::Arrived)?;
@@ -501,6 +502,15 @@ mod tests {
         let got = whole(&limits, &[], body).await;
         assert_eq!(got.body, vec![b'x'; PARTS]);
         assert_eq!(got.in_flight.bytes(), PARTS);
+
+        let least = Arc::new(ServiceLimits {
+            max_body_bytes: 2048,
+            budget: InFlightBudget::new(4096).expect("a budget"),
+            ..ServiceLimits::default()
+        });
+        let parts = ["o", "k"].map(|part| Ok::<_, std::convert::Infallible>(part));
+        let body = Body::from_stream(tokio_stream::iter(parts));
+        assert_eq!(whole(&least, &[], body).await.body, "ok", "a small budget");
 
         let one = Body::from(Bytes::from_owner(Arc::clone(&buffer)).slice(..9));
         let got = whole(&limits, &[], one).await;
