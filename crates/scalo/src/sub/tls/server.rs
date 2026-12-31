@@ -284,6 +284,8 @@ impl ServerTls {
             client_verification = %config.client_auth,
             "TLS server config built"
         );
+        let connection = options.connection.as_deref();
+        warn_of_a_key_outside(&settings, &resolver.current(), connection);
 
         let expiry = ExpiryWatch::new(options.connection.as_deref());
         expiry.hold(Role::Server, &resolver.current().cert);
@@ -599,6 +601,7 @@ impl Inner {
         let mut reloaded = Reloaded::default();
         if let Some(key) = key {
             self.expiry.hold(Role::Server, &key.cert);
+            warn_of_a_key_outside(&self.settings, &key, self.options.connection.as_deref());
             self.resolver.current.store(Arc::new(key));
             state.identity = identity;
             reloaded.certificate = true;
@@ -845,6 +848,21 @@ fn certified_key(
     })?;
     CertifiedKey::from_der(chain, key, provider)
         .map_err(|e| TlsError::Build(format!("certificate and private key: {e}")))
+}
+
+/// rustls serves a key of any kind, and a client on the listener's own profile
+/// then fails its handshake, so say it here.
+fn warn_of_a_key_outside(settings: &ProfileSettings, key: &CertifiedKey, connection: Option<&str>) {
+    let taken = settings.signatures().supported_schemes();
+    if key.key.choose_scheme(&taken).is_none() {
+        tracing::warn!(
+            connection = connection.unwrap_or(""),
+            profile = settings.profile().as_str(),
+            key = ?key.key.algorithm(),
+            "the certificate's key is not one the TLS profile takes, so a client on that \
+             profile can't connect"
+        );
+    }
 }
 
 /// The CAs `mode` checks clients against, `None` when it has none to check.

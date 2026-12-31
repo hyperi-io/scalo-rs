@@ -162,7 +162,10 @@ impl Stub {
                 let body = partial().encode_to_vec();
                 ([(STORED, sent(headers))], body).into_response()
             }
-            Reply::Garbled => ([(STORED, sent(headers))], vec![0xff_u8; 4]).into_response(),
+            Reply::Garbled => {
+                let headers = [(STORED, sent(headers)), ("retry-after", "7".into())];
+                (headers, vec![0xff_u8; 4]).into_response()
+            }
             Reply::Fail(status, _, text) => {
                 (StatusCode::from_u16(status).unwrap(), text).into_response()
             }
@@ -291,7 +294,7 @@ async fn only_a_full_count_is_a_delivery() {
     ];
     let not_stored = |status| Some(LinkFault::StatusNotStored(status));
     let over_http = [
-        (Reply::Garbled, "Ok", HELD, unconfirmed),
+        (Reply::Garbled, "Ok", "RetryAfter(7s)", unconfirmed),
         (Reply::Gateway(202), "Ok", "RetryAfter(7s)", not_stored(202)),
         (Reply::Gateway(204), "Ok", "RetryAfter(7s)", not_stored(204)),
     ];

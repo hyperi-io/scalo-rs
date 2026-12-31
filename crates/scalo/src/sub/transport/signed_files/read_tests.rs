@@ -21,7 +21,7 @@ use super::config::SignedFilesListenConfig;
 use super::format::{Hash, Manifest, Name, Part};
 use super::keys::tests::pair;
 use super::keys::{SigningKey, SiteKeys};
-use super::outbox::steps::set_room;
+use super::outbox::steps::{full_after, set_room, stop_after};
 use super::outbox::{self, Outbox, names};
 use super::reader::{Checked, Reader, SITE_HEADER, Settings, SignedFileState};
 use super::receive::{SignedFileReceiver, SignedFileToken};
@@ -903,6 +903,31 @@ fn a_busy_site_does_not_keep_the_last_one_waiting() {
     assert!(seen.iter().eq(&sites), "{seen:?}");
 }
 
+/// A site whose newest list is read at every look has its file read too, beside
+/// one that always has another for the only place.
+#[test]
+fn a_list_takes_no_turn_from_its_sites_files() {
+    let link = Link::new(&["a", "b"]);
+    let mut busy = link.sender("a");
+    let mut waiting = link.sender("b");
+    waiting.put(&block("x")).unwrap();
+    let mut reader = link.reader_with(LONG, LONG, 1);
+    for number in 0..4 {
+        busy.put(&block(&number.to_string())).unwrap();
+        waiting.list().unwrap();
+        for site in ["a", "b"] {
+            link.copy(site, |_| true);
+        }
+        let mut given = look(&mut reader);
+        let given = given.pop().expect("a file for the place");
+        if given.origin.0 == "b" {
+            return;
+        }
+        finish(&mut reader, given);
+    }
+    panic!("the file of `b` is never read");
+}
+
 /// One site takes half of the places at most, and a start of its sender that
 /// follows another is read before anyone accepts it.
 #[test]
@@ -1153,6 +1178,23 @@ fn a_file_with_no_room_holds_up_no_other() {
     let given = look(&mut reader);
     assert_eq!(sites(&given), ["a"]);
     assert!(!reader.is_short());
+}
+
+/// A disk that fills as a file is noted down holds up that file alone.
+#[test]
+fn a_full_disk_for_the_notes_holds_up_no_other() {
+    for step in 0.. {
+        let (link, _) = sized(["b", "a"]);
+        let mut reader = link.reader(NONE);
+        full_after(step, std::io::ErrorKind::StorageFull);
+        let given = look(&mut reader);
+        stop_after(None);
+        if given.len() == 2 {
+            assert!(step > 1, "no step was stopped");
+            return;
+        }
+        assert_eq!(given.len(), 1, "step {step}");
+    }
 }
 
 /// A file the copies in hand leave no room for goes before any that would take

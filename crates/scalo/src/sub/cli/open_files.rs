@@ -52,8 +52,13 @@ impl OpenFilesConfig {
 
 /// The highest soft limit set. Some programs close every descriptor up to it as
 /// they start.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 const HIGHEST: u64 = 1_048_576;
+
+/// `OPEN_MAX`: macOS rejects a soft limit past what its kernel gives a process,
+/// whatever the hard one says.
+#[cfg(target_os = "macos")]
+const HIGHEST: u64 = 10_240;
 
 /// The soft limit to set, or `None` to leave it. A `None` passed in is no limit.
 #[cfg(unix)]

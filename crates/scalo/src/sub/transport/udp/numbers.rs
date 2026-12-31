@@ -45,8 +45,9 @@ struct Stretch {
     end: u64,
     /// Records that arrived in it.
     arrived: u64,
-    /// The records sent before `end`, where its last number says so.
-    sent: Option<u64>,
+    /// The records sent up to its last number that says, and those that arrived
+    /// up to there.
+    known: Option<(u64, u64)>,
 }
 
 impl Stretch {
@@ -55,7 +56,7 @@ impl Stretch {
         Self {
             end,
             arrived: 0,
-            sent: None,
+            known: None,
         }
     }
 
@@ -64,7 +65,10 @@ impl Stretch {
         Self {
             end: next.end,
             arrived: self.arrived.saturating_add(next.arrived),
-            sent: next.sent,
+            known: next
+                .known
+                .map(|(sent, arrived)| (sent, self.arrived.saturating_add(arrived)))
+                .or(self.known),
         }
     }
 }
@@ -142,7 +146,7 @@ impl Numbers {
                 self.joined_at = Some(self.joined_at.map_or(before, |at| at.min(before)));
             }
             added.arrived = records;
-            added.sent = Some(before.saturating_add(records));
+            added.known = Some((before.saturating_add(records), records));
         }
         self.join(number, added);
     }
@@ -236,17 +240,18 @@ impl Numbers {
         }
     }
 
-    /// The records lost and not reported yet. They are known where the settled
-    /// stretch from the start ends at a number that says what came before it.
+    /// The records lost and not reported yet, up to the last number of the settled
+    /// stretch from the start that says what came before it.
     fn lost_records(&mut self) -> u64 {
         let first = self.settled.get(&self.start).copied();
         let first = first.unwrap_or(Stretch::blank(self.start));
         let told = self.heartbeat.filter(|&(next, _)| next == first.end);
-        let sent = first.sent.or(told.map(|(_, records)| records));
-        let (Some(sent), Some(joined_at)) = (sent, self.joined_at) else {
+        let known = told.map(|(_, records)| (records, first.arrived));
+        let (Some((sent, arrived)), Some(joined_at)) = (known.or(first.known), self.joined_at)
+        else {
             return 0;
         };
-        let lost = sent.saturating_sub(joined_at).saturating_sub(first.arrived);
+        let lost = sent.saturating_sub(joined_at).saturating_sub(arrived);
         let new = lost.saturating_sub(self.reported);
         self.reported = self.reported.max(lost);
         new
@@ -360,6 +365,18 @@ mod tests {
                 "a refused one is settled, and its records are lost",
                 0,
                 &[Got(0, 5, 0), Refuse(1), Got(2, 5, 12), After(1200, 0, 7)],
+            ),
+            (
+                "records lost before one that says nothing of its own",
+                0,
+                &[
+                    Got(0, 5, 0),
+                    Got(2, 5, 8),
+                    Refuse(3),
+                    After(1200, 1, 3),
+                    Got(4, 5, 15),
+                    After(1200, 0, 2),
+                ],
             ),
             (
                 "joined late",

@@ -13,6 +13,7 @@
 use aws_config::BehaviorVersion;
 use aws_sdk_secretsmanager::Client;
 use serde::{Deserialize, Serialize};
+use tokio::sync::OnceCell;
 use tracing::debug;
 
 use super::error::{SecretsError, SecretsResult};
@@ -89,7 +90,10 @@ impl AwsConfig {
 
 /// AWS Secrets Manager provider.
 pub struct AwsProvider {
-    client: Client,
+    config: AwsConfig,
+    /// Built by the first call that needs it, since loading the SDK's config
+    /// waits on files and the network.
+    client: OnceCell<Client>,
 }
 
 impl AwsProvider {
@@ -102,26 +106,27 @@ impl AwsProvider {
     ///
     /// # Errors
     ///
-    /// Returns an error if the AWS client cannot be initialized.
+    /// None: a credential that can't be found fails the first read.
     pub fn new(config: &AwsConfig) -> SecretsResult<Self> {
         #[cfg(test)]
         {
             CONSTRUCTIONS.lock().push(config.endpoint_url.clone());
         }
-        // The AWS config is loaded by blocking on the current runtime.
-        let rt = tokio::runtime::Handle::try_current()
-            .map_err(|e| SecretsError::ConfigError(format!("tokio runtime required: {e}")))?;
-
-        let client = rt.block_on(async { Self::create_client(config).await })?;
-
-        Ok(Self { client })
+        Ok(Self {
+            config: config.clone(),
+            client: OnceCell::new(),
+        })
     }
 
-    /// Create the AWS client asynchronously.
-    ///
+    async fn client(&self) -> &Client {
+        self.client
+            .get_or_init(|| Box::pin(Self::create_client(&self.config)))
+            .await
+    }
+
     /// A region is set only when one is configured, so an unset region falls
     /// through to the SDK chain rather than being pinned to a default.
-    async fn create_client(config: &AwsConfig) -> SecretsResult<Client> {
+    async fn create_client(config: &AwsConfig) -> Client {
         let mut loader = aws_config::defaults(BehaviorVersion::latest());
 
         if let Some(ref region) = config.region {
@@ -132,7 +137,7 @@ impl AwsProvider {
         }
 
         let aws_config = loader.load().await;
-        Ok(Client::new(&aws_config))
+        Client::new(&aws_config)
     }
 
     /// Get a secret from AWS Secrets Manager.
@@ -147,7 +152,8 @@ impl AwsProvider {
     /// Returns an error if the secret cannot be fetched.
     pub async fn get(&self, secret_id: &str, key: Option<&str>) -> SecretsResult<SecretValue> {
         let response = self
-            .client
+            .client()
+            .await
             .get_secret_value()
             .secret_id(secret_id)
             .send()
@@ -224,7 +230,8 @@ impl SecretProvider for AwsProvider {
 
     async fn health_check(&self) -> SecretsResult<()> {
         // List secrets with max 1 result to verify connectivity
-        self.client
+        self.client()
+            .await
             .list_secrets()
             .max_results(1)
             .send()

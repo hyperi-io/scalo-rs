@@ -32,6 +32,11 @@ if ! command -v jq >/dev/null; then
   exit 2
 fi
 
+if ! [[ "$max" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  echo "bench-gate: MAX_REGRESSION is a number like 0.05, not '$max'" >&2
+  exit 2
+fi
+
 mapfile -t changes < <(find "$dir" -path '*/change/estimates.json' -print | sort)
 if (( ${#changes[@]} == 0 )); then
   echo "bench-gate: no change/estimates.json under $dir; run the bench with --baseline first" >&2
@@ -42,12 +47,15 @@ failures=0
 for file in "${changes[@]}"; do
   bench="${file#"$dir"/}"
   bench="${bench%/change/estimates.json}"
-  median="$(jq -r '.median.point_estimate' "$file")"
-  if jq -e --argjson max "$max" '.median.point_estimate > $max' "$file" >/dev/null; then
+  if ! median="$(jq -er '.median.point_estimate | numbers' "$file")"; then
+    echo "bench-gate: $file has no median" >&2
+    exit 2
+  fi
+  if jq -en --argjson median "$median" --argjson max "$max" '$median <= $max' >/dev/null; then
+    echo "ok: $bench median changed by $median"
+  else
     echo "FAIL: $bench median changed by $median, over the bound of $max" >&2
     failures=$((failures + 1))
-  else
-    echo "ok: $bench median changed by $median"
   fi
 done
 

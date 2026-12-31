@@ -20,7 +20,7 @@ Per key, what it takes and an example:
 
 A `name` takes letters, digits, `.`, `_` and `-` and is never `none`, a profile name or a built-in exception's name, in any case.
 
-A name on an axis matches the IANA name, the rustls name or the code point (`0x1301`), with case ignored and `-` matching `_`. The accepted names are the ones the build's rustls provider has and the SecP384r1MLKEM1024 hybrid. Each axis takes one name, a comma-separated list or a YAML list.
+A name on an axis matches the IANA name, the rustls name or the code point (`0x1301`), with case ignored and `-` matching `_`. The accepted names are the ones the build's rustls provider has. Each axis takes one name, a comma-separated list or a YAML list.
 
 ## Presets
 

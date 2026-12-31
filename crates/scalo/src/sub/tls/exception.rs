@@ -703,7 +703,7 @@ mod tests {
             groups,
             [
                 rustls::NamedGroup::MLKEM1024,
-                super::super::hybrid::name(),
+                rustls::NamedGroup::secp384r1MLKEM1024,
                 rustls::NamedGroup::secp384r1,
                 rustls::NamedGroup::X25519,
             ]

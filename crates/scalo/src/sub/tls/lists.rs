@@ -8,8 +8,7 @@
 
 //! A profile and an exception are the same data: per axis, a list of names.
 //! Every name, a profile's or an exception's, resolves through [`find`]
-//! against the items aws-lc-rs implements, plus scalo's SecP384r1MLKEM1024
-//! hybrid. A name matches an item's rustls name, its IANA name or its code
+//! against the items aws-lc-rs implements. A name matches an item's rustls name, its IANA name or its code
 //! point, case ignored and `-` matching `_`. No name table is kept, so every
 //! item a rustls release adds is accepted with it.
 
@@ -19,7 +18,6 @@ use rustls::crypto::aws_lc_rs::{ALL_CIPHER_SUITES, ALL_KX_GROUPS};
 use rustls::crypto::{SupportedKxGroup, WebPkiSupportedAlgorithms};
 use rustls::{SignatureScheme, SupportedCipherSuite, SupportedProtocolVersion};
 
-use super::hybrid::SECP384R1MLKEM1024;
 use crate::crypto::iana::{self, Registry};
 use crate::crypto::presets;
 use crate::crypto::{CryptoProfile, ExceptionAxis};
@@ -212,10 +210,7 @@ pub(crate) fn suites() -> impl Iterator<Item = SupportedCipherSuite> {
 
 /// Every key-exchange group the TLS stack has.
 pub(crate) fn groups() -> impl Iterator<Item = &'static dyn SupportedKxGroup> {
-    ALL_KX_GROUPS
-        .iter()
-        .copied()
-        .chain(std::iter::once(SECP384R1MLKEM1024))
+    ALL_KX_GROUPS.iter().copied()
 }
 
 /// Every signature scheme the TLS stack verifies.
@@ -458,7 +453,7 @@ mod tests {
     }
 
     /// The names each axis takes are the rustls aws-lc-rs provider's items,
-    /// plus the hybrid group, and [`find`] resolves each one by its IANA name,
+    /// and [`find`] resolves each one by its IANA name,
     /// its rustls name and its code point.
     #[test]
     fn the_accepted_items_are_the_providers() {
@@ -480,8 +475,7 @@ mod tests {
             .map(|s| suite_item(*s).code)
             .collect();
         assert_eq!(suite_codes, all_suites);
-        let mut all_groups: Vec<u16> = ALL_KX_GROUPS.iter().map(|g| group_item(*g).code).collect();
-        all_groups.push(super::super::hybrid::name().into());
+        let all_groups: Vec<u16> = ALL_KX_GROUPS.iter().map(|g| group_item(*g).code).collect();
         assert_eq!(group_codes, all_groups);
         assert_eq!(
             schemes().collect::<Vec<_>>(),

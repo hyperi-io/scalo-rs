@@ -781,7 +781,7 @@ async fn a_confirmed_write_waits_for_a_whole_copy() {
         let mut reasons = file_reasons(dir.path());
         reasons.sort_unstable();
         assert_eq!(reasons, in_file, "{mode:?}");
-        let entries = common::dlq_file_lines(dir.path(), "svc");
+        let entries = scalo_testkit::dlq_file_lines(dir.path(), "svc");
         let mut entries = entries
             .iter()
             .map(|line| serde_json::from_str::<DlqEntry>(line).expect("a DLQ entry"));

@@ -108,12 +108,13 @@ impl Readiness {
 
     /// What the app's check says, logged when it changes.
     fn app_ready(&self) -> bool {
+        // Before the check is taken, so one replaced meanwhile counts as older.
+        let read = self.reads.fetch_add(1, Ordering::Relaxed);
         let check = self
             .check
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
-        let read = self.reads.fetch_add(1, Ordering::Relaxed);
         let is_ready = check.is_none_or(|check| check());
         let had_failed = {
             let mut last = self

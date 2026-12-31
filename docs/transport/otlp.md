@@ -97,7 +97,7 @@ A block over the collector's size limit goes again in halves, down to single rec
 
 A collector's success often means "in memory", and a proxy can answer success by itself. `stored_count` names two headers. The request says how many records it has in `sent_header`, and only an answer with the same number in `stored_header` is a delivery. Over HTTP that answer has to be a 200, the one success OTLP has. The two names must differ and can't end in `-bin`. Neither can be in `headers` or `header_files`, or be one the protocol sets, such as `content-length`. With it set:
 
-- every other answer is `Backpressured`, or `RetryAfter` when the collector named a wait, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
+- every other answer is `Backpressured`, or `RetryAfter` when a success, a 429 or a 502 to 504 named a wait, so the records are held and sent again: a missing or different number, any refusal, a credential turned down, a failed TLS handshake, or an HTTP success whose body can't be read
 - a size still halves the block, and a record too big by itself is the one `Reject`
 - an outbound `drop` filter is rejected at build, because it answers `Ok` for a record that was never sent. A `dlq` filter is allowed
 

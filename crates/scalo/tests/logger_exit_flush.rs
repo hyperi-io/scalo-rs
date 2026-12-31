@@ -114,6 +114,7 @@ fn lines_queued_before_a_panic_come_before_its_message() {
         let last_line = stderr.rfind("queued line").expect("a logged line");
         let message = stderr.find(message).expect("the panic message");
         assert!(last_line < message, "{ending}: every line precedes it");
+        assert!(!stderr.contains("hunter2"), "{ending}: {stderr}");
     }
 }
 
@@ -216,7 +217,7 @@ fn a_panic_that_is_caught_waits_for_no_reader() {
     let mut stderr = String::new();
     let mut pipe = child.stderr.take().expect("piped stderr");
     pipe.read_to_string(&mut stderr).expect("read stderr");
-    child.wait().expect("the child ends");
+    assert!(child.wait().expect("the child ends").success(), "{stderr}");
     assert!(took.is_some_and(|ms| ms < 1000), "{took:?} ms");
     assert_eq!(stderr.matches("one task").count(), 1);
 }

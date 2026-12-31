@@ -225,7 +225,7 @@ pub(super) struct Checked {
 /// Why a file can't be read now.
 enum Fault {
     File(SignedFileState, String),
-    /// This side's disk has no room for a copy of it.
+    /// This side's disk has no room for a copy of it, or to note it down.
     NoRoom(io::Error),
     /// This side's disk.
     Disk(io::Error),
@@ -233,7 +233,11 @@ enum Fault {
 
 impl From<io::Error> for Fault {
     fn from(error: io::Error) -> Self {
-        Self::Disk(error)
+        if is_full(&error) {
+            Self::NoRoom(error)
+        } else {
+            Self::Disk(error)
+        }
     }
 }
 
@@ -390,8 +394,11 @@ impl Reader {
             marks.push((origin.clone(), new.is_past_all(), done.is_past_all()));
             let (site, generation) = origin;
             let files = by_turns(new.into_files(), done.into_files());
-            let files = files.take(most).enumerate();
-            queue.extend(files.map(|(turn, (is_manifest, number))| {
+            // A list needs no place, so the file after it goes in the same turn.
+            let mut next = 0;
+            queue.extend(files.take(most).map(|(is_manifest, number)| {
+                let turn = next;
+                next += usize::from(is_manifest);
                 let name = Name {
                     site: site.clone(),
                     generation: *generation,
@@ -743,20 +750,13 @@ impl Reader {
         if len > manifest.bytes {
             return Err(damaged("the data is longer than the site signed"));
         }
-        let unwritten = |e: io::Error| {
-            if is_full(&e) {
-                Fault::NoRoom(e)
-            } else {
-                Fault::Disk(e)
-            }
-        };
-        let mut ours = tempfile::tempfile_in(&self.settings.state_path).map_err(unwritten)?;
+        let mut ours = tempfile::tempfile_in(&self.settings.state_path)?;
         #[cfg(test)]
-        super::outbox::steps::room(&self.settings.state_path, manifest.bytes).map_err(unwritten)?;
-        hold_space(&ours, manifest.bytes).map_err(unwritten)?;
+        super::outbox::steps::room(&self.settings.state_path, manifest.bytes)?;
+        hold_space(&ours, manifest.bytes)?;
         // One byte more shows a file that grows while it is read.
         let from = from.take(manifest.bytes + 1);
-        let copied = hash(from, unread, |part| ours.write_all(part).map_err(unwritten))?;
+        let copied = hash(from, unread, |part| Ok(ours.write_all(part)?))?;
         if copied != (manifest.bytes, manifest.sha384) {
             return Err(damaged("the data is not what the site signed"));
         }

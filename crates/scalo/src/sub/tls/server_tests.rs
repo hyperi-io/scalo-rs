@@ -715,6 +715,41 @@ fn a_flood_of_failed_handshakes_logs_one_event_a_kind() {
     assert!(counted.contains(want), "{counted}");
 }
 
+/// A key the listener's profile doesn't take is served, with a warning that
+/// names the listener, at start and when it comes with a reload.
+#[cfg(feature = "logger")]
+#[tokio::test]
+async fn a_key_outside_the_profile_is_warned_of() {
+    let sound = TestCa::new("sound ca");
+    for (ca, is_warned) in [
+        (TestCa::p256("p256 ca"), true),
+        (TestCa::rsa_2048("rsa ca"), true),
+        (TestCa::new("another ca"), false),
+    ] {
+        let leaf = ca.server("outside");
+        let (log, subscriber) = log_file();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let files = Files::new(&leaf, &ca.pem());
+        let options = super::ServerTlsOptions::default().with_connection("the listener");
+        ServerTls::load_with(&files.config(), options.clone())
+            .await
+            .unwrap();
+        let later = Files::new(&sound.server("sound"), &sound.pem());
+        let tls = ServerTls::load_with(&later.config(), options)
+            .await
+            .unwrap();
+        later.serve(&leaf);
+        tls.reload().await.unwrap();
+        drop(guard);
+        let log = tokio::fs::read_to_string(log.path()).await.expect("read");
+        let warned = log
+            .lines()
+            .filter(|line| line.contains("not one the TLS profile takes"))
+            .filter(|line| line.contains("WARN") && line.contains("the listener"));
+        assert_eq!(warned.count(), if is_warned { 2 } else { 0 }, "{log}");
+    }
+}
+
 /// A client with nothing in common has its lists logged with the reason, once
 /// for its address.
 #[cfg(feature = "logger")]

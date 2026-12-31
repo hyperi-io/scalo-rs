@@ -187,11 +187,7 @@ async fn openssl_interop_scalo_client_against_openssl_server() {
         .await
         .unwrap();
     let group = tls.get_ref().1.negotiated_key_exchange_group().unwrap();
-    assert!(
-        super::hybrid::is_secp384r1mlkem1024(group.name()),
-        "{:?}",
-        group.name()
-    );
+    assert_eq!(group.name(), rustls::NamedGroup::secp384r1MLKEM1024);
 }
 
 /// `openssl s_client` offering SecP384r1MLKEM1024 alone agrees it with a
@@ -254,5 +250,5 @@ async fn openssl_interop_openssl_client_against_scalo_server() {
         "{printed}"
     );
     let group = accepted.await.unwrap().unwrap();
-    assert!(super::hybrid::is_secp384r1mlkem1024(group), "{group:?}");
+    assert_eq!(group, rustls::NamedGroup::secp384r1MLKEM1024);
 }

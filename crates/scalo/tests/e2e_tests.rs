@@ -9,7 +9,7 @@
 //! End-to-end tests requiring external infrastructure.
 //!
 //! These tests are `#[ignore]` by default and require running services.
-//! Run with: `cargo nextest run --test e2e -- --ignored`
+//! Run with: `cargo nextest run --test e2e_tests -- --ignored`
 
 mod common;
 

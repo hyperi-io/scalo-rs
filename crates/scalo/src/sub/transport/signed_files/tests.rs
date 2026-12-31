@@ -20,7 +20,7 @@ use sha2::{Digest as _, Sha384};
 use super::format::{Hash, List, Manifest, Name, Part, read_line};
 use super::keys::tests::pair;
 use super::keys::{SigningKey, SiteKeys};
-use super::outbox::steps::stop_after;
+use super::outbox::steps::{full_after, stop_after};
 use super::outbox::{Outbox, Settings, Stop, names};
 use super::pickup::look;
 use super::{SignedFileSender, SignedFilesConfig};
@@ -662,6 +662,37 @@ fn a_full_disk_loses_files_picked_up_until_the_work_is_done() {
         );
         let files = site.read(&site.path("files/outbox"));
         assert!(files.into_keys().eq(first_left..4), "{what}");
+    }
+}
+
+/// A quota met as a written file is given its number loses old files too, so
+/// the block isn't held for it.
+#[test]
+fn a_quota_met_by_a_finished_file_loses_files_picked_up() {
+    for step in 0.. {
+        let site = Site::new();
+        let settings = Settings {
+            drop_sent_when_full: true,
+            ..site.settings()
+        };
+        let mut outbox = site
+            .open_with(settings, &Arc::new(AtomicU64::new(2)))
+            .unwrap();
+        for name in ["a", "b"] {
+            outbox.put(&block(name)).unwrap();
+        }
+        full_after(step, std::io::ErrorKind::QuotaExceeded);
+        let put = outbox.put(&block("c"));
+        let was_stopped = put.is_err() || site.read(&site.path("files/outbox")).len() < 3;
+        stop_after(None);
+        if put.is_err() {
+            let staged = names(&site.path("files/staged")).unwrap();
+            assert_eq!(staged.len(), 0, "step {step}: written, and held");
+        }
+        if !was_stopped {
+            assert!(step > 5, "no step of the last file was stopped");
+            return;
+        }
     }
 }
 

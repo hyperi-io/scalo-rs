@@ -390,8 +390,7 @@ fn secrets_config_for_lookup() -> Result<super::SecretsConfig, CredentialError> 
                 .to_string(),
         ));
     }
-    // A one-off lookup builds only its own provider: `AwsProvider::new` blocks
-    // on the runtime, which panics on the task a `vault:` lookup runs on.
+    // A one-off lookup builds only its own provider.
     #[cfg(feature = "secrets-aws")]
     {
         config.aws = None;
@@ -559,7 +558,7 @@ fn secrets_config_for_aws_lookup() -> Result<super::SecretsConfig, CredentialErr
 
 /// The shared manager that every one-off `aws:` lookup in the process uses.
 ///
-/// Building a manager loads the SDK config, the expensive part of an `aws:`
+/// A manager's first read loads the SDK config, the expensive part of an `aws:`
 /// lookup, so each region and endpoint pair builds one manager and later
 /// lookups reuse it. `AwsProvider::new` reads nothing else from the config,
 /// and the SDK refreshes the credentials it found itself, so the pair is the
@@ -596,11 +595,7 @@ async fn shared_aws_manager(
         ..SecretsConfig::default()
     };
     without_cache(&mut build);
-    // `AwsProvider::new` loads the SDK config with `Handle::block_on`, which
-    // panics on a thread that is driving tasks (`src/sub/secrets/aws.rs`).
-    let manager = tokio::task::spawn_blocking(move || SecretsManager::new(build))
-        .await
-        .map_err(|e| CredentialError::Aws(format!("secrets manager task failed: {e}")))?
+    let manager = SecretsManager::new(build)
         .map_err(|e| CredentialError::Aws(format!("failed to initialise secrets manager: {e}")))?;
     let manager = Arc::new(manager);
     managers.insert(key, Arc::clone(&manager));

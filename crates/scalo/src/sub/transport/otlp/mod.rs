@@ -1001,7 +1001,7 @@ impl OtlpTransport {
                     self.unstored
                         .of(signal)
                         .note(fault, "otlp", &self.endpoint, Some(said));
-                    SendResult::Backpressured
+                    retry(retry_after, self.max_retry_delay)
                 }
                 // It may have said that some were refused.
                 Err(CappedReadError::Read(e)) => {
