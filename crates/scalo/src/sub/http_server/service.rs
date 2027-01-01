@@ -212,6 +212,12 @@ impl Refusal {
         self
     }
 
+    /// Its [`reason`](Self::reason).
+    #[cfg(feature = "transport-grpc")]
+    pub(crate) const fn counted_as(&self) -> Option<&'static str> {
+        self.reason
+    }
+
     /// Why.
     #[must_use]
     pub const fn cause(&self) -> Cause {

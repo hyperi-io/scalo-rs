@@ -17,6 +17,7 @@
 
 use std::cell::Cell;
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use bytes::Buf;
@@ -27,8 +28,8 @@ use tonic::{Code, Status};
 use tonic_prost::{ProstDecoder, ProstEncoder};
 
 use super::proto;
-use crate::http_server::Refusal;
-use crate::http_server::whole::reserve;
+use crate::http_server::whole::{reserve, too_large};
+use crate::http_server::{Cause, Refusal};
 use crate::transport::in_flight::{BytesKind, InFlight, InFlightBudget};
 use crate::transport::wire_entries::{Entries, MAX_DEPTH, entries, widest};
 
@@ -108,8 +109,8 @@ impl<S: tower::Service<R>, R> tower::Service<R> for Limited<S> {
 
 /// One call to a [`Limited`] service.
 pub(crate) struct Call {
-    /// Taken by the request's decoder, so a client the handler calls doesn't
-    /// decode its answers within them.
+    /// Taken as the request's decoder is made, so a client the handler calls
+    /// doesn't decode its answers within them.
     limits: Cell<Option<Limits>>,
     held: Cell<Option<Decoded>>,
 }
@@ -120,6 +121,19 @@ pub(crate) struct Decoded {
     pub(crate) in_flight: InFlight,
     /// The message's length.
     pub(crate) len: usize,
+    /// The code for one that can never fit.
+    over_cap: Code,
+}
+
+impl Decoded {
+    /// Reserve up to `kept` bytes, and give back all past them.
+    pub(crate) fn keep(mut self, kept: usize) -> Result<InFlight, Status> {
+        let more = kept.saturating_sub(self.in_flight.bytes());
+        reserve(&mut self.in_flight, more, BytesKind::Arrived)
+            .map_err(|refusal| turned_down(refusal, self.over_cap))?;
+        self.in_flight.shrink_to(kept);
+        Ok(self.in_flight)
+    }
 }
 
 tokio::task_local! {
@@ -129,6 +143,29 @@ tokio::task_local! {
 /// What the call's message was decoded in, once. `None` with no budget.
 pub(crate) fn take_decoded() -> Option<Decoded> {
     CALL.try_with(|call| call.held.take()).ok().flatten()
+}
+
+/// The length of the call's message, 0 with no budget.
+#[cfg(feature = "transport-grpc-vector-compat")]
+pub(crate) fn decoded_len() -> usize {
+    let len = CALL.try_with(|call| {
+        let held = call.held.take();
+        let len = held.as_ref().map_or(0, |held| held.len);
+        call.held.set(held);
+        len
+    });
+    len.unwrap_or(0)
+}
+
+/// `refusal` as a status, one that can never be taken having `over_cap`. It says so
+/// to a sender when nothing in front of the service reads the refusal.
+fn turned_down(refusal: Refusal, over_cap: Code) -> Status {
+    if refusal.cause() != Cause::TooLarge {
+        return refusal.into();
+    }
+    let mut status = Status::new(over_cap, refusal.message());
+    status.set_source(Arc::new(refusal));
+    status
 }
 
 /// The repeated entries in `wire`, a message of type `M`.
@@ -164,7 +201,9 @@ where
     }
 
     fn decoder(&mut self) -> BoundedDecoder<U> {
+        let limits = CALL.try_with(|call| call.limits.take()).ok().flatten();
         BoundedDecoder {
+            limits: limits.unwrap_or_else(|| Limits::new(DEFAULT_MAX_BATCH_RECORDS, None)),
             prost: ProstDecoder::default(),
             message: schema::message_index(U::PACKAGE, U::NAME),
             over_cap: over_cap::<U>(),
@@ -187,6 +226,8 @@ fn over_cap<M: Name>() -> Code {
 #[derive(Debug, Clone)]
 pub(crate) struct BoundedDecoder<U> {
     prost: ProstDecoder<U>,
+    /// For each message: tonic decodes a second before it turns the call down.
+    limits: Limits,
     /// `U` in `schema::MESSAGES`, which holds every message the services carry.
     message: Option<usize>,
     /// The code for a message over the cap.
@@ -201,17 +242,22 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
         let Some(message) = self.message else {
             return self.prost.decode(buf);
         };
-        let limits = CALL.try_with(|call| call.limits.take()).ok().flatten();
-        let limits = limits.unwrap_or_else(|| Limits::new(DEFAULT_MAX_BATCH_RECORDS, None));
-        let (max, len) = (limits.max_entries, buf.remaining());
-        let Some(budget) = limits.budget.filter(|_| len > 0) else {
+        let (max, len) = (self.limits.max_entries, buf.remaining());
+        let Some(budget) = &self.limits.budget else {
             count::<0>(message, buf.chunk(), len, max, self.over_cap)?;
             return self.prost.decode(buf);
         };
         let counted = count::<FIELDS>(message, buf.chunk(), len, max, self.over_cap)?;
-        let in_flight = hold(&budget, len, counted)?;
+        let over_cap = self.over_cap;
+        let in_flight =
+            hold(budget, len, counted).map_err(|refusal| turned_down(refusal, over_cap))?;
         let decoded = self.prost.decode(buf)?;
-        let _ = CALL.try_with(|call| call.held.set(Some(Decoded { in_flight, len })));
+        let held = Decoded {
+            in_flight,
+            len,
+            over_cap,
+        };
+        let _ = CALL.try_with(|call| call.held.set(Some(held)));
         Ok(decoded)
     }
 
@@ -221,12 +267,20 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
 }
 
 /// Reserve what a message of `len` bytes takes while it is decoded and turned into
-/// records, which is its lists and strings twice.
+/// records: the message, its strings, its lists and half as much again for the
+/// records' own, and one string that is copied.
 fn hold(budget: &InFlightBudget, len: usize, counted: Entries) -> Result<InFlight, Refusal> {
+    let lists = counted.held.saturating_add(counted.held / 2);
+    let copied = counted.moved.max(counted.longest);
+    let more = lists.saturating_add(copied).saturating_add(len);
+    let (whole, most) = (len.saturating_add(more), budget.max_bytes());
+    // Before any is asked for, or a full budget would have it sent again.
+    if whole > most {
+        let text = format!("it needs {whole} bytes in memory, over the {most} for every request");
+        return Err(too_large("in_flight_bytes", &text));
+    }
     let mut in_flight = budget.try_reserve(0).unwrap_or_else(InFlight::uncounted);
     reserve(&mut in_flight, len, BytesKind::Arrived)?;
-    let lists = counted.held.saturating_mul(2);
-    let more = lists.saturating_add(counted.moved).saturating_add(len);
     reserve(&mut in_flight, more, BytesKind::ToAllocate)?;
     Ok(in_flight)
 }
@@ -248,7 +302,7 @@ fn count<const FIELDS: usize>(
         None => Err(Status::internal("failed to decode gRPC message")),
         Some(counted) if counted.count > max => Err(Status::new(
             over_cap,
-            format!("{OVER_CAP} more repeated entries than max_batch_records ({max})"),
+            format!("{OVER_CAP} more repeated entries than the receiver takes ({max})"),
         )),
         Some(counted) => Ok(counted),
     }

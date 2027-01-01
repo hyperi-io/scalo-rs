@@ -18,11 +18,10 @@ use tonic::metadata::MetadataMap;
 use tonic::{Extensions, Request, Response, Status};
 use tower_http::timeout::{DeadlineBody, RequestBodyDeadlineLayer, TimeoutError};
 
-use super::bounded::{DEFAULT_MAX_BATCH_RECORDS, Decoded, Limits, take_decoded};
+use super::bounded::{DEFAULT_MAX_BATCH_RECORDS, Limits, take_decoded};
 use super::{batch, proto, sender_deadline};
-use crate::http_server::whole::reserve;
 use crate::http_server::{Asked, Cause, Refusal, Service, ServiceLimits};
-use crate::transport::in_flight::{BytesKind, InFlight};
+use crate::transport::in_flight::InFlight;
 use crate::transport::queue_bytes::record_bytes;
 use crate::transport::types::PayloadFormat;
 use crate::transport::work_batch::{Header, Record, RecordMeta};
@@ -66,29 +65,29 @@ impl RecordRequest {
     /// With what the message was decoded in cut to what the records keep.
     /// `is_shared` where they are slices of that message.
     pub(crate) fn held(mut self, is_shared: bool) -> Result<Self, Status> {
-        /// An `Arc`'s two counts.
-        const COUNTS: usize = 2 * size_of::<usize>();
-        let Some(Decoded { mut in_flight, len }) = take_decoded() else {
+        /// An `Arc<str>`'s two counts and its text, to the next word.
+        const fn shared(text: &str) -> usize {
+            const WORD: usize = size_of::<usize>();
+            (2 * WORD + text.len()).next_multiple_of(WORD)
+        }
+        let Some(decoded) = take_decoded() else {
             return Ok(self);
         };
         let own = |bytes: &Bytes| if is_shared { 0 } else { bytes.len() };
         let mut kept = self.records.capacity() * size_of::<Record>();
         for record in &self.records {
             kept += record.headers.capacity() * size_of::<Header>();
-            kept += record.key.as_ref().map_or(0, |key| key.len() + COUNTS);
+            kept += record.key.as_ref().map_or(0, |key| shared(key));
             let headers = record.headers.iter();
             kept += headers
-                .map(|(name, value)| name.len() + COUNTS + own(value))
+                .map(|(name, value)| shared(name) + own(value))
                 .sum::<usize>();
             kept += own(&record.payload);
         }
         if is_shared {
-            kept += len;
+            kept += buffer(decoded.len, &self.headers);
         }
-        let more = kept.saturating_sub(in_flight.bytes());
-        reserve(&mut in_flight, more, BytesKind::Arrived)?;
-        in_flight.shrink_to(kept);
-        self.in_flight = in_flight;
+        self.in_flight = decoded.keep(kept)?;
         Ok(self)
     }
 
@@ -104,6 +103,22 @@ impl RecordRequest {
             }
         }
         self.held(!is_small)
+    }
+}
+
+/// The most a buffer tonic read a message of `len` bytes into takes. It has room for
+/// the message beside the HTTP/2 frame that came with its length, and doubles from 8
+/// KiB. A compressed message is read into one that doubles too.
+fn buffer(len: usize, headers: &HeaderMap) -> usize {
+    const FIRST: usize = 8 * 1024;
+    const FRAME: usize = 16 * 1024;
+    let is_plain = headers
+        .get("grpc-encoding")
+        .is_none_or(|coding| coding == "identity");
+    match len {
+        _ if !is_plain => 2 * len + FIRST,
+        0..=FIRST => FRAME,
+        _ => len + FRAME,
     }
 }
 
@@ -392,7 +407,11 @@ impl<H: RecordHandler> Service for RecordService<H> {
 
     fn refuse(&self, asked: &Asked, refusal: &Refusal) -> axum::response::Response {
         let mut response = refusal.answer(asked);
-        if refusal.cause() == Cause::TooLarge && asked.is_grpc() {
+        // A push that needs more than the budget may be of events that each fit, and a
+        // Vector client can't send fewer. It keeps them after RESOURCE_EXHAUSTED.
+        let is_kept = !matches!(self.protocol, Protocol::Native)
+            && refusal.counted_as() == Some("in_flight_bytes");
+        if refusal.cause() == Cause::TooLarge && asked.is_grpc() && !is_kept {
             // Both senders send the same records again after RESOURCE_EXHAUSTED.
             let code = http::HeaderValue::from(tonic::Code::OutOfRange as i32);
             response.headers_mut().insert("grpc-status", code);

@@ -3974,8 +3974,8 @@ mod tests {
         }
     }
 
-    /// A receiver that can't bind leaves the process's entry cap and the shared
-    /// governor alone, and one that is gone leaves the governor.
+    /// A receiver that can't bind leaves the shared governor alone, and so does one
+    /// that is gone.
     #[cfg(feature = "governor")]
     #[tokio::test]
     async fn only_a_running_receiver_counts_on_the_governor() {
@@ -4056,8 +4056,7 @@ mod tests {
     }
 
     /// A receiver refuses a `RouteBatch` past `max_batch_records`, headers
-    /// counted, before decoding it, and takes one at the cap. The cap is the
-    /// process's, so this relies on nextest's process per test.
+    /// counted, before decoding it, and takes one at the cap.
     #[tokio::test]
     async fn a_route_batch_past_max_batch_records_is_refused() {
         let mut config = GrpcConfig::server("127.0.0.1:0");

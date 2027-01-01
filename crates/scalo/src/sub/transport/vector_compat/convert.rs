@@ -11,6 +11,8 @@
 //! This is the ONLY place Vector's type system touches ours. Everything
 //! downstream is a pure `Message<serde_json::Value>`.
 
+use std::collections::HashMap;
+
 use super::proto::event;
 
 /// Convert a Vector `EventWrapper` to a JSON value.
@@ -18,9 +20,14 @@ use super::proto::event;
 /// Returns `None` for metrics (we only handle logs and traces).
 #[must_use]
 pub fn event_wrapper_to_json(wrapper: &event::EventWrapper) -> Option<serde_json::Value> {
+    into_json(wrapper.clone())
+}
+
+/// [`event_wrapper_to_json`], its strings moved and not copied.
+pub(super) fn into_json(wrapper: event::EventWrapper) -> Option<serde_json::Value> {
     use event::event_wrapper::Event;
 
-    match wrapper.event.as_ref()? {
+    match wrapper.event? {
         Event::Log(log) => Some(log_to_json(log)),
         Event::Trace(trace) => Some(trace_to_json(trace)),
         Event::Metric(_) => None, // the data plane doesn't handle metrics
@@ -66,42 +73,39 @@ fn decodes_within(value: &serde_json::Value, levels: u32) -> bool {
 /// Convert a Vector `Log` to a JSON value.
 ///
 /// Prefers `log.value` (newer API) over `log.fields` (deprecated).
-fn log_to_json(log: &event::Log) -> serde_json::Value {
+fn log_to_json(log: event::Log) -> serde_json::Value {
     // Prefer the unified value field (newer Vector versions)
-    if let Some(value) = &log.value {
+    if let Some(value) = log.value {
         return vector_value_to_json(value);
     }
 
     // Fall back to deprecated fields map
-    let mut map = serde_json::Map::with_capacity(log.fields.len());
-    for (k, v) in &log.fields {
-        map.insert(k.clone(), vector_value_to_json(v));
-    }
-    serde_json::Value::Object(map)
+    fields_to_json(log.fields)
 }
 
 /// Convert a Vector `Trace` to a JSON value.
-fn trace_to_json(trace: &event::Trace) -> serde_json::Value {
-    let mut map = serde_json::Map::with_capacity(trace.fields.len());
-    for (k, v) in &trace.fields {
-        map.insert(k.clone(), vector_value_to_json(v));
-    }
-    serde_json::Value::Object(map)
+fn trace_to_json(trace: event::Trace) -> serde_json::Value {
+    fields_to_json(trace.fields)
+}
+
+fn fields_to_json(fields: HashMap<String, event::Value>) -> serde_json::Value {
+    let fields = fields.into_iter();
+    serde_json::Value::Object(fields.map(|(k, v)| (k, vector_value_to_json(v))).collect())
 }
 
 /// Convert a Vector protobuf `Value` to a `serde_json::Value`.
 ///
 /// Handles all variants: bytes, timestamp, integer, float, bool, map, array, null.
-fn vector_value_to_json(value: &event::Value) -> serde_json::Value {
+fn vector_value_to_json(value: event::Value) -> serde_json::Value {
     use event::value::Kind;
 
-    match &value.kind {
+    match value.kind {
         Some(Kind::RawBytes(bytes)) => {
             // Try UTF-8 first, fall back to lossy conversion
-            match std::str::from_utf8(bytes) {
-                Ok(s) => serde_json::Value::String(s.to_string()),
-                Err(_) => serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned()),
-            }
+            serde_json::Value::String(
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            )
         }
         Some(Kind::Timestamp(ts)) => {
             // Epoch milliseconds, held to the i64 range so a timestamp past it
@@ -110,19 +114,13 @@ fn vector_value_to_json(value: &event::Value) -> serde_json::Value {
             let bound = if millis < 0 { i64::MIN } else { i64::MAX };
             serde_json::Value::from(i64::try_from(millis).unwrap_or(bound))
         }
-        Some(Kind::Integer(i)) => serde_json::json!(*i),
-        Some(Kind::Float(f)) => serde_json::Number::from_f64(*f)
+        Some(Kind::Integer(i)) => serde_json::Value::from(i),
+        Some(Kind::Float(f)) => serde_json::Number::from_f64(f)
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
-        Some(Kind::Boolean(b)) => serde_json::Value::Bool(*b),
-        Some(Kind::Map(map)) => {
-            let mut obj = serde_json::Map::with_capacity(map.fields.len());
-            for (k, v) in &map.fields {
-                obj.insert(k.clone(), vector_value_to_json(v));
-            }
-            serde_json::Value::Object(obj)
-        }
+        Some(Kind::Boolean(b)) => serde_json::Value::Bool(b),
+        Some(Kind::Map(map)) => fields_to_json(map.fields),
         Some(Kind::Array(arr)) => {
-            serde_json::Value::Array(arr.items.iter().map(vector_value_to_json).collect())
+            serde_json::Value::Array(arr.items.into_iter().map(vector_value_to_json).collect())
         }
         Some(Kind::Null(_)) | None => serde_json::Value::Null,
     }
@@ -165,7 +163,7 @@ fn json_to_vector_value(value: &serde_json::Value) -> event::Value {
 )]
 fn json_to_log(value: &serde_json::Value) -> event::Log {
     event::Log {
-        fields: std::collections::HashMap::new(), // Deprecated, leave empty
+        fields: HashMap::new(), // Deprecated, leave empty
         value: Some(json_to_vector_value(value)),
         metadata: None,
         metadata_full: None,
@@ -235,7 +233,7 @@ mod tests {
         let v = event::Value {
             kind: Some(event::value::Kind::RawBytes(b"hello".to_vec())),
         };
-        assert_eq!(vector_value_to_json(&v), serde_json::json!("hello"));
+        assert_eq!(vector_value_to_json(v), serde_json::json!("hello"));
     }
 
     #[test]
@@ -243,7 +241,7 @@ mod tests {
         let v = event::Value {
             kind: Some(event::value::Kind::Integer(42)),
         };
-        assert_eq!(vector_value_to_json(&v), serde_json::json!(42));
+        assert_eq!(vector_value_to_json(v), serde_json::json!(42));
     }
 
     #[test]
@@ -251,7 +249,7 @@ mod tests {
         let v = event::Value {
             kind: Some(event::value::Kind::Float(1.234)),
         };
-        assert_eq!(vector_value_to_json(&v), serde_json::json!(1.234));
+        assert_eq!(vector_value_to_json(v), serde_json::json!(1.234));
     }
 
     #[test]
@@ -259,7 +257,7 @@ mod tests {
         let v = event::Value {
             kind: Some(event::value::Kind::Boolean(true)),
         };
-        assert_eq!(vector_value_to_json(&v), serde_json::json!(true));
+        assert_eq!(vector_value_to_json(v), serde_json::json!(true));
     }
 
     #[test]
@@ -267,13 +265,13 @@ mod tests {
         let v = event::Value {
             kind: Some(event::value::Kind::Null(0)),
         };
-        assert_eq!(vector_value_to_json(&v), serde_json::Value::Null);
+        assert_eq!(vector_value_to_json(v), serde_json::Value::Null);
     }
 
     #[test]
     fn convert_none_value() {
         let v = event::Value { kind: None };
-        assert_eq!(vector_value_to_json(&v), serde_json::Value::Null);
+        assert_eq!(vector_value_to_json(v), serde_json::Value::Null);
     }
 
     #[test]
@@ -298,7 +296,7 @@ mod tests {
                 })),
             };
             assert_eq!(
-                vector_value_to_json(&v),
+                vector_value_to_json(v),
                 serde_json::json!(millis),
                 "seconds={seconds} nanos={nanos}"
             );
@@ -325,7 +323,7 @@ mod tests {
             kind: Some(event::value::Kind::Map(event::ValueMap { fields })),
         };
 
-        let result = vector_value_to_json(&v);
+        let result = vector_value_to_json(v);
         assert_eq!(result["name"], serde_json::json!("alice"));
         assert_eq!(result["age"], serde_json::json!(30));
     }
@@ -345,7 +343,7 @@ mod tests {
             })),
         };
 
-        assert_eq!(vector_value_to_json(&v), serde_json::json!([1, 2]));
+        assert_eq!(vector_value_to_json(v), serde_json::json!([1, 2]));
     }
 
     #[test]
@@ -370,7 +368,7 @@ mod tests {
             metadata_full: None,
         };
 
-        let json = log_to_json(&log);
+        let json = log_to_json(log);
         assert_eq!(json["message"], serde_json::json!("test log"));
     }
 
@@ -391,7 +389,7 @@ mod tests {
             metadata_full: None,
         };
 
-        let json = log_to_json(&log);
+        let json = log_to_json(log);
         assert_eq!(json["host"], serde_json::json!("server-1"));
     }
 
@@ -434,7 +432,7 @@ mod tests {
         let v = event::Value {
             kind: Some(event::value::Kind::Float(f64::NAN)),
         };
-        assert_eq!(vector_value_to_json(&v), serde_json::Value::Null);
+        assert_eq!(vector_value_to_json(v), serde_json::Value::Null);
     }
 
     #[test]
@@ -443,7 +441,7 @@ mod tests {
         let v = event::Value {
             kind: Some(event::value::Kind::RawBytes(vec![0xff, 0xfe, 0x41])),
         };
-        let result = vector_value_to_json(&v);
+        let result = vector_value_to_json(v);
         assert!(result.is_string());
         // Should contain the replacement character
         assert!(result.as_str().unwrap().contains('\u{FFFD}'));

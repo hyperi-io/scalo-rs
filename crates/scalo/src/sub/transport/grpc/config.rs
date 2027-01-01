@@ -98,8 +98,7 @@ pub struct GrpcConfig {
     /// before decoding it, and the sender splits a block to stay within it.
     /// A Vector push counts its events, log fields, map entries, list items
     /// and metric tags against it the same way.
-    /// Every gRPC receiver in a process decodes with the lowest set. `0` is
-    /// no limit. Default 1,000,000, about 100 MiB decoded.
+    /// Each receiver has its own limit. `0` is no limit. Default 1,000,000, about 100 MiB decoded.
     pub max_batch_records: usize,
 
     /// Payload, key and header bytes the receive queue holds before a push is refused with

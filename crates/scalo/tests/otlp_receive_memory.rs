@@ -41,6 +41,8 @@ static RESERVED: AtomicIsize = AtomicIsize::new(0);
 static MOST_RESERVED: AtomicIsize = AtomicIsize::new(0);
 /// The most that was live beyond what was reserved.
 static OVER: AtomicIsize = AtomicIsize::new(0);
+/// The same, before the request reserved anything.
+static OVER_BEFORE: AtomicIsize = AtomicIsize::new(0);
 
 fn signed(bytes: usize) -> isize {
     isize::try_from(bytes).unwrap_or(isize::MAX)
@@ -116,6 +118,10 @@ impl ByteHold for Hold {
         let more = signed(bytes) - sent;
         let reserved = RESERVED.fetch_add(more, Ordering::SeqCst) + more;
         MOST_RESERVED.fetch_max(reserved, Ordering::SeqCst);
+        if sent > 0 {
+            let before = OVER.swap(0, Ordering::SeqCst);
+            OVER_BEFORE.store(before, Ordering::SeqCst);
+        }
         Ok(())
     }
     fn shrink_to(&mut self, bytes: usize) {
@@ -782,6 +788,7 @@ fn record_cases() -> Vec<Case> {
     ]
     .concat();
     let short = [nest(1, b"k"), nest(2, b"v")].concat();
+    let large = vec![b'x'; 4 << 20];
     let nested_map = within(&[7], &map(1, &nest(1, b"v"), 1));
     vec![
         ("ordinary batch", BATCH, nest(1, &record).repeat(1000)),
@@ -805,6 +812,17 @@ fn record_cases() -> Vec<Case> {
             BATCH,
             nest(1, &nest(1, &vec![b'x'; 4 << 20])),
         ),
+        // The payload keeps the message while the key is copied.
+        (
+            "one large key",
+            BATCH,
+            nest(1, &[nest(1, &[b'x'; 5000]), nest(2, &large)].concat()),
+        ),
+        (
+            "one large header name",
+            BATCH,
+            nest(1, &nest(3, &nest(1, &large))),
+        ),
         (
             "a batch cut off",
             BATCH,
@@ -816,6 +834,25 @@ fn record_cases() -> Vec<Case> {
             [nest(1, &vec![b'x'; 100_000]), map(3, b"v", 3)].concat(),
         ),
         ("push metadata", PUSH, map(3, b"v", DOUBLED)),
+        (
+            "a large topic",
+            PUSH,
+            nest(3, &[nest(1, b"topic"), nest(2, &large)].concat()),
+        ),
+        (
+            "one large field",
+            EVENTS,
+            within(&[1, 1], &map(1, &nest(1, &large), 1)),
+        ),
+        (
+            "a large field after small ones",
+            EVENTS,
+            [
+                nest(1, &nest(1, &map(1, &text, 1))).repeat(1000),
+                within(&[1, 1], &map(1, &nest(1, &large), 1)),
+            ]
+            .concat(),
+        ),
         (
             "ordinary events",
             EVENTS,
@@ -886,10 +923,20 @@ async fn measure_record(path: &str, message: &[u8]) -> (isize, isize, isize, u16
     let len = u32::try_from(message.len()).unwrap().to_be_bytes();
     let body = [&[0], len.as_slice(), message].concat();
     let sent = signed(body.len());
+    // As HTTP/2 brings it.
+    let mut body = bytes::Bytes::from(body);
+    let mut frames = Vec::new();
+    while !body.is_empty() {
+        frames.push(Ok::<_, std::io::Error>(
+            body.split_to(body.len().min(16 * 1024)),
+        ));
+    }
+    drop(body);
+    let body = Body::from_stream(tokio_stream::iter(frames));
     let request = Request::post(path)
         .header("content-type", "application/grpc")
         .header("te", "trailers")
-        .body(Body::from(body))
+        .body(body)
         .unwrap();
     let answer = tally(sent, router.oneshot(request)).await.unwrap();
     let status = answer.headers().get("grpc-status");
@@ -914,8 +961,8 @@ fn tallied(status: u16) -> (isize, isize, isize, u16) {
     (load(&OVER), load(&PEAK), load(&MOST_RESERVED), status)
 }
 
-/// tonic reads the message, so what isn't reserved is the message as it comes: in
-/// the body, and in a buffer that doubles.
+/// tonic reads the message, so until it is whole it isn't reserved: once in the
+/// body, and once in a buffer that doubles.
 #[cfg(feature = "transport-grpc-vector-compat")]
 #[tokio::test]
 async fn records_hold_no_more_than_they_reserved() {
@@ -931,7 +978,13 @@ async fn records_hold_no_more_than_they_reserved() {
         if name.starts_with("ordinary") && reserved > 3 * live {
             over.push(format!("{name}: {reserved} reserved for {live}"));
         }
-        if beyond > 2 * sent + 5 * SERVICE {
+        // One cut off is turned down with nothing reserved.
+        let (before, after) = if is_reserved {
+            (OVER_BEFORE.load(Ordering::SeqCst), beyond)
+        } else {
+            (beyond, 0)
+        };
+        if after > 5 * SERVICE || before > 2 * sent + 5 * SERVICE {
             over.push(format!(
                 "{name}: {beyond} bytes beyond the {reserved} reserved"
             ));

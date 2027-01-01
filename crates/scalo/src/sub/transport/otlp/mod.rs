@@ -269,7 +269,8 @@ impl OtlpTransportBuilder<'_> {
     /// Read each of `header_files` with `read`, now and at every check for a
     /// change. An app checks there who may read a file, or decodes one that isn't
     /// UTF-8. An error fails [`build`](Self::build), and later leaves the last
-    /// values in use. It is logged, so it must not hold the value.
+    /// values in use. It is logged when its text changes, so it must not hold the
+    /// value, or a time.
     pub fn header_reader(
         mut self,
         read: impl Fn(&Path) -> std::io::Result<String> + Send + Sync + 'static,

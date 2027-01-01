@@ -797,7 +797,9 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
 async fn a_refusal_of_a_counted_send_is_logged_with_its_status() {
     use crate::transport::StoredCount;
 
-    let left = Arc::new(Mutex::new(vec![404, 401, 401, 422, 400, 400]));
+    let left = Arc::new(Mutex::new(vec![
+        204, 200, 200, 404, 401, 401, 422, 400, 400,
+    ]));
     let server = Server::start(move |_| reply(left.lock().unwrap().pop().unwrap(), &[])).await;
     let file = tempfile::NamedTempFile::new().unwrap();
     let writer = Mutex::new(file.reopen().unwrap());
@@ -809,7 +811,7 @@ async fn a_refusal_of_a_counted_send_is_logged_with_its_status() {
         ..HttpTransportConfig::sender(&server.url())
     })
     .await;
-    for _ in 0..6 {
+    for _ in 0..9 {
         let _ = sender.send("", "{}".into()).await;
     }
     let log = tokio::fs::read_to_string(file.path()).await.unwrap();
@@ -819,7 +821,11 @@ async fn a_refusal_of_a_counted_send_is_logged_with_its_status() {
     let statuses: Vec<&str> = faults
         .filter_map(|line| line.split_once("status=")?.1.split(' ').next())
         .collect();
-    assert_eq!(statuses, ["400", "422", "401", "404"], "{log}");
+    assert_eq!(
+        statuses,
+        ["400", "422", "401", "404", "200", "204"],
+        "{log}"
+    );
 }
 
 /// A 2xx left out of `success_status` is a link fault that names the status

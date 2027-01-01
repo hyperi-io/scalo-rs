@@ -495,6 +495,7 @@ fn json_entries(signal: OtlpSignal, body: &[u8]) -> Entries {
         count: nested + commas.div_ceil(8),
         held: size.lists,
         moved: moved.saturating_add(string).saturating_add(shared),
+        longest: string,
     }
 }
 

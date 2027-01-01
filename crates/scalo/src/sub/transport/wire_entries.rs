@@ -53,6 +53,8 @@ pub(crate) struct Entries {
     /// The most bytes held beside those while it decodes: the old buffer of a
     /// list or a string as it moves to a larger one.
     pub(crate) moved: usize,
+    /// The longest string or bytes field, in bytes.
+    pub(crate) longest: usize,
 }
 
 /// The entries a `Vec` that grew to `len` one push at a time has room for.
@@ -110,7 +112,7 @@ pub(crate) fn entries<const FIELDS: usize>(
     let fields = schema.get(message)?;
     let is_sized = const { FIELDS > 0 };
     let mut sizes = [Field::default(); FIELDS];
-    let (mut total, mut moved) = (0_usize, 0_usize);
+    let (mut total, mut moved, mut longest) = (0_usize, 0_usize, 0_usize);
     let mut last_skipped = 0;
     while wire.has_remaining() && total <= max {
         let (tag, wire_type) = decode_key(&mut wire).ok()?;
@@ -129,9 +131,11 @@ pub(crate) fn entries<const FIELDS: usize>(
                     sizes.get_mut(at)?.len += 1;
                 }
             } else if is_sized && wire_type == WireType::LengthDelimited {
+                let string = left - wire.len();
+                longest = longest.max(string);
                 // A string that comes again can move to a larger buffer.
                 if tag <= last_skipped {
-                    moved = moved.max(left - wire.len());
+                    moved = moved.max(string);
                 }
                 last_skipped = last_skipped.max(tag);
             }
@@ -169,6 +173,7 @@ pub(crate) fn entries<const FIELDS: usize>(
             field.longest = field.longest.max(len);
             field.held = field.held.saturating_add(inner.held);
             field.moved = field.moved.max(inner.moved);
+            longest = longest.max(inner.longest);
         }
     }
     let mut held = 0_usize;
@@ -183,5 +188,6 @@ pub(crate) fn entries<const FIELDS: usize>(
         count: total,
         held,
         moved,
+        longest,
     })
 }

@@ -437,16 +437,64 @@ async fn each_service_decodes_within_its_budget_and_its_own_cap() {
     let rest = budget.try_reserve(MOST - 1024).expect("room");
     let later = [Code::Unavailable; 2];
     assert_eq!(send_empty(&open, 20).await, later, "no room for now");
-    drop(rest);
-    let never = [Code::OutOfRange; 2];
-    assert_eq!(send_empty(&open, 5000).await, never, "more than the budget");
-    // A Vector client sends a push over the cap again.
+    // A Vector client keeps a push that is too much, as it can't send less.
     let over = [Code::OutOfRange, Code::ResourceExhausted];
+    assert_eq!(send_empty(&open, 5000).await, over, "over a full budget");
+    drop(rest);
+    assert_eq!(send_empty(&open, 5000).await, over, "over an empty one");
     assert_eq!(send_empty(&capped, 4).await, over);
     assert_eq!(budget.available(), MOST);
     assert!(store.taken.lock().is_empty());
     assert_eq!(send_empty(&capped, 3).await, [Code::Ok; 2]);
     assert_eq!(send_empty(&open, 4).await, [Code::Ok; 2]);
+}
+
+/// Every message of a call is within the limits, one that is empty included, and a
+/// sender reads the code with nothing in front of the routes.
+#[tokio::test]
+async fn no_message_goes_round_the_limits() {
+    use scalo::transport::InFlightBudget;
+    use tower::ServiceExt as _;
+
+    const BATCH: &str = "/scalo.transport.v1.Transport/RouteBatch";
+    const PUSH: &str = "/scalo.transport.v1.Transport/Push";
+    const EVENTS: &str = "/vector.Vector/PushEvents";
+    // `n` empty entries of the message's first field, behind its flag and length.
+    let framed = |n: usize| {
+        let len = u32::try_from(2 * n).expect("a length").to_be_bytes();
+        [&[0], len.as_slice(), &[0x0a, 0].repeat(n)].concat()
+    };
+    let twice = [framed(1), framed(4)].concat();
+    let store = Arc::new(Store::default());
+    for (what, path, budget, body, want) in [
+        ("a second message", BATCH, 1 << 20, twice, "11"),
+        ("an empty push, no room", PUSH, 0, framed(0), "11"),
+        ("over the budget", BATCH, 512, framed(3), "11"),
+        ("over the budget, Vector", EVENTS, 512, framed(3), "8"),
+        ("an empty push", PUSH, 1 << 10, framed(0), "0"),
+    ] {
+        let mut limits = ServiceLimits::default();
+        limits.budget = InFlightBudget::new(budget).expect("a budget");
+        let free = limits.budget.clone();
+        let service = if path == EVENTS {
+            RecordService::vector(Arc::clone(&store))
+        } else {
+            RecordService::native(Arc::clone(&store))
+        };
+        let routes = Arc::new(service.with_limits(limits).with_max_entries(3)).routes();
+        let request = http::Request::post(path)
+            .version(http::Version::HTTP_2)
+            .header("content-type", "application/grpc")
+            .body(axum::body::Body::from(body))
+            .expect("a request");
+        let answer = routes.oneshot(request).await.expect("an answer");
+        let code = answer.headers().get("grpc-status");
+        let code = code.map_or("0", |code| code.to_str().expect("text"));
+        assert_eq!(code, want, "{what}");
+        let held: usize = store.taken.lock().iter().map(|r| r.in_flight.bytes()).sum();
+        assert_eq!(held > 0, want == "0", "{what}: {held} held");
+        assert_eq!(free.available(), budget - held, "{what}");
+    }
 }
 
 tokio::task_local! {

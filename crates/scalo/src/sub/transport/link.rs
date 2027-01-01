@@ -51,10 +51,10 @@ impl std::fmt::Display for LinkFault {
 /// [`Unstored`]'s value with no fault, and for each fault that is no status. A
 /// status is itself, and starts at 100.
 const NONE: u16 = 0;
-const UNCONFIRMED: u16 = 1;
 /// Each added to the answer's own status, or to 0 with none.
 const REFUSED: u16 = 0x1000;
 const MISCONFIGURED: u16 = 0x2000;
+const UNCONFIRMED: u16 = 0x3000;
 
 /// Whether the destination's last answer left the records unstored.
 #[derive(Debug, Clone, Default)]
@@ -64,7 +64,7 @@ impl Unstored {
     pub(crate) fn fault(&self) -> Option<LinkFault> {
         match self.0.load(Ordering::Relaxed) {
             NONE => None,
-            UNCONFIRMED => Some(LinkFault::Unconfirmed),
+            UNCONFIRMED.. => Some(LinkFault::Unconfirmed),
             MISCONFIGURED.. => Some(LinkFault::Misconfigured),
             REFUSED.. => Some(LinkFault::Refused),
             status => Some(LinkFault::StatusNotStored(status)),
@@ -88,7 +88,7 @@ impl Unstored {
         let own = status.unwrap_or(0);
         let code = match fault {
             LinkFault::StatusNotStored(status) => status,
-            LinkFault::Unconfirmed => UNCONFIRMED,
+            LinkFault::Unconfirmed => UNCONFIRMED + own,
             LinkFault::Refused => REFUSED + own,
             LinkFault::Misconfigured => MISCONFIGURED + own,
             LinkFault::ProxyRefused => return,
