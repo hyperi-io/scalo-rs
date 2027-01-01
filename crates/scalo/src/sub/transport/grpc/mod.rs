@@ -1045,18 +1045,22 @@ fn push_request(destination: &str, payload: bytes::Bytes) -> proto::PushRequest 
 const PAST_LIMIT_DECOMPRESSED: &str = "Error decompressing: size limit";
 
 /// Whether the receiver's decoder refused the message as over its
-/// `max_message_size` or `max_batch_records`. An older receiver
-/// says the second with `ResourceExhausted` too. A status with a source error is
-/// the client's own connection failing.
+/// `max_message_size`, `max_batch_records` or memory budget. A Vector source says the
+/// last two with `ResourceExhausted`, as an older receiver does the second. A status
+/// with a source error is the client's own connection failing.
 pub(crate) fn refused_for_size(status: &tonic::Status) -> bool {
     if std::error::Error::source(status).is_some() {
         return false;
     }
     match status.code() {
         tonic::Code::OutOfRange => true,
-        tonic::Code::ResourceExhausted => [PAST_LIMIT_DECOMPRESSED, bounded::OVER_CAP]
-            .iter()
-            .any(|start| status.message().starts_with(start)),
+        tonic::Code::ResourceExhausted => [
+            PAST_LIMIT_DECOMPRESSED,
+            bounded::OVER_CAP,
+            crate::http_server::whole::TOO_LARGE,
+        ]
+        .iter()
+        .any(|start| status.message().starts_with(start)),
         _ => false,
     }
 }

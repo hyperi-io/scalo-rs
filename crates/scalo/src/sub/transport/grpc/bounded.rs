@@ -121,6 +121,9 @@ pub(crate) struct Decoded {
     pub(crate) in_flight: InFlight,
     /// The message's length.
     pub(crate) len: usize,
+    /// The most its strings and numbers take as JSON with nothing to escape.
+    #[cfg(feature = "transport-grpc-vector-compat")]
+    json: usize,
     /// The code for one that can never fit.
     over_cap: Code,
 }
@@ -145,12 +148,12 @@ pub(crate) fn take_decoded() -> Option<Decoded> {
     CALL.try_with(|call| call.held.take()).ok().flatten()
 }
 
-/// The length of the call's message, 0 with no budget.
+/// The most the call's message takes as JSON with nothing to escape, 0 with no budget.
 #[cfg(feature = "transport-grpc-vector-compat")]
-pub(crate) fn decoded_len() -> usize {
+pub(crate) fn json_len() -> usize {
     let len = CALL.try_with(|call| {
         let held = call.held.take();
-        let len = held.as_ref().map_or(0, |held| held.len);
+        let len = held.as_ref().map_or(0, |held| held.json);
         call.held.set(held);
         len
     });
@@ -249,12 +252,16 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
         };
         let counted = count::<FIELDS>(message, buf.chunk(), len, max, self.over_cap)?;
         let over_cap = self.over_cap;
+        // A float is 11 bytes here and 25 in JSON.
+        let json = len.saturating_add(counted.count.saturating_mul(16));
         let in_flight =
-            hold(budget, len, counted).map_err(|refusal| turned_down(refusal, over_cap))?;
+            hold(budget, len, json, counted).map_err(|refusal| turned_down(refusal, over_cap))?;
         let decoded = self.prost.decode(buf)?;
         let held = Decoded {
             in_flight,
             len,
+            #[cfg(feature = "transport-grpc-vector-compat")]
+            json,
             over_cap,
         };
         let _ = CALL.try_with(|call| call.held.set(Some(held)));
@@ -267,12 +274,17 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
 }
 
 /// Reserve what a message of `len` bytes takes while it is decoded and turned into
-/// records: the message, its strings, its lists and half as much again for the
-/// records' own, and one string that is copied.
-fn hold(budget: &InFlightBudget, len: usize, counted: Entries) -> Result<InFlight, Refusal> {
+/// records: the message, its strings or the `json` they become, its lists and half as
+/// much again for the records' own, and one string that is copied.
+fn hold(
+    budget: &InFlightBudget,
+    len: usize,
+    json: usize,
+    counted: Entries,
+) -> Result<InFlight, Refusal> {
     let lists = counted.held.saturating_add(counted.held / 2);
     let copied = counted.moved.max(counted.longest);
-    let more = lists.saturating_add(copied).saturating_add(len);
+    let more = lists.saturating_add(copied).saturating_add(json);
     let (whole, most) = (len.saturating_add(more), budget.max_bytes());
     // Before any is asked for, or a full budget would have it sent again.
     if whole > most {

@@ -13,7 +13,7 @@
 use std::future::ready;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use http::request::Parts;
@@ -466,16 +466,26 @@ async fn no_message_goes_round_the_limits() {
     };
     let twice = [framed(1), framed(4)].concat();
     let store = Arc::new(Store::default());
-    for (what, path, budget, body, want) in [
-        ("a second message", BATCH, 1 << 20, twice, "11"),
-        ("an empty push, no room", PUSH, 0, framed(0), "11"),
-        ("over the budget", BATCH, 512, framed(3), "11"),
-        ("over the budget, Vector", EVENTS, 512, framed(3), "8"),
-        ("an empty push", PUSH, 1 << 10, framed(0), "0"),
+    for (what, path, budget, taken, body, want) in [
+        ("a second message", BATCH, 1 << 20, 0, twice, "11"),
+        ("an empty push over it", PUSH, 0, 0, framed(0), "11"),
+        ("over the budget", BATCH, 512, 0, framed(3), "11"),
+        ("over the budget, Vector", EVENTS, 512, 0, framed(3), "8"),
+        ("no room now", BATCH, 1 << 20, 1 << 20, framed(3), "14"),
+        (
+            "no room now, Vector",
+            EVENTS,
+            1 << 20,
+            1 << 20,
+            framed(3),
+            "14",
+        ),
+        ("an empty push", PUSH, 1 << 10, 0, framed(0), "0"),
     ] {
         let mut limits = ServiceLimits::default();
         limits.budget = InFlightBudget::new(budget).expect("a budget");
         let free = limits.budget.clone();
+        let others = free.try_reserve(taken).expect("room");
         let service = if path == EVENTS {
             RecordService::vector(Arc::clone(&store))
         } else {
@@ -493,8 +503,50 @@ async fn no_message_goes_round_the_limits() {
         assert_eq!(code, want, "{what}");
         let held: usize = store.taken.lock().iter().map(|r| r.in_flight.bytes()).sum();
         assert_eq!(held > 0, want == "0", "{what}: {held} held");
+        drop(others);
         assert_eq!(free.available(), budget - held, "{what}");
     }
+}
+
+/// Counts the records it takes and lets them go.
+struct Counter(Arc<AtomicUsize>);
+
+impl RecordHandler for Counter {
+    fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send {
+        self.0.fetch_add(request.records.len(), Ordering::Relaxed);
+        ready(Ok(()))
+    }
+}
+
+/// scalo's own Vector client sends half of a push that is over the source's budget,
+/// and gives up one event that is.
+#[tokio::test]
+async fn a_push_over_the_budget_goes_in_parts() {
+    use scalo::transport::InFlightBudget;
+
+    let mut limits = ServiceLimits::default();
+    limits.budget = InFlightBudget::new(128 * 1024).expect("a budget");
+    let taken = Arc::new(AtomicUsize::new(0));
+    let service = RecordService::vector(Counter(Arc::clone(&taken))).with_limits(limits);
+    let address = serve(|server| server.service(service)).await;
+    let client = VectorCompatClient::connect_lazy(&format!("http://{address}")).expect("a client");
+    let event = |len: usize| serde_json::json!({"message": "x".repeat(len)});
+
+    let values = [event(36 << 10), event(36 << 10)];
+    let sent = client.send_events_status(&values).await;
+    sent.expect("taken in parts");
+    assert_eq!(taken.load(Ordering::Relaxed), 2);
+
+    let values = [event(1), event(100 << 10), event(1)];
+    let refused = client.send_events_rejected(&values).await.expect("sent");
+    let [(held, status)] = refused.as_slice() else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(
+        (held.clone(), status.code()),
+        (1..2, Code::ResourceExhausted)
+    );
+    assert_eq!(taken.load(Ordering::Relaxed), 4);
 }
 
 tokio::task_local! {

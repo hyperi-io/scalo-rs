@@ -771,15 +771,16 @@ const PUSH: &str = "/scalo.transport.v1.Transport/Push";
 #[cfg(feature = "transport-grpc-vector-compat")]
 const EVENTS: &str = "/vector.Vector/PushEvents";
 
-/// Messages for `RecordService`, native and Vector.
+/// A map of `n` keys, each once, as it keeps one entry of a key.
+#[cfg(feature = "transport-grpc-vector-compat")]
+fn map(field: u8, value: &[u8], n: usize) -> Vec<u8> {
+    let entry = |n: usize| [nest(1, format!("k{n}").as_bytes()), nest(2, value)].concat();
+    (0..n).flat_map(|n| nest(field, &entry(n))).collect()
+}
+
+/// Messages for a native `RecordService`.
 #[cfg(feature = "transport-grpc-vector-compat")]
 fn record_cases() -> Vec<Case> {
-    // A map keeps one entry of each key.
-    let map = |field: u8, value: &[u8], n: usize| -> Vec<u8> {
-        let entry = |n: usize| [nest(1, format!("k{n}").as_bytes()), nest(2, value)].concat();
-        (0..n).flat_map(|n| nest(field, &entry(n))).collect()
-    };
-    let text = nest(1, b"GET /index.html 200 in 12 ms, 5120 bytes for a browser");
     let header = [nest(1, b"content-type"), nest(2, b"application/json")].concat();
     let record = [
         nest(1, &[b'x'; 400]),
@@ -789,7 +790,6 @@ fn record_cases() -> Vec<Case> {
     .concat();
     let short = [nest(1, b"k"), nest(2, b"v")].concat();
     let large = vec![b'x'; 4 << 20];
-    let nested_map = within(&[7], &map(1, &nest(1, b"v"), 1));
     vec![
         ("ordinary batch", BATCH, nest(1, &record).repeat(1000)),
         ("a batch of 20", BATCH, nest(1, &nest(2, b"key")).repeat(20)),
@@ -839,6 +839,16 @@ fn record_cases() -> Vec<Case> {
             PUSH,
             nest(3, &[nest(1, b"topic"), nest(2, &large)].concat()),
         ),
+    ]
+}
+
+/// Messages for a Vector `RecordService`.
+#[cfg(feature = "transport-grpc-vector-compat")]
+fn event_cases() -> Vec<Case> {
+    let text = nest(1, b"GET /index.html 200 in 12 ms, 5120 bytes for a browser");
+    let large = vec![b'x'; 4 << 20];
+    let nested_map = within(&[7], &map(1, &nest(1, b"v"), 1));
+    vec![
         (
             "one large field",
             EVENTS,
@@ -857,6 +867,24 @@ fn record_cases() -> Vec<Case> {
             "ordinary events",
             EVENTS,
             nest(1, &nest(1, &map(1, &text, 10))).repeat(1000),
+        ),
+        // Each number is longer in JSON than it came.
+        (
+            "numbers after large fields",
+            EVENTS,
+            within(
+                &[1, 1, 2, 8],
+                &[
+                    nest(1, &nest(1, &large)).repeat(2),
+                    nest(1, &[vec![0x20], vec![0xff; 8], vec![0x7f]].concat()).repeat(1000),
+                    nest(
+                        1,
+                        &[&[0x29][..], &(-f64::MIN_POSITIVE).to_le_bytes()].concat(),
+                    )
+                    .repeat(1000),
+                ]
+                .concat(),
+            ),
         ),
         ("empty events", EVENTS, empties(1, DOUBLED)),
         (
@@ -967,14 +995,13 @@ fn tallied(status: u16) -> (isize, isize, isize, u16) {
 #[tokio::test]
 async fn records_hold_no_more_than_they_reserved() {
     let mut over = Vec::new();
-    for (name, path, message) in record_cases() {
+    for (name, path, message) in record_cases().into_iter().chain(event_cases()) {
         let sent = signed(message.len());
         let (beyond, live, reserved, status) = measure_record(path, &message).await;
         let want = if name.ends_with("cut off") { 13 } else { 0 };
         assert_eq!(status, want, "{name}");
         let is_reserved = SENT.load(Ordering::SeqCst) == 0;
         assert_eq!(is_reserved, want == 0, "{name}");
-        println!("{name}: {sent} sent, {live} live, {reserved} reserved, {beyond} beyond");
         if name.starts_with("ordinary") && reserved > 3 * live {
             over.push(format!("{name}: {reserved} reserved for {live}"));
         }
@@ -984,10 +1011,13 @@ async fn records_hold_no_more_than_they_reserved() {
         } else {
             (beyond, 0)
         };
-        if after > 5 * SERVICE || before > 2 * sent + 5 * SERVICE {
-            over.push(format!(
-                "{name}: {beyond} bytes beyond the {reserved} reserved"
-            ));
+        let figures = format!(
+            "{name}: {sent} sent, {live} live, {reserved} reserved, {before} beyond the \
+             message before that and {after} after"
+        );
+        println!("{figures}");
+        if after > 5 * SERVICE || before > sent + 10 * SERVICE {
+            over.push(figures);
         }
     }
     assert!(over.is_empty(), "{over:#?}");
@@ -1015,7 +1045,9 @@ async fn measure(
     let response = tally(sent, router.oneshot(request)).await.unwrap();
     let left = SENT.load(Ordering::SeqCst);
     assert_eq!(left, 0, "the body was never reserved");
-    tallied(response.status().as_u16())
+    let (over, live, reserved, status) = tallied(response.status().as_u16());
+    let over = over.max(OVER_BEFORE.load(Ordering::SeqCst));
+    (over, live, reserved, status)
 }
 
 /// Lists, strings and numbers that have just moved to a larger buffer, on both

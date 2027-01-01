@@ -346,9 +346,12 @@ fn out_of_memory() -> Refusal {
         .reason("in_flight_bytes")
 }
 
+/// How the answer to a request over a limit starts.
+pub(crate) const TOO_LARGE: &str = "too large: ";
+
 /// The answer to a request over the limit `reason` names.
 pub(crate) fn too_large(reason: &'static str, text: &str) -> Refusal {
-    Refusal::too_large(format!("too large: {text}")).reason(reason)
+    Refusal::too_large(format!("{TOO_LARGE}{text}")).reason(reason)
 }
 
 /// `body` decompressed, with the plain size reserved beside it.

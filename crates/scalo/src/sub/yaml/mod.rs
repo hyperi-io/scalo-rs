@@ -18,6 +18,8 @@
 //! | --- | --- |
 //! | `yes`, `no`, `on`, `off` | Text. Only `true` and `false` are booleans |
 //! | `"8080"`, `"true"` | The number or boolean where the field takes one, else text |
+//! | `0x1F`, `0o17`, `0b10` | A number. With a capital letter after the zero, text |
+//! | A whole number over 64 bits | An error in an untyped value. Quote it to keep the text |
 //! | An empty, comment-only or `~` document | `None` for an `Option`, else what `T` reads from `{}`: a `#[serde(default)]` struct takes its defaults |
 //! | `key:` or `key: ~` into a `String` field | An error at that line. `Option<String>` and [`SensitiveString`](crate::SensitiveString) read it as empty. [`de::null_as_empty`] opts a `String` field in |
 //! | `key:` or `key: ~` into a list, map or struct field | An error at that line. Write `[]` or `{}`, or make the field an `Option` |
@@ -137,6 +139,9 @@ pub(crate) fn options(profile: Profile) -> serde_saphyr::Options {
         non_finite_float_policy: NonFiniteFloatPolicy::Reject,
         ignore_binary_tag_for_string: true,
         legacy_octal_numbers: false,
+        // A part number such as `0B10` stays text.
+        lowercase_radix_prefixes_only: true,
+        reject_tagged_field_names: false,
         // Helm renders `port: "8080"`.
         coerce_quoted_scalars: true,
     }

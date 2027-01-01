@@ -85,7 +85,7 @@ impl EnvText {
     ) -> Result<T, Error> {
         let mut figment = Cow::Borrowed(figment);
         // The path last given its text, and the error its parsed value raised.
-        let mut retried: Option<(String, Error)> = None;
+        let mut retried: Option<(Vec<String>, Error)> = None;
         loop {
             let read = match key {
                 Some(key) => figment.extract_inner(key),
@@ -101,8 +101,11 @@ impl EnvText {
             {
                 return Err(parsed);
             }
-            figment = Cow::Owned(if let Some(text) = self.text_for(&path, &err) {
-                figment.into_owned().merge(Serialized::default(&path, text))
+            let dotted = path.join(".");
+            figment = Cow::Owned(if let Some(text) = self.text_for(&dotted, &err) {
+                figment
+                    .into_owned()
+                    .merge(Serialized::default(&dotted, text))
             } else if let Some(layer) = unquoted(&figment, &path, &err) {
                 figment.into_owned().merge(layer)
             } else {
@@ -133,7 +136,7 @@ impl EnvText {
 
 /// The layer to retry `path` with, when `err` is a field refusing the text a YAML
 /// file has there, which quotes a number or boolean.
-fn unquoted(figment: &Figment, path: &str, err: &Error) -> Option<LayerValue> {
+fn unquoted(figment: &Figment, path: &[String], err: &Error) -> Option<LayerValue> {
     let Kind::InvalidType(Actual::Str(text), _) = &err.kind else {
         return None;
     };
@@ -142,27 +145,25 @@ fn unquoted(figment: &Figment, path: &str, err: &Error) -> Option<LayerValue> {
         return None;
     }
     let value = crate::yaml::unquoted(text)?;
+    // An empty path is the whole config.
+    let mut config = figment.find_value("").ok()?;
+    *value_at(&mut config, path)? = value;
     // A merge replaces a list whole, so a value in one goes in with the rest of it.
-    let list = path.match_indices('.').find_map(|(at, _)| {
-        let outer = figment.find_value(&path[..at]).ok()?;
-        matches!(outer, Value::Array(..)).then_some((at, outer))
+    let (mut layer, mut depth) = (&config, 0);
+    while let (Value::Dict(_, dict), Some(key)) = (layer, path.get(depth)) {
+        layer = dict.get(key)?;
+        depth += 1;
+    }
+    let keys = path[..depth].iter().rev();
+    let value = keys.fold(layer.clone(), |value, key| {
+        Value::from(Dict::from([(key.clone(), value)]))
     });
-    let (key, value) = match list {
-        None => (path, value),
-        Some((at, mut list)) => {
-            *value_at(&mut list, &path[at + 1..])? = value;
-            (&path[..at], list)
-        }
-    };
-    Some(LayerValue {
-        metadata,
-        value: figment::util::nest(key, value),
-    })
+    Some(LayerValue { metadata, value })
 }
 
 /// The value at `path` in `value`, a list's items by their number.
-fn value_at<'a>(value: &'a mut Value, path: &str) -> Option<&'a mut Value> {
-    path.split('.').try_fold(value, |value, part| match value {
+fn value_at<'a>(value: &'a mut Value, path: &[String]) -> Option<&'a mut Value> {
+    path.iter().try_fold(value, |value, part| match value {
         Value::Dict(_, dict) => dict.get_mut(part),
         Value::Array(_, items) => items.get_mut(part.parse::<usize>().ok()?),
         _ => None,
@@ -285,8 +286,8 @@ fn ascii_quotes(text: &str) -> Result<Option<String>, TooDeep> {
 /// The key path, from the root, of the value `err` names.
 ///
 /// figment's `extract_inner` appends its key to the error's path after the
-/// path inside the key.
-fn error_path(key: Option<&str>, err: &Error) -> String {
+/// path inside the key. A map's key can have a dot in it, so the parts stay apart.
+fn error_path(key: Option<&str>, err: &Error) -> Vec<String> {
     let outer: Vec<&str> =
         key.map_or_default(|key| key.split('.').filter(|part| !part.is_empty()).collect());
     let inner = err
@@ -300,12 +301,8 @@ fn error_path(key: Option<&str>, err: &Error) -> String {
                 .eq(outer.iter().copied())
         })
         .map_or(&err.path[..], |at| &err.path[..at]);
-    let parts: Vec<&str> = outer
-        .iter()
-        .copied()
-        .chain(inner.iter().map(String::as_str))
-        .collect();
-    parts.join(".")
+    let outer = outer.into_iter().map(str::to_owned);
+    outer.chain(inner.iter().cloned()).collect()
 }
 
 #[cfg(test)]
@@ -326,6 +323,8 @@ mod tests {
         ports: Vec<u16>,
         text: String,
         servers: Vec<Server>,
+        limits: HashMap<String, u16>,
+        grid: Vec<HashMap<String, Vec<u16>>>,
     }
 
     #[derive(Debug, Default, PartialEq, serde::Deserialize)]
@@ -358,6 +357,14 @@ mod tests {
             (r#"ports: ["1", 2, "3"]"#, Some("ports: [1, 2, 3]")),
             (r#"text: "8080""#, Some("text: '8080'")),
             (servers, Some(plain_servers)),
+            (
+                r#"limits: {"events.land": "5", events: "6"}"#,
+                Some("limits: {events.land: 5, events: 6}"),
+            ),
+            (
+                r#"grid: [{a: [1]}, {"b.c": [2, "3"], d: ["4"]}]"#,
+                Some("grid: [{a: [1]}, {b.c: [2, 3], d: [4]}]"),
+            ),
             (r#"on: "yes""#, None),
             (r#"on: "1""#, None),
             (r#"port: "true""#, None),

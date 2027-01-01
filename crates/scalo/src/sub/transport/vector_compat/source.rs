@@ -180,7 +180,7 @@ fn payloads_of(events: Vec<event::EventWrapper>) -> Result<(Vec<bytes::Bytes>, S
     let mut payloads = Vec::with_capacity(events.len());
     let mut skipped = Skipped::default();
     // Room for any one event with nothing to escape, so it never moves.
-    let mut json = Vec::with_capacity(crate::transport::grpc::bounded::decoded_len());
+    let mut json = Vec::with_capacity(crate::transport::grpc::bounded::json_len());
     // Each goes once it is JSON: no limit counts them while the answer waits.
     for event in events {
         let is_empty = event.event.is_none();

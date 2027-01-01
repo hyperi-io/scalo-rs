@@ -106,10 +106,11 @@ impl RecordRequest {
     }
 }
 
-/// The most a buffer tonic read a message of `len` bytes into takes. It has room for
-/// the message beside the HTTP/2 frame that came with its length, and doubles from 8
-/// KiB. A compressed message is read into one that doubles too.
+/// The most a buffer tonic read a message of `len` bytes into takes. It starts at 8 KiB
+/// and doubles for the HTTP/2 frame that brings the length, then again for the message
+/// beside that frame. A compressed message is read into one that doubles too.
 fn buffer(len: usize, headers: &HeaderMap) -> usize {
+    const HEAD: usize = 5;
     const FIRST: usize = 8 * 1024;
     const FRAME: usize = 16 * 1024;
     let is_plain = headers
@@ -117,8 +118,8 @@ fn buffer(len: usize, headers: &HeaderMap) -> usize {
         .is_none_or(|coding| coding == "identity");
     match len {
         _ if !is_plain => 2 * len + FIRST,
-        0..=FIRST => FRAME,
-        _ => len + FRAME,
+        _ if HEAD + 2 * len <= FRAME => FRAME,
+        _ => (len + FRAME).max(2 * FRAME),
     }
 }
 
@@ -430,5 +431,29 @@ impl<H: RecordHandler> Take for RecordService<H> {
 
     fn is_ready(&self) -> bool {
         self.handler.is_ready()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::{Buf as _, BufMut as _, BytesMut};
+
+    use super::*;
+
+    /// The buffer grows as tonic 0.14's decoder grows it.
+    #[test]
+    fn a_kept_message_counts_the_whole_buffer_it_is_in() {
+        const HEAD: usize = 5;
+        let frame = vec![0; 16 * 1024];
+        for len in (0..70_000).step_by(7).chain(8_180..8_200) {
+            let first = frame.len().min(HEAD + len);
+            let mut read = BytesMut::with_capacity(8 * 1024);
+            read.put(&frame[..first]);
+            read.advance(HEAD);
+            read.reserve(len);
+            let (whole, counted) = (HEAD + read.capacity(), buffer(len, &HeaderMap::new()));
+            assert!(whole <= counted, "{len}: {whole} over {counted}");
+            assert!(counted <= 2 * whole, "{len}: {counted} for {whole}");
+        }
     }
 }

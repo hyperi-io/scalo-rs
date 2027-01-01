@@ -403,7 +403,7 @@ impl VectorCompatClient {
     /// - `InvalidArgument`: the source cannot use the request.
     /// - `OutOfRange`: the request is over the source's message-size limit.
     /// - `ResourceExhausted` that says so: the request is over it once
-    ///   decompressed, or over a scalo source's `max_batch_records`.
+    ///   decompressed, or over a scalo source's `max_batch_records` or whole budget.
     ///
     /// Every other code can clear, so the caller holds the events and sends
     /// them again: `Unavailable` and any other `ResourceExhausted` (the source is down,

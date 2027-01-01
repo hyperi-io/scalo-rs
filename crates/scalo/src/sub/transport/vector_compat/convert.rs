@@ -20,6 +20,10 @@ use super::proto::event;
 /// Returns `None` for metrics (we only handle logs and traces).
 #[must_use]
 pub fn event_wrapper_to_json(wrapper: &event::EventWrapper) -> Option<serde_json::Value> {
+    // No copy of a metric, which can be large.
+    if let None | Some(event::event_wrapper::Event::Metric(_)) = &wrapper.event {
+        return None;
+    }
     into_json(wrapper.clone())
 }
 

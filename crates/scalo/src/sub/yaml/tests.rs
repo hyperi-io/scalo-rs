@@ -117,6 +117,10 @@ fn merge_keys_are_merged() {
     let doc: Doc = config("base: &base\n  a: 1\n  b: 2\nchild:\n  <<: *base\n  b: 3\n").unwrap();
     assert_eq!((doc.base.a, doc.base.b), (1, 2));
     assert_eq!((doc.child.a, doc.child.b), (1, 3));
+
+    // The first of a list wins, though the second merges it and sets the key again.
+    let text = "a: &a {x: 1}\nb: &b {<<: *a, x: 2}\nc: {<<: [*a, *b]}\n";
+    assert_eq!(value(text)["c"], json!({"x": 1}));
 }
 
 #[test]
@@ -128,6 +132,31 @@ fn non_finite_floats_are_refused_untyped_and_read_typed() {
     assert!(to_value("v: .inf\n", "t", Profile::Data).is_err());
     assert!(to_value("v: .nan\n", "t", Profile::Data).is_err());
     assert!(config::<Float>("v: .inf\n").unwrap().v.is_infinite());
+}
+
+/// A change here changes what a file that loads today means.
+#[test]
+fn a_plain_number_reads_as_its_spelling_says() {
+    for (text, want) in [
+        ("0x1F", json!(31)),
+        ("0o17", json!(15)),
+        ("0b10", json!(2)),
+        ("0X1F", json!("0X1F")),
+        ("0O17", json!("0O17")),
+        ("0B10", json!("0B10")),
+        ("18446744073709551615", json!(u64::MAX)),
+    ] {
+        assert_eq!(value(&format!("v: {text}\n"))["v"], want, "{text}");
+    }
+    for text in ["18446744073709551616", "0x10000000000000000"] {
+        let text = format!("v: {text}\n");
+        assert!(to_value(&text, "t", Profile::Data).is_err(), "{text}");
+    }
+}
+
+#[test]
+fn a_tag_on_a_field_name_is_ignored() {
+    assert_eq!(config::<Text>("!secret s: x\n").unwrap().s, "x");
 }
 
 #[test]
