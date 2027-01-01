@@ -30,7 +30,7 @@ librdkafka marks a client fatal when it can never be used again, and every poll 
 
 A rebuild that follows another within 5 minutes with no record between them fails `/readyz`, and the poll after it waits a backoff (100 ms doubling to 2 s). `/readyz` comes back when a record arrives, or once the rebuilt client has run 5 minutes with no fatal error, so a quiet topic is not held down. A rebuild 5 minutes or more after the last starts a new run, as a record does. The first rebuild of a run logs a warning and the first record after it logs the recovery. `transport_consumer_rebuilds_total{transport="kafka", protocol}` counts every rebuild.
 
-The new client is built on the blocking pool, and the replaced one is closed there once nothing still uses it. A rebuild while the inbound gate holds pauses the new client's first assignment as it arrives.
+The new client is built on the blocking pool. The replaced one closes on a thread of its own once nothing uses it. A rebuild while the inbound gate holds pauses the new client's first assignment as it arrives.
 
 A fenced static member (`FENCED_INSTANCE_ID`: another consumer holds its `group.instance.id`) is not rebuilt, because the new client would fence that consumer back. Every `recv` returns `TransportError::Recv` and `/readyz` fails: this instance has to stop.
 

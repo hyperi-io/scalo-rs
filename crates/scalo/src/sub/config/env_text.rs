@@ -76,15 +76,15 @@ impl EnvText {
     ///
     /// A field that refuses the value an env var was parsed into gets the
     /// variable's text, less the surrounding whitespace figment trims from
-    /// every string. Where the text is refused too, the error is the one the
-    /// parsed value raised.
+    /// every string, and one that refuses a YAML file's quoted number or boolean
+    /// gets it unquoted. Where that is refused too, the error is the first one.
     pub(super) fn extract<T: DeserializeOwned>(
         &self,
         figment: &Figment,
         key: Option<&str>,
     ) -> Result<T, Error> {
         let mut figment = Cow::Borrowed(figment);
-        // The path last given its text, and the error its parsed value raised.
+        // The path last retried, and the error its first value raised.
         let mut retried: Option<(Vec<String>, Error)> = None;
         loop {
             let read = match key {
@@ -147,7 +147,12 @@ fn unquoted(figment: &Figment, path: &[String], err: &Error) -> Option<LayerValu
     let value = crate::yaml::unquoted(text)?;
     // An empty path is the whole config.
     let mut config = figment.find_value("").ok()?;
-    *value_at(&mut config, path)? = value;
+    let held = value_at(&mut config, path)?;
+    // serde names the section for a key it read through `#[serde(flatten)]`.
+    if held.as_str() != Some(text.as_str()) {
+        return None;
+    }
+    *held = value;
     // A merge replaces a list whole, so a value in one goes in with the rest of it.
     let (mut layer, mut depth) = (&config, 0);
     while let (Value::Dict(_, dict), Some(key)) = (layer, path.get(depth)) {
@@ -386,6 +391,55 @@ mod tests {
             }
             assert_eq!(typed.ok(), want, "{quoted}: a named file");
             assert_eq!(cascade.ok(), want, "{quoted}: the cascade");
+        }
+    }
+
+    /// The error for a flattened key names its section, which here could be a boolean.
+    #[test]
+    fn a_quoted_value_never_replaces_the_section_it_is_in() {
+        use serde::Deserialize;
+
+        #[derive(Deserialize)]
+        struct Flat {
+            #[serde(rename = "durable")]
+            _durable: bool,
+        }
+        #[derive(Deserialize)]
+        struct Section {
+            #[serde(flatten)]
+            _flat: Flat,
+        }
+        struct Output;
+        impl<'de> Deserialize<'de> for Output {
+            fn deserialize<D: serde::Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+                struct Either;
+                impl<'de> serde::de::Visitor<'de> for Either {
+                    type Value = Output;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str("a boolean or a section")
+                    }
+                    fn visit_bool<E>(self, _: bool) -> Result<Output, E> {
+                        Ok(Output)
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        map: A,
+                    ) -> Result<Output, A::Error> {
+                        let map = serde::de::value::MapAccessDeserializer::new(map);
+                        Section::deserialize(map).map(|_| Output)
+                    }
+                }
+                from.deserialize_any(Either)
+            }
+        }
+        for (file, is_read) in [
+            ("output: {durable: false}", true),
+            ("output: {durable: \"false\"}", false),
+            ("output: \"false\"", true),
+        ] {
+            let layer = Figment::from(YamlFile::text("a.yaml", file));
+            let read = EnvText::default().extract::<Output>(&layer, Some("output"));
+            assert_eq!(read.is_ok(), is_read, "{file}");
         }
     }
 

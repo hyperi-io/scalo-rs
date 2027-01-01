@@ -20,11 +20,16 @@ use super::proto::event;
 /// Returns `None` for metrics (we only handle logs and traces).
 #[must_use]
 pub fn event_wrapper_to_json(wrapper: &event::EventWrapper) -> Option<serde_json::Value> {
-    // No copy of a metric, which can be large.
-    if let None | Some(event::event_wrapper::Event::Metric(_)) = &wrapper.event {
-        return None;
+    use event::event_wrapper::Event;
+
+    match wrapper.event.as_ref()? {
+        Event::Log(log) => Some(match &log.value {
+            Some(value) => vector_value_to_json(value.clone()),
+            None => fields_to_json(log.fields.clone()),
+        }),
+        Event::Trace(trace) => Some(fields_to_json(trace.fields.clone())),
+        Event::Metric(_) => None,
     }
-    into_json(wrapper.clone())
 }
 
 /// [`event_wrapper_to_json`], its strings moved and not copied.
@@ -393,8 +398,19 @@ mod tests {
             metadata_full: None,
         };
 
-        let json = log_to_json(log);
-        assert_eq!(json["host"], serde_json::json!("server-1"));
+        let trace = event::Trace {
+            fields: log.fields.clone(),
+            ..event::Trace::default()
+        };
+        for event in [
+            event::event_wrapper::Event::Log(log),
+            event::event_wrapper::Event::Trace(trace),
+        ] {
+            let wrapper = event::EventWrapper { event: Some(event) };
+            let want = Some(serde_json::json!({"host": "server-1"}));
+            assert_eq!(event_wrapper_to_json(&wrapper), want);
+            assert_eq!(into_json(wrapper), want);
+        }
     }
 
     #[test]

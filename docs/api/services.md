@@ -68,7 +68,7 @@ What a sender does with each `Refusal`:
 | `invalid` | gives the records up | drops the events |
 | `unauthenticated` | holds them | sends it again |
 
-A message is 16 MiB at most and has 30 s to arrive, until `with_limits` says otherwise. tonic reads the message, so `budget` counts it from when it is whole. What it takes decoded is reserved first: with no room the sender is told to try again. One the budget could never hold is `OUT_OF_RANGE`, or `RESOURCE_EXHAUSTED` to Vector, which then keeps the events and sends them again. Move `request.in_flight` out to keep the records counted after the answer. `with_max_entries` limits the records, headers and other list entries of a message (1,000,000). A `RecordService` lets anyone in. To sign senders in, wrap it: write `sign_in` and pass `name`, `limits`, `refuse` and `routes` on. One generic wrapper does for both protocols.
+A message is 16 MiB at most and has 30 s to arrive, until `with_limits` says otherwise. tonic reads the message, so `budget` counts it from when it is whole. What it takes decoded, up to three times its size or more where it is many small records, is reserved first: with no room the sender is told to try again. One the budget could never hold is `OUT_OF_RANGE`, or `RESOURCE_EXHAUSTED` to Vector, which then keeps the events and sends them again. Move `request.in_flight` out to keep the records counted after the answer. `with_max_entries` limits the records, headers and other list entries of a message (1,000,000). A `RecordService` lets anyone in. To sign senders in, wrap it: write `sign_in` and pass `name`, `limits`, `refuse` and `routes` on. One generic wrapper does for both protocols.
 
 ## Connections
 

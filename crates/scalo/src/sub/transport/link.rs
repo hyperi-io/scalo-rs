@@ -48,8 +48,7 @@ impl std::fmt::Display for LinkFault {
     }
 }
 
-/// [`Unstored`]'s value with no fault, and for each fault that is no status. A
-/// status is itself, and starts at 100.
+/// [`Unstored`]'s value with no fault. A status is itself, and starts at 100.
 const NONE: u16 = 0;
 /// Each added to the answer's own status, or to 0 with none.
 const REFUSED: u16 = 0x1000;

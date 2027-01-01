@@ -43,6 +43,9 @@ static MOST_RESERVED: AtomicIsize = AtomicIsize::new(0);
 static OVER: AtomicIsize = AtomicIsize::new(0);
 /// The same, before the request reserved anything.
 static OVER_BEFORE: AtomicIsize = AtomicIsize::new(0);
+/// The same, as a record handler is given the request.
+#[cfg(feature = "transport-grpc-vector-compat")]
+static OVER_HELD: AtomicIsize = AtomicIsize::new(0);
 
 fn signed(bytes: usize) -> isize {
     isize::try_from(bytes).unwrap_or(isize::MAX)
@@ -154,6 +157,8 @@ impl OtlpHandler for App {
 impl RecordHandler for App {
     fn take(&self, request: RecordRequest) -> impl Future<Output = Result<(), Refusal>> + Send {
         live(0);
+        let over = LIVE.load(Ordering::SeqCst) - RESERVED.load(Ordering::SeqCst);
+        OVER_HELD.store(over, Ordering::SeqCst);
         drop(request.records);
         drop(request.in_flight);
         std::future::ready(Ok(()))
@@ -940,7 +945,7 @@ fn event_cases() -> Vec<Case> {
 
 /// As [`measure`], for a gRPC message, its status being gRPC's.
 #[cfg(feature = "transport-grpc-vector-compat")]
-async fn measure_record(path: &str, message: &[u8]) -> (isize, isize, isize, u16) {
+async fn measure_record(path: &str, coding: &str, message: &[u8]) -> (isize, isize, isize, u16) {
     let mut limits = ServiceLimits::default();
     limits.budget = InFlightBudget::from_source(Arc::new(Total));
     let router = if path == EVENTS {
@@ -949,7 +954,8 @@ async fn measure_record(path: &str, message: &[u8]) -> (isize, isize, isize, u16
         Arc::new(RecordService::native(App).with_limits(limits)).routes()
     };
     let len = u32::try_from(message.len()).unwrap().to_be_bytes();
-    let body = [&[0], len.as_slice(), message].concat();
+    let is_compressed = u8::from(coding != "identity");
+    let body = [&[is_compressed], len.as_slice(), message].concat();
     let sent = signed(body.len());
     // As HTTP/2 brings it.
     let mut body = bytes::Bytes::from(body);
@@ -963,6 +969,7 @@ async fn measure_record(path: &str, message: &[u8]) -> (isize, isize, isize, u16
     let body = Body::from_stream(tokio_stream::iter(frames));
     let request = Request::post(path)
         .header("content-type", "application/grpc")
+        .header("grpc-encoding", coding)
         .header("te", "trailers")
         .body(body)
         .unwrap();
@@ -997,7 +1004,7 @@ async fn records_hold_no_more_than_they_reserved() {
     let mut over = Vec::new();
     for (name, path, message) in record_cases().into_iter().chain(event_cases()) {
         let sent = signed(message.len());
-        let (beyond, live, reserved, status) = measure_record(path, &message).await;
+        let (beyond, live, reserved, status) = measure_record(path, "identity", &message).await;
         let want = if name.ends_with("cut off") { 13 } else { 0 };
         assert_eq!(status, want, "{name}");
         let is_reserved = SENT.load(Ordering::SeqCst) == 0;
@@ -1018,6 +1025,25 @@ async fn records_hold_no_more_than_they_reserved() {
         println!("{figures}");
         if after > 5 * SERVICE || before > sent + 10 * SERVICE {
             over.push(figures);
+        }
+    }
+    // tonic sizes the buffer it decompresses into from the compressed length.
+    let record = nest(1, &[b'x'; 5000]);
+    for (name, path, message) in [
+        ("a batch in gzip", BATCH, nest(1, &record)),
+        ("a push in gzip", PUSH, record),
+    ] {
+        let padded = flate2::GzBuilder::new().extra(vec![b'x'; (1 << 16) - 1]);
+        let mut padded = padded.write(Vec::new(), flate2::Compression::fast());
+        padded.write_all(&message).unwrap();
+        let status = measure_record(path, "gzip", &padded.finish().unwrap())
+            .await
+            .3;
+        assert_eq!(status, 0, "{name}");
+        let held = OVER_HELD.load(Ordering::SeqCst);
+        println!("{name}: {held} beyond the reserved in the handler");
+        if held > 5 * SERVICE {
+            over.push(format!("{name}: {held} beyond the reserved in the handler"));
         }
     }
     assert!(over.is_empty(), "{over:#?}");

@@ -99,9 +99,9 @@ use batch::{BlockId, Body, Framed, Sample};
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, Map};
 use passing::Passing;
+use pending::{Held, Outcome, PendingRegistry};
 // build.rs needs it, and one feature turns it on for both. The library reads it
 // for Vector's protocol.
-use pending::{Held, Outcome, PendingRegistry};
 #[cfg(not(feature = "transport-grpc-vector-compat"))]
 use prost_types as _;
 use std::collections::{HashMap, VecDeque};

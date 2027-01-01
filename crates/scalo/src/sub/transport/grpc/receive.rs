@@ -73,28 +73,32 @@ impl RecordRequest {
         let Some(decoded) = take_decoded() else {
             return Ok(self);
         };
-        let own = |bytes: &Bytes| if is_shared { 0 } else { bytes.len() };
+        let mut own = 0;
         let mut kept = self.records.capacity() * size_of::<Record>();
         for record in &self.records {
             kept += record.headers.capacity() * size_of::<Header>();
             kept += record.key.as_ref().map_or(0, |key| shared(key));
-            let headers = record.headers.iter();
-            kept += headers
-                .map(|(name, value)| shared(name) + own(value))
-                .sum::<usize>();
-            kept += own(&record.payload);
+            own += record.payload.len();
+            for (name, value) in &record.headers {
+                kept += shared(name);
+                own += value.len();
+            }
         }
-        if is_shared {
-            kept += buffer(decoded.len, &self.headers);
-        }
+        // Keys and header names are copies, so records of those alone keep no buffer.
+        kept += if is_shared && own > 0 {
+            buffer(decoded.len)
+        } else {
+            own
+        };
         self.in_flight = decoded.keep(kept)?;
         Ok(self)
     }
 
-    /// Copy a small request's bytes off the buffer it came in.
+    /// Copy the bytes of a small request, or of a compressed one, off the buffer they
+    /// came in.
     fn owned(mut self) -> Result<Self, Status> {
-        let is_small = self.bytes < OWN_BELOW as u64;
-        if is_small {
+        let is_copied = self.bytes < OWN_BELOW as u64 || is_compressed(&self.headers);
+        if is_copied {
             for record in &mut self.records {
                 record.payload = Bytes::copy_from_slice(&record.payload);
                 for (_, value) in &mut record.headers {
@@ -102,30 +106,27 @@ impl RecordRequest {
                 }
             }
         }
-        self.held(!is_small)
+        self.held(!is_copied)
     }
 }
 
-/// The most a buffer tonic read a message of `len` bytes into takes. It starts at 8 KiB
-/// and doubles for the HTTP/2 frame that brings the length, then again for the message
-/// beside that frame. A compressed message is read into one that doubles too, and a
-/// sender that names an encoding can send a message without it.
-fn buffer(len: usize, headers: &HeaderMap) -> usize {
+/// Whether the request's messages can be compressed. tonic decompresses one into a buffer
+/// sized from its compressed length, which nothing here can see.
+fn is_compressed(headers: &HeaderMap) -> bool {
+    let coding = headers.get("grpc-encoding");
+    coding.is_some_and(|coding| coding != "identity")
+}
+
+/// The most a buffer tonic read a plain message of `len` bytes into takes. It starts at
+/// 8 KiB and doubles for the HTTP/2 frame that brings the length, then again for the
+/// message beside that frame.
+fn buffer(len: usize) -> usize {
     const HEAD: usize = 5;
-    const FIRST: usize = 8 * 1024;
     const FRAME: usize = 16 * 1024;
-    let is_plain = headers
-        .get("grpc-encoding")
-        .is_none_or(|coding| coding == "identity");
-    let plain = if HEAD + 2 * len <= FRAME {
+    if HEAD + 2 * len <= FRAME {
         FRAME
     } else {
         (len + FRAME).max(2 * FRAME)
-    };
-    if is_plain {
-        plain
-    } else {
-        plain.max(2 * len + FIRST)
     }
 }
 
@@ -178,10 +179,11 @@ impl<T: Take> proto::transport_server::Transport for Native<T> {
                 .get(crate::transport::propagation::TRACEPARENT_HEADER)
                 .map(String::as_str),
         );
-        // It would keep the buffer it came in, or a request it is little of, and
-        // neither is counted.
+        // Else it keeps the buffer it came in, or a request it is little of.
         let len = push.payload.len();
-        let is_copied = len < OWN_BELOW || len < prost::Message::encoded_len(&push) / 2;
+        let is_copied = len < OWN_BELOW
+            || len < prost::Message::encoded_len(&push) / 2
+            || is_compressed(metadata.as_ref());
         if is_copied {
             push.payload = Bytes::copy_from_slice(&push.payload);
         }
@@ -451,22 +453,15 @@ mod tests {
     fn a_kept_message_counts_the_whole_buffer_it_is_in() {
         const HEAD: usize = 5;
         let frame = vec![0; 16 * 1024];
-        let gzip = [("grpc-encoding", "gzip")].map(|(k, v)| {
-            let value = http::HeaderValue::from_static(v);
-            (http::HeaderName::from_static(k), value)
-        });
-        let gzip = HeaderMap::from_iter(gzip);
         for len in (0..70_000).step_by(7).chain(8_180..8_200) {
             let first = frame.len().min(HEAD + len);
             let mut read = BytesMut::with_capacity(8 * 1024);
             read.put(&frame[..first]);
             read.advance(HEAD);
             read.reserve(len);
-            let (whole, counted) = (HEAD + read.capacity(), buffer(len, &HeaderMap::new()));
+            let (whole, counted) = (HEAD + read.capacity(), buffer(len));
             assert!(whole <= counted, "{len}: {whole} over {counted}");
             assert!(counted <= 2 * whole, "{len}: {counted} for {whole}");
-            // Named in the headers, and the message sent plain.
-            assert!(whole <= buffer(len, &gzip), "{len}: {whole}, gzip");
         }
     }
 }

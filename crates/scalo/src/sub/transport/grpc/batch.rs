@@ -422,7 +422,7 @@ fn record_from_proto(record: proto::Record) -> Record {
     let key = if record.key.is_empty() {
         None
     } else {
-        Some(Arc::from(record.key.as_str()))
+        Some(Arc::from(record.key))
     };
 
     Record {

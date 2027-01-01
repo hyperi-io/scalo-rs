@@ -5069,8 +5069,8 @@ mod tests {
 
     /// A rebuilt consumer takes the new protocol and the same subscription.
     /// A caller still holding the replaced client keeps it whole, as its only
-    /// owner, and its drop closes it on the blocking pool. Broker-free: port 1
-    /// on loopback refuses every connect.
+    /// owner, and its drop closes it on a thread of its own. Broker-free: port
+    /// 1 on loopback refuses every connect.
     #[tokio::test]
     async fn a_rebuilt_consumer_keeps_its_subscription() {
         let transport = KafkaTransport::new(&KafkaConfig {

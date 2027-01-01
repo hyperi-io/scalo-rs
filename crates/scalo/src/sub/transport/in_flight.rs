@@ -113,8 +113,8 @@ pub trait ByteSource: Send + Sync + Debug {
 
     /// A hold of no bytes, for one request.
     ///
-    /// The OTLP listener calls it in the request's own task, inside the app's
-    /// layers. The hold can grow on another thread, where a task-local isn't
+    /// The OTLP and record services call it in the request's own task, inside the
+    /// app's layers. The hold can grow on another thread, where a task-local isn't
     /// set, so keep what it needs in the hold.
     fn open(&self) -> Box<dyn ByteHold>;
 }

@@ -1,6 +1,6 @@
 // Project:   scalo
 // File:      crates/scalo/src/sub/transport/grpc/bounded.rs
-// Purpose:   The gRPC services' codec: prost, behind an entry count
+// Purpose:   The gRPC services' codec: prost, behind an entry count and a memory budget
 // Language:  Rust
 //
 // License:   Apache-2.0
@@ -14,6 +14,9 @@
 //! repeated entries than `max_batch_records`, before prost allocates. An entry
 //! is an element prost puts in a `Vec` or map: a record, a header, a metadata
 //! entry, a Vector event, a log field, a list item or a metric tag.
+//!
+//! A service with a budget then reserves what the message takes decoded, before
+//! prost runs. Each call brings its own [`Limits`].
 
 use std::cell::Cell;
 use std::marker::PhantomData;
@@ -325,7 +328,9 @@ fn count<const FIELDS: usize>(
         None => Err(Status::internal("failed to decode gRPC message")),
         Some(counted) if counted.count > max => Err(Status::new(
             over_cap,
-            format!("{OVER_CAP} more repeated entries than the receiver takes ({max})"),
+            format!(
+                "{OVER_CAP} more repeated entries than max_batch_records, or with_max_entries, allows ({max})"
+            ),
         )),
         Some(counted) => Ok(counted),
     }
