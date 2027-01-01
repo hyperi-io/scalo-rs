@@ -6,7 +6,7 @@ The gRPC backend's setup and how it sends. Receiving, held responses and the Vec
 
 ## Setup
 
-`tonic`, pure Rust. Each gRPC backend can be client-only (`endpoint` set), server-only (`listen` set), or both. Default recv-buffer 10k, max-message 16 MiB, no compression. The [transport filter engine](filter-engine.md) is wired in the same as every other backend.
+`tonic`, pure Rust. Each gRPC backend can be client-only (`endpoint` set), server-only (`listen` set), or both. `GrpcTransport::builder(&config).start_sender()` builds the client alone, and an app that builds no other links no gRPC server. Default recv-buffer 10k, max-message 16 MiB, no compression. The [transport filter engine](filter-engine.md) is wired in the same as every other backend.
 
 ```yaml
 transport:

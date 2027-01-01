@@ -6,7 +6,7 @@ The HTTP backend sends by POST and receives through an embedded server. Sending 
 
 ## Setup
 
-Two halves, independent: `endpoint` enables send (POST to URL), `listen` enables receive (embedded axum on `recv_path`, default `/ingest`). Bounded recv-buffer with backpressure.
+Two halves, independent: `endpoint` enables send (POST to URL), `listen` enables receive (embedded axum on `recv_path`, default `/ingest`). `HttpTransport::builder(&config).start_sender()` builds the send half alone, and an app that builds no other links no HTTP server. Bounded recv-buffer with backpressure.
 
 ```yaml
 transport:

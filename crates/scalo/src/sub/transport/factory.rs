@@ -326,7 +326,7 @@ impl AnySender {
                     .grpc
                     .as_ref()
                     .ok_or_else(|| TransportError::Config("grpc config missing".into()))?;
-                let transport = super::grpc::GrpcTransport::new(grpc_config).await?;
+                let transport = super::grpc::GrpcTransport::builder(grpc_config).start_sender()?;
                 Ok(Self::Grpc(transport))
             }
 
@@ -360,7 +360,7 @@ impl AnySender {
                     .http
                     .as_ref()
                     .ok_or_else(|| TransportError::Config("http config missing".into()))?;
-                let transport = super::http::HttpTransport::new(http_config).await?;
+                let transport = super::http::HttpTransport::builder(http_config).start_sender()?;
                 Ok(Self::Http(transport))
             }
 
@@ -2143,6 +2143,23 @@ mod tests {
     use super::*;
     use crate::transport::memory::{MemoryConfig, MemoryTransport};
     use crate::transport::traits::TransportReceiver;
+
+    #[cfg(all(feature = "transport-http", feature = "transport-grpc"))]
+    #[tokio::test]
+    async fn a_sender_opens_no_listener() {
+        for name in ["http", "grpc"] {
+            let section =
+                serde_json::json!({"endpoint": "http://127.0.0.1:1", "listen": "127.0.0.1:0"});
+            let config = serde_json::json!({"type": name, name: section});
+            let config = serde_json::from_value(config).unwrap();
+            let address = match AnySender::from_transport_config(&config).await.unwrap() {
+                AnySender::Http(sender) => sender.local_addr(),
+                AnySender::Grpc(sender) => sender.local_addr(),
+                _ => unreachable!("built {name}"),
+            };
+            assert_eq!(address, None, "{name}");
+        }
+    }
 
     /// Every built-in sender says whether its `filters_out` has a `dlq` rule, by
     /// itself and as a route.

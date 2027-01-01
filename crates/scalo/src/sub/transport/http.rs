@@ -714,9 +714,112 @@ impl HttpTransportBuilder<'_> {
     /// # Errors
     ///
     /// As [`HttpTransport::new`], and a resolver beside a proxy.
-    pub async fn start(self) -> TransportResult<HttpTransport> {
-        // Boxed, so an app's own start-up future stays small.
-        Box::pin(HttpTransport::new_inner(self)).await
+    pub async fn start(mut self) -> TransportResult<HttpTransport> {
+        let mut transport = self.sending()?;
+        let listen = self.config.listen.as_deref();
+        if let Some(address) = listen {
+            // Boxed, so an app's own start-up future stays small.
+            Box::pin(transport.listen(address, self)).await?;
+        }
+        transport.opened(listen);
+        Ok(transport)
+    }
+
+    /// Build the client alone, whatever `listen` says. An app whose transports are all
+    /// built with this, or by [`AnySender`](super::AnySender), has no HTTP server in
+    /// its binary for them.
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](Self::start), but for the listener's.
+    pub fn start_sender(mut self) -> TransportResult<HttpTransport> {
+        if let Some(listen) = &self.config.listen {
+            tracing::warn!(
+                listen,
+                "HTTP sender: it opens no listener, so `listen` does nothing"
+            );
+        }
+        let transport = self.sending()?;
+        transport.opened(None);
+        Ok(transport)
+    }
+
+    /// The transport with its send side alone. Nothing here may name the receive
+    /// server, or an app that only sends links it.
+    fn sending(&mut self) -> TransportResult<HttpTransport> {
+        let config = self.config;
+        let mut client_builder = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(config.connect_timeout_ms))
+            .timeout(std::time::Duration::from_millis(config.send_timeout_ms));
+
+        let sender = match config.endpoint.as_deref() {
+            Some(endpoint) => {
+                // A kept connection would outlive a moved answer.
+                if let Some(resolver) = self.resolver.take() {
+                    super::resolver::refuse_proxy(&config.proxy, "HTTP")?;
+                    client_builder = client_builder
+                        .dns_resolver(super::resolver::ReqwestResolver(resolver))
+                        .pool_max_idle_per_host(0);
+                }
+                let tls = config.client_tls()?.with_connection(endpoint);
+                let settings = tls
+                    .profile_settings()
+                    .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;
+                // Plain endpoints need no root store, which a scratch image may lack.
+                let mut urls = std::iter::once(endpoint)
+                    .chain(config.failover.iter().map(|failover| failover.url.as_str()));
+                if urls.any(crate::tls::is_https) {
+                    let tls_cfg = crate::tls::build_client_tls(&tls)
+                        .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;
+                    client_builder = client_builder.use_preconfigured_tls((*tls_cfg).clone());
+                } else {
+                    client_builder = client_builder.tls_certs_only([]);
+                }
+                Some(send::Sender::new(
+                    config,
+                    endpoint,
+                    client_builder,
+                    settings,
+                    Arc::clone(&self.read_header),
+                )?)
+            }
+            None => None,
+        };
+        if sender.is_none() && !config.failover.is_empty() {
+            return Err(TransportError::Config(
+                "HTTP failover endpoints need an endpoint to fail over from".into(),
+            ));
+        }
+
+        // Fail loud on bad filter config -- silently disabling filters
+        // turns a misconfigured `drop` / `dlq` rule into a permanent pass.
+        let filter_engine = super::filter::TransportFilterEngine::new(
+            &config.filters_in,
+            &config.filters_out,
+            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
+        )?;
+
+        let refusals = sender.as_ref().map_or_default(send::Sender::refusals);
+        let is_counted = sender.is_some() && config.stored_count.is_some();
+
+        Ok(HttpTransport {
+            sender,
+            receiver: None,
+            server: None,
+            #[cfg(test)]
+            in_flight: None,
+            // Not by a link fault, which only another send can end: a service
+            // fed by push would get none once it isn't ready. To a counted sender a
+            // proxy's refusal is one.
+            lifecycle: Lifecycle::new::<HttpTransport>(move || {
+                is_counted || !refusals.is_refused()
+            }),
+            recv_timeout_ms: config.recv_timeout_ms,
+            is_counted: false,
+            acknowledgements: self.acknowledgements,
+            pending: None,
+            filter_engine,
+        })
     }
 }
 
@@ -783,156 +886,82 @@ impl HttpTransport {
         .await
     }
 
-    async fn new_inner(options: HttpTransportBuilder<'_>) -> TransportResult<Self> {
+    fn opened(&self, listen: Option<&str>) {
+        #[cfg(feature = "logger")]
+        tracing::info!(
+            send = self.sender.is_some(),
+            listen,
+            "HTTP transport opened"
+        );
+        #[cfg(not(feature = "logger"))]
+        let _ = (self, listen);
+    }
+
+    /// Bind `address` and take what is posted to it.
+    async fn listen(
+        &mut self,
+        address: &str,
+        options: HttpTransportBuilder<'_>,
+    ) -> TransportResult<()> {
         let config = options.config;
         #[cfg(feature = "governor")]
         let pressure = options.pressure;
-        let mut client_builder = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_millis(config.connect_timeout_ms))
-            .timeout(std::time::Duration::from_millis(config.send_timeout_ms));
-
-        let sender = match config.endpoint.as_deref() {
-            Some(endpoint) => {
-                // A kept connection would outlive a moved answer.
-                if let Some(resolver) = options.resolver {
-                    super::resolver::refuse_proxy(&config.proxy, "HTTP")?;
-                    client_builder = client_builder
-                        .dns_resolver(super::resolver::ReqwestResolver(resolver))
-                        .pool_max_idle_per_host(0);
-                }
-                let tls = config.client_tls()?.with_connection(endpoint);
-                let settings = tls
-                    .profile_settings()
-                    .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;
-                // Plain endpoints need no root store, which a scratch image may lack.
-                let mut urls = std::iter::once(endpoint)
-                    .chain(config.failover.iter().map(|failover| failover.url.as_str()));
-                if urls.any(crate::tls::is_https) {
-                    let tls_cfg = crate::tls::build_client_tls(&tls)
-                        .map_err(|e| TransportError::Config(format!("HTTP client {e}")))?;
-                    client_builder = client_builder.use_preconfigured_tls((*tls_cfg).clone());
-                } else {
-                    client_builder = client_builder.tls_certs_only([]);
-                }
-                Some(send::Sender::new(
-                    config,
-                    endpoint,
-                    client_builder,
-                    settings,
-                    options.read_header,
-                )?)
-            }
-            None => None,
+        let (armed, hold) = (options.armed, options.max_hold);
+        let pending = hold_registry(config, options.acknowledgements, armed, hold)?;
+        #[cfg(feature = "governor")]
+        let guarded = pressure.is_some();
+        #[cfg(not(feature = "governor"))]
+        let guarded = false;
+        let recv_buffer = super::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded);
+        let addr: std::net::SocketAddr = address
+            .parse()
+            .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
+        let in_flight = in_flight_budget(config)?;
+        let limits = ServiceLimits {
+            max_body_bytes: config.max_body_bytes,
+            budget: in_flight.clone(),
+            ..ServiceLimits::default()
         };
-        if sender.is_none() && !config.failover.is_empty() {
-            return Err(TransportError::Config(
-                "HTTP failover endpoints need an endpoint to fail over from".into(),
-            ));
-        }
+        let capacity = super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
+        let split = split::BodySplit::new(&config.framing)?;
 
-        // Fail loud on bad filter config -- silently disabling filters
-        // turns a misconfigured `drop` / `dlq` rule into a permanent pass.
-        let filter_engine = super::filter::TransportFilterEngine::new(
-            &config.filters_in,
-            &config.filters_out,
-            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
+        let (intake, inbox) = super::request_queue::channel(capacity, Some(Arc::clone(&pending)));
+
+        let app = build_receiver_router(
+            ReceiverState {
+                auth: config.recv_auth.compile()?,
+                count: config
+                    .stored_count
+                    .as_ref()
+                    .map(|count| count.compile("HTTP"))
+                    .transpose()?,
+                key_param: key_param(&config.recv_path, config.recv_key_param.as_deref())?,
+                intake,
+                limits: Arc::new(limits),
+                split,
+                #[cfg(feature = "governor")]
+                pressure: pressure.clone(),
+            },
+            &config.recv_path,
+            config.body_timeout_ms,
         )?;
 
-        let (armed, hold) = (options.armed, options.max_hold);
-        let pending = config
-            .listen
-            .as_ref()
-            .map(|_| hold_registry(config, options.acknowledgements, armed, hold))
-            .transpose()?;
+        let server = serve_receiver(config, addr, recv_buffer, app).await?;
+        // Last, so a start that failed adds no source.
+        #[cfg(feature = "governor")]
+        if let Some(pressure) = &pressure {
+            pending.report_to(pressure);
+        }
 
-        let recv_buffer = {
-            #[cfg(feature = "governor")]
-            let guarded = pressure.is_some();
-            #[cfg(not(feature = "governor"))]
-            let guarded = false;
-            super::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded)
-        };
-
-        let (receiver, server, in_flight) = if let Some(listen) = &config.listen {
-            let addr: std::net::SocketAddr = listen
-                .parse()
-                .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
-            let in_flight = in_flight_budget(config)?;
-            let limits = ServiceLimits {
-                max_body_bytes: config.max_body_bytes,
-                budget: in_flight.clone(),
-                ..ServiceLimits::default()
-            };
-            let capacity =
-                super::error::queue_capacity("recv_buffer_size", config.recv_buffer_size)?;
-            let split = split::BodySplit::new(&config.framing)?;
-
-            let (intake, inbox) = super::request_queue::channel(capacity, pending.clone());
-
-            let app = build_receiver_router(
-                ReceiverState {
-                    auth: config.recv_auth.compile()?,
-                    count: config
-                        .stored_count
-                        .as_ref()
-                        .map(|count| count.compile("HTTP"))
-                        .transpose()?,
-                    key_param: key_param(&config.recv_path, config.recv_key_param.as_deref())?,
-                    intake,
-                    limits: Arc::new(limits),
-                    split,
-                    #[cfg(feature = "governor")]
-                    pressure: pressure.clone(),
-                },
-                &config.recv_path,
-                config.body_timeout_ms,
-            )?;
-
-            let server = serve_receiver(config, addr, recv_buffer, app).await?;
-            // Last, so a start that failed adds no source.
-            #[cfg(feature = "governor")]
-            if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
-                pending.report_to(pressure);
-            }
-
-            (
-                Some(tokio::sync::Mutex::new(inbox)),
-                Some(server),
-                Some(in_flight),
-            )
-        } else {
-            (None, None, None)
-        };
-
-        #[cfg(not(test))]
-        drop(in_flight);
-
-        #[cfg(feature = "logger")]
-        tracing::info!(
-            send = sender.is_some(),
-            listen = ?config.listen,
-            "HTTP transport opened"
-        );
-
-        let refusals = sender.as_ref().map_or_default(send::Sender::refusals);
-        let is_counted = sender.is_some() && config.stored_count.is_some();
-
-        Ok(Self {
-            sender,
-            receiver,
-            server,
-            #[cfg(test)]
-            in_flight,
-            // Not by a link fault, which only another send can end: a service
-            // fed by push would get none once it isn't ready. To a counted sender a
-            // proxy's refusal is one.
-            lifecycle: Lifecycle::new::<Self>(move || is_counted || !refusals.is_refused()),
-            recv_timeout_ms: config.recv_timeout_ms,
-            is_counted: config.listen.is_some() && config.stored_count.is_some(),
-            acknowledgements: options.acknowledgements,
-            pending,
-            filter_engine,
-        })
+        self.receiver = Some(tokio::sync::Mutex::new(inbox));
+        self.server = Some(server);
+        self.is_counted = config.stored_count.is_some();
+        self.pending = Some(pending);
+        #[cfg(test)]
+        {
+            self.in_flight = Some(in_flight);
+        }
+        Ok(())
     }
 
     /// Set the `acknowledgements` config. Unset it is off, unlike Kafka and
