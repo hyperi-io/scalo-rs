@@ -3389,8 +3389,9 @@ mod tests {
     #[tokio::test]
     async fn each_record_is_answered_and_keeps_its_headers() {
         // (case, our limit, the receiver's, payload sizes, answered FilteredDlq)
-        let cases: [(&str, usize, usize, &[usize], &[usize]); 4] = [
+        let cases: [(&str, usize, usize, &[usize], &[usize]); 5] = [
             ("clean", 4096, 4096, &[10, 20, 30], &[]),
+            ("over 4 KiB", 65_536, 65_536, &[3000, 1, 2500], &[]),
             ("over our limit", 1024, 4096, &[10, 2000, 30], &[1]),
             ("over the receiver's", 65_536, 1024, &[10, 2000, 30], &[1]),
             ("a block over it", 65_536, 1024, &[600, 600], &[]),
@@ -3414,7 +3415,7 @@ mod tests {
                 let sent: Vec<Record> = (0..sizes.len())
                     .map(|i| {
                         let mut record = json_record(b"{}").with_dedup_key(format!("dedup-{i}"));
-                        record.payload = bytes::Bytes::from(vec![b'x'; sizes[i]]);
+                        record.payload = bytes::Bytes::from(vec![b"xyz"[i]; sizes[i]]);
                         record
                     })
                     .collect();
@@ -3450,16 +3451,16 @@ mod tests {
                 let alone = client.send_record(&sent[0]).await;
                 assert!(alone.is_ok(), "{case}: alone got {alone:?}");
 
-                let mut want: Vec<String> = (0..sizes.len())
+                let mut want: Vec<(String, bytes::Bytes)> = (0..sizes.len())
                     .filter(|i| !refused.contains(i))
-                    .map(|i| format!("dedup-{i}"))
+                    .map(|i| (format!("dedup-{i}"), sent[i].payload.clone()))
                     .collect();
-                want.push("dedup-0".to_string());
+                want.push(want[0].clone());
                 let mut got = Vec::new();
                 while got.len() < want.len() {
                     for record in server.recv(10).await.unwrap().records {
                         let key = record.dedup_key().expect("a dedup key").to_vec();
-                        got.push(String::from_utf8(key).unwrap());
+                        got.push((String::from_utf8(key).unwrap(), record.payload));
                     }
                 }
                 assert_eq!(got, want, "{case}");
@@ -3985,9 +3986,10 @@ mod tests {
         let records = vec![large; 2];
         raw.route_batch(proto::Batch { records }).await.unwrap();
         let mut got = recv_n(&server, 5).await.records;
-        let [one, _other] = [got.pop(), got.pop()].map(|record| record.unwrap().payload);
-        one.try_into_mut()
-            .expect_err("the other holds its buffer too");
+        let [second, first] = [got.pop(), got.pop()].map(|record| record.unwrap().payload);
+        // The message has the second record's tag and lengths between them. A copy doesn't.
+        let gap = second.as_ptr() as usize - first.as_ptr() as usize;
+        assert!((OWN_BELOW + 1..OWN_BELOW + 64).contains(&gap), "{gap}");
         assert_eq!(got[0].metadata.format, PayloadFormat::MsgPack);
         assert_eq!(got[1].metadata.format, PayloadFormat::Auto);
         let header = got[2].headers.remove(0).1;
