@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{BoxError, Router};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use http::HeaderMap;
 use http_body_util::BodyExt as _;
 use tonic::metadata::MetadataMap;
@@ -84,12 +84,8 @@ impl RecordRequest {
                 own += value.len();
             }
         }
-        // Keys and header names are copies, so records of those alone keep no buffer.
-        kept += if is_shared && own > 0 {
-            buffer(decoded.len)
-        } else {
-            own
-        };
+        // An empty payload or value sent as a field holds the buffer as any other does.
+        kept += if is_shared { buffer(decoded.len) } else { own };
         self.in_flight = decoded.keep(kept)?;
         Ok(self)
     }
@@ -97,17 +93,28 @@ impl RecordRequest {
     /// Copy the bytes of a small request, or of a compressed one, off the buffer they
     /// came in.
     fn owned(mut self) -> Result<Self, Status> {
-        let is_copied = self.bytes < OWN_BELOW as u64 || is_compressed(&self.headers);
-        if is_copied {
-            for record in &mut self.records {
-                record.payload = Bytes::copy_from_slice(&record.payload);
-                for (_, value) in &mut record.headers {
-                    *value = Bytes::copy_from_slice(value);
-                }
+        if self.bytes < OWN_BELOW as u64 {
+            slices(&mut self.records).for_each(|bytes| *bytes = Bytes::copy_from_slice(bytes));
+        } else if is_compressed(&self.headers) {
+            let len = slices(&mut self.records).map(|bytes| bytes.len()).sum();
+            let mut copies = BytesMut::with_capacity(len);
+            for bytes in slices(&mut self.records) {
+                copies.extend_from_slice(bytes);
+                *bytes = copies.split().freeze();
             }
+        } else {
+            return self.held(true);
         }
-        self.held(!is_copied)
+        self.held(false)
     }
+}
+
+/// Each payload and header value of `records`.
+fn slices(records: &mut [Record]) -> impl Iterator<Item = &mut Bytes> {
+    records.iter_mut().flat_map(|record| {
+        let values = record.headers.iter_mut().map(|(_, value)| value);
+        std::iter::once(&mut record.payload).chain(values)
+    })
 }
 
 /// Whether the request's messages can be compressed. tonic decompresses one into a buffer
@@ -444,7 +451,7 @@ impl<H: RecordHandler> Take for RecordService<H> {
 
 #[cfg(test)]
 mod tests {
-    use bytes::{Buf as _, BufMut as _, BytesMut};
+    use bytes::{Buf as _, BufMut as _};
 
     use super::*;
 

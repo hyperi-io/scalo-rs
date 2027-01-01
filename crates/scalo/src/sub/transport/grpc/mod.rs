@@ -3958,7 +3958,17 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut got = recv_n(&server, 3).await.records;
+        // Two that are most of theirs stay in it.
+        let large = proto::Record {
+            payload: vec![b'['; OWN_BELOW].into(),
+            ..proto::Record::default()
+        };
+        let records = vec![large; 2];
+        raw.route_batch(proto::Batch { records }).await.unwrap();
+        let mut got = recv_n(&server, 5).await.records;
+        let [one, _other] = [got.pop(), got.pop()].map(|record| record.unwrap().payload);
+        one.try_into_mut()
+            .expect_err("the other holds its buffer too");
         assert_eq!(got[0].metadata.format, PayloadFormat::MsgPack);
         assert_eq!(got[1].metadata.format, PayloadFormat::Auto);
         let header = got[2].headers.remove(0).1;

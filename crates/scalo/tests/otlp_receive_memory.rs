@@ -824,6 +824,11 @@ fn record_cases() -> Vec<Case> {
             nest(1, &[nest(1, &[b'x'; 5000]), nest(2, &large)].concat()),
         ),
         (
+            "one large key beside an empty payload",
+            BATCH,
+            nest(1, &[nest(1, &[]), nest(2, &large)].concat()),
+        ),
+        (
             "one large header name",
             BATCH,
             nest(1, &nest(3, &nest(1, &large))),
