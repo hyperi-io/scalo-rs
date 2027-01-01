@@ -43,6 +43,10 @@ mod schema {
 /// The `max_batch_records` default.
 pub(crate) const DEFAULT_MAX_BATCH_RECORDS: usize = 1_000_000;
 
+/// The most bytes an entry is longer as JSON than as protobuf: a float is 11 there and
+/// 25 in JSON.
+const JSON_ENTRY: usize = 16;
+
 /// How the refusal of a message over the cap starts.
 pub(crate) const OVER_CAP: &str = "gRPC message holds";
 
@@ -148,7 +152,8 @@ pub(crate) fn take_decoded() -> Option<Decoded> {
     CALL.try_with(|call| call.held.take()).ok().flatten()
 }
 
-/// The most the call's message takes as JSON with nothing to escape, 0 with no budget.
+/// The most the call's message takes as JSON when it is valid text with nothing to escape, 0
+/// with no budget.
 #[cfg(feature = "transport-grpc-vector-compat")]
 pub(crate) fn json_len() -> usize {
     let len = CALL.try_with(|call| {
@@ -210,6 +215,11 @@ where
             prost: ProstDecoder::default(),
             message: schema::message_index(U::PACKAGE, U::NAME),
             over_cap: over_cap::<U>(),
+            json_entry: if U::PACKAGE == proto::Batch::PACKAGE {
+                0
+            } else {
+                JSON_ENTRY
+            },
         }
     }
 }
@@ -235,6 +245,8 @@ pub(crate) struct BoundedDecoder<U> {
     message: Option<usize>,
     /// The code for a message over the cap.
     over_cap: Code,
+    /// [`JSON_ENTRY`] for a message that becomes JSON.
+    json_entry: usize,
 }
 
 impl<U: Message + Default> Decoder for BoundedDecoder<U> {
@@ -252,8 +264,7 @@ impl<U: Message + Default> Decoder for BoundedDecoder<U> {
         };
         let counted = count::<FIELDS>(message, buf.chunk(), len, max, self.over_cap)?;
         let over_cap = self.over_cap;
-        // A float is 11 bytes here and 25 in JSON.
-        let json = len.saturating_add(counted.count.saturating_mul(16));
+        let json = len.saturating_add(counted.count.saturating_mul(self.json_entry));
         let in_flight =
             hold(budget, len, json, counted).map_err(|refusal| turned_down(refusal, over_cap))?;
         let decoded = self.prost.decode(buf)?;

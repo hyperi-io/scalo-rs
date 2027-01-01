@@ -19,7 +19,7 @@
 //! | `yes`, `no`, `on`, `off` | Text. Only `true` and `false` are booleans |
 //! | `"8080"`, `"true"` | The number or boolean where the field takes one, else text |
 //! | `0x1F`, `0o17`, `0b10` | A number. With a capital letter after the zero, text |
-//! | A whole number over 64 bits | An error in an untyped value. Quote it to keep the text |
+//! | A whole number of 65 to 128 bits | An error in an untyped value. A longer one is a rounded float, or text after `0x`. Quote it to keep the text |
 //! | An empty, comment-only or `~` document | `None` for an `Option`, else what `T` reads from `{}`: a `#[serde(default)]` struct takes its defaults |
 //! | `key:` or `key: ~` into a `String` field | An error at that line. `Option<String>` and [`SensitiveString`](crate::SensitiveString) read it as empty. [`de::null_as_empty`] opts a `String` field in |
 //! | `key:` or `key: ~` into a list, map or struct field | An error at that line. Write `[]` or `{}`, or make the field an `Option` |

@@ -108,7 +108,8 @@ impl RecordRequest {
 
 /// The most a buffer tonic read a message of `len` bytes into takes. It starts at 8 KiB
 /// and doubles for the HTTP/2 frame that brings the length, then again for the message
-/// beside that frame. A compressed message is read into one that doubles too.
+/// beside that frame. A compressed message is read into one that doubles too, and a
+/// sender that names an encoding can send a message without it.
 fn buffer(len: usize, headers: &HeaderMap) -> usize {
     const HEAD: usize = 5;
     const FIRST: usize = 8 * 1024;
@@ -116,10 +117,15 @@ fn buffer(len: usize, headers: &HeaderMap) -> usize {
     let is_plain = headers
         .get("grpc-encoding")
         .is_none_or(|coding| coding == "identity");
-    match len {
-        _ if !is_plain => 2 * len + FIRST,
-        _ if HEAD + 2 * len <= FRAME => FRAME,
-        _ => (len + FRAME).max(2 * FRAME),
+    let plain = if HEAD + 2 * len <= FRAME {
+        FRAME
+    } else {
+        (len + FRAME).max(2 * FRAME)
+    };
+    if is_plain {
+        plain
+    } else {
+        plain.max(2 * len + FIRST)
     }
 }
 
@@ -445,6 +451,11 @@ mod tests {
     fn a_kept_message_counts_the_whole_buffer_it_is_in() {
         const HEAD: usize = 5;
         let frame = vec![0; 16 * 1024];
+        let gzip = [("grpc-encoding", "gzip")].map(|(k, v)| {
+            let value = http::HeaderValue::from_static(v);
+            (http::HeaderName::from_static(k), value)
+        });
+        let gzip = HeaderMap::from_iter(gzip);
         for len in (0..70_000).step_by(7).chain(8_180..8_200) {
             let first = frame.len().min(HEAD + len);
             let mut read = BytesMut::with_capacity(8 * 1024);
@@ -454,6 +465,8 @@ mod tests {
             let (whole, counted) = (HEAD + read.capacity(), buffer(len, &HeaderMap::new()));
             assert!(whole <= counted, "{len}: {whole} over {counted}");
             assert!(counted <= 2 * whole, "{len}: {counted} for {whole}");
+            // Named in the headers, and the message sent plain.
+            assert!(whole <= buffer(len, &gzip), "{len}: {whole}, gzip");
         }
     }
 }

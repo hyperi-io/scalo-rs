@@ -57,7 +57,7 @@ A transform that holds its own source's answer sets it below that hold, so a sta
 | `DataLoss` | yes | Vector's `vector` source answers it when a sink it feeds rejected the events |
 | `InvalidArgument` | yes | the source cannot use the request |
 | `OutOfRange` | yes | the request is over the source's message-size limit |
-| `ResourceExhausted` for size | yes | the event is over the source's limit once decompressed, or holds too many entries. `is_permanent_rejection` reads the message, because the code is shared |
+| `ResourceExhausted` for size | yes | the event is over the source's limit once decompressed, holds too many entries, or needs more than the source's whole memory budget. `is_permanent_rejection` reads the message, because the code is shared |
 | `Unavailable`, any other `ResourceExhausted` | no | the source is down, busy or shutting down |
 | `DeadlineExceeded`, `Cancelled` | no | the send ran out of time, and the source may still take it |
 | any other, `Unimplemented`, `PermissionDenied`, `Unauthenticated` included | no | a configuration fault, not these events: dropping them would lose them |

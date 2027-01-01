@@ -179,8 +179,7 @@ impl Skipped {
 fn payloads_of(events: Vec<event::EventWrapper>) -> Result<(Vec<bytes::Bytes>, Skipped), Status> {
     let mut payloads = Vec::with_capacity(events.len());
     let mut skipped = Skipped::default();
-    // Room for any one event with nothing to escape, so it never moves.
-    let mut json = Vec::with_capacity(crate::transport::grpc::bounded::json_len());
+    let mut json = Vec::new();
     // Each goes once it is JSON: no limit counts them while the answer waits.
     for event in events {
         let is_empty = event.event.is_none();
@@ -189,6 +188,8 @@ fn payloads_of(events: Vec<event::EventWrapper>) -> Result<(Vec<bytes::Bytes>, S
             continue;
         };
         json.clear();
+        // Room for any one event of valid text with nothing to escape.
+        json.reserve(crate::transport::grpc::bounded::json_len());
         serde_json::to_writer(&mut json, &json_value)
             .map_err(|e| Status::internal(format!("json serialise failed: {e}")))?;
         drop(json_value);

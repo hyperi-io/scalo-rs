@@ -148,6 +148,8 @@ fn a_plain_number_reads_as_its_spelling_says() {
     ] {
         assert_eq!(value(&format!("v: {text}\n"))["v"], want, "{text}");
     }
+    let past = "340282366920938463463374607431768211456";
+    assert!(value(&format!("v: {past}\n"))["v"].is_f64());
     for text in ["18446744073709551616", "0x10000000000000000"] {
         let text = format!("v: {text}\n");
         assert!(to_value(&text, "t", Profile::Data).is_err(), "{text}");
