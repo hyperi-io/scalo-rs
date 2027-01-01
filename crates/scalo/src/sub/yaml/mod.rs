@@ -17,6 +17,7 @@
 //! | Input | Result |
 //! | --- | --- |
 //! | `yes`, `no`, `on`, `off` | Text. Only `true` and `false` are booleans |
+//! | `"8080"`, `"true"` | The number or boolean where the field takes one, else text |
 //! | An empty, comment-only or `~` document | `None` for an `Option`, else what `T` reads from `{}`: a `#[serde(default)]` struct takes its defaults |
 //! | `key:` or `key: ~` into a `String` field | An error at that line. `Option<String>` and [`SensitiveString`](crate::SensitiveString) read it as empty. [`de::null_as_empty`] opts a `String` field in |
 //! | `key:` or `key: ~` into a list, map or struct field | An error at that line. Write `[]` or `{}`, or make the field an `Option` |
@@ -136,7 +137,24 @@ pub(crate) fn options(profile: Profile) -> serde_saphyr::Options {
         non_finite_float_policy: NonFiniteFloatPolicy::Reject,
         ignore_binary_tag_for_string: true,
         legacy_octal_numbers: false,
+        // Helm renders `port: "8080"`.
+        coerce_quoted_scalars: true,
     }
+}
+
+/// The number or boolean a field that takes one reads from quoted `text`, and
+/// `None` for any other text.
+#[cfg(feature = "config")]
+pub(crate) fn unquoted(text: &str) -> Option<figment::value::Value> {
+    fn read<T: DeserializeOwned>(quoted: &str) -> Option<T> {
+        serde_saphyr::from_str_with_options(quoted, options(Profile::Config)).ok()
+    }
+    let quoted = serde_json::to_string(text).ok()?;
+    read::<bool>(&quoted)
+        .map(Into::into)
+        .or_else(|| read::<i64>(&quoted).map(Into::into))
+        .or_else(|| read::<u64>(&quoted).map(Into::into))
+        .or_else(|| read::<f64>(&quoted).map(Into::into))
 }
 
 /// A typed parse with what it skipped and what looked wrong.

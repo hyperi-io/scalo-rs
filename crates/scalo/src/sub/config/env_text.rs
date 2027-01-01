@@ -11,7 +11,8 @@
 //! figment parses an env value before any field sees it, so `0123` reaches a
 //! `String` field as the integer 123, which the field refuses.
 //! [`EnvText::extract`] gives a field that refuses an env var's parsed value
-//! the variable's text instead.
+//! the variable's text instead, and one that refuses the text of a quoted YAML
+//! number or boolean gets the number or boolean.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -64,7 +65,7 @@ impl EnvText {
         misread
             .into_iter()
             .fold(figment.merge(env), |figment, (key, value)| {
-                figment.merge(EnvValue {
+                figment.merge(LayerValue {
                     metadata: metadata.clone(),
                     value: figment::util::nest(&key, value),
                 })
@@ -100,10 +101,13 @@ impl EnvText {
             {
                 return Err(parsed);
             }
-            let Some(text) = self.text_for(&path, &err) else {
+            figment = Cow::Owned(if let Some(text) = self.text_for(&path, &err) {
+                figment.into_owned().merge(Serialized::default(&path, text))
+            } else if let Some(layer) = unquoted(&figment, &path, &err) {
+                figment.into_owned().merge(layer)
+            } else {
                 return Err(err);
-            };
-            figment = Cow::Owned(figment.into_owned().merge(Serialized::default(&path, text)));
+            });
             retried = Some((path, err));
         }
     }
@@ -127,13 +131,51 @@ impl EnvText {
     }
 }
 
-/// One env value, in the profile and with the metadata its layer has.
-struct EnvValue {
+/// The layer to retry `path` with, when `err` is a field refusing the text a YAML
+/// file has there, which quotes a number or boolean.
+fn unquoted(figment: &Figment, path: &str, err: &Error) -> Option<LayerValue> {
+    let Kind::InvalidType(Actual::Str(text), _) = &err.kind else {
+        return None;
+    };
+    let metadata = err.metadata.clone()?;
+    if metadata.name != super::yaml_file::NAME {
+        return None;
+    }
+    let value = crate::yaml::unquoted(text)?;
+    // A merge replaces a list whole, so a value in one goes in with the rest of it.
+    let list = path.match_indices('.').find_map(|(at, _)| {
+        let outer = figment.find_value(&path[..at]).ok()?;
+        matches!(outer, Value::Array(..)).then_some((at, outer))
+    });
+    let (key, value) = match list {
+        None => (path, value),
+        Some((at, mut list)) => {
+            *value_at(&mut list, &path[at + 1..])? = value;
+            (&path[..at], list)
+        }
+    };
+    Some(LayerValue {
+        metadata,
+        value: figment::util::nest(key, value),
+    })
+}
+
+/// The value at `path` in `value`, a list's items by their number.
+fn value_at<'a>(value: &'a mut Value, path: &str) -> Option<&'a mut Value> {
+    path.split('.').try_fold(value, |value, part| match value {
+        Value::Dict(_, dict) => dict.get_mut(part),
+        Value::Array(_, items) => items.get_mut(part.parse::<usize>().ok()?),
+        _ => None,
+    })
+}
+
+/// One value, in the profile and with the metadata its layer has.
+struct LayerValue {
     metadata: Metadata,
     value: Value,
 }
 
-impl Provider for EnvValue {
+impl Provider for LayerValue {
     fn metadata(&self) -> Metadata {
         self.metadata.clone()
     }
@@ -269,6 +311,178 @@ fn error_path(key: Option<&str>, err: &Error) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::yaml_file::YamlFile;
+    use crate::yaml::{self, Profile as Yaml};
+
+    #[derive(Debug, Default, PartialEq, serde::Deserialize)]
+    #[serde(default)]
+    struct Quoted {
+        on: bool,
+        port: u16,
+        below: i64,
+        most: u64,
+        ratio: f64,
+        maybe: Option<u32>,
+        ports: Vec<u16>,
+        text: String,
+        servers: Vec<Server>,
+    }
+
+    #[derive(Debug, Default, PartialEq, serde::Deserialize)]
+    #[serde(default)]
+    struct Server {
+        port: u16,
+        tls: bool,
+        name: String,
+    }
+
+    /// A named file is read into the app's type and a searched one through the
+    /// cascade, and both take a quoted number or boolean.
+    #[test]
+    fn a_quoted_scalar_reads_the_same_on_both_paths() {
+        let servers = r#"{on: "true", port: "8", servers: [{name: a}, {name: "1", port: "9", tls: "true"}, {port: "10"}]}"#;
+        let plain_servers = "{on: true, port: 8, servers: [{name: a}, {name: '1', port: 9, tls: true}, {port: 10}]}";
+        for (quoted, plain) in [
+            (r#"port: "8080""#, Some("port: 8080")),
+            ("port: '8080'", Some("port: 8080")),
+            ("port: |-\n  8080", Some("port: 8080")),
+            (r#"on: "true""#, Some("on: true")),
+            (r#"below: "-5""#, Some("below: -5")),
+            (
+                r#"most: "18446744073709551615""#,
+                Some("most: 18446744073709551615"),
+            ),
+            (r#"ratio: "0.5""#, Some("ratio: 0.5")),
+            (r#"ratio: "2""#, Some("ratio: 2.0")),
+            (r#"maybe: "7""#, Some("maybe: 7")),
+            (r#"ports: ["1", 2, "3"]"#, Some("ports: [1, 2, 3]")),
+            (r#"text: "8080""#, Some("text: '8080'")),
+            (servers, Some(plain_servers)),
+            (r#"on: "yes""#, None),
+            (r#"on: "1""#, None),
+            (r#"port: "true""#, None),
+            (r#"port: "70000""#, None),
+            (r#"port: "-1""#, None),
+            (r#"port: "8080 # http""#, None),
+            (r#"port: """#, None),
+            (r#"ports: "8080""#, None),
+        ] {
+            let typed = yaml::from_str::<Quoted>(quoted, "named.yaml", Yaml::Config);
+            let layer = Figment::from(YamlFile::text("searched.yaml", quoted));
+            let cascade = EnvText::default().extract::<Quoted>(&layer, None);
+            let want =
+                plain.map(|plain| yaml::from_str(plain, "plain.yaml", Yaml::Config).unwrap());
+            if want.is_none() {
+                let error = cascade.as_ref().unwrap_err();
+                let from = error.metadata.as_ref().and_then(|md| md.source.as_ref());
+                assert_eq!(from.unwrap().custom(), Some("searched.yaml"), "{quoted}");
+            }
+            assert_eq!(typed.ok(), want, "{quoted}: a named file");
+            assert_eq!(cascade.ok(), want, "{quoted}: the cascade");
+        }
+    }
+
+    /// The texts a number or boolean field takes in quotes.
+    #[test]
+    fn a_quoted_scalar_is_read_by_one_set_of_rules() {
+        fn check<T: DeserializeOwned + PartialEq + fmt::Debug>(rows: &[(&str, Option<T>)]) {
+            let mut wrong = Vec::new();
+            for (text, want) in rows {
+                let file = format!("value: {}\n", serde_json::to_string(text).unwrap());
+                let typed = yaml::from_str::<HashMap<String, T>>(&file, "a.yaml", Yaml::Config);
+                let typed = typed.ok().and_then(|mut read| read.remove("value"));
+                let layer = Figment::from(YamlFile::text("a.yaml", &file));
+                let cascade = EnvText::default().extract::<T>(&layer, Some("value")).ok();
+                if typed != *want || cascade != *want {
+                    wrong.push((text, want, typed, cascade));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "text, wanted, a named file, the cascade: {wrong:#?}"
+            );
+        }
+        check::<bool>(&[
+            ("true", Some(true)),
+            ("True", Some(true)),
+            ("TRUE", Some(true)),
+            ("false", Some(false)),
+            ("False", Some(false)),
+            ("FALSE", Some(false)),
+            (" true ", Some(true)),
+            ("tRue", None),
+            ("yes", None),
+            ("no", None),
+            ("on", None),
+            ("off", None),
+            ("y", None),
+            ("t", None),
+            ("1", None),
+            ("0", None),
+            ("", None),
+            ("null", None),
+        ]);
+        check::<i64>(&[
+            ("8080", Some(8080)),
+            ("-5", Some(-5)),
+            ("+5", Some(5)),
+            ("0", Some(0)),
+            ("-0", Some(0)),
+            (" 8080 ", Some(8080)),
+            ("\n8080\n", Some(8080)),
+            ("1_000", Some(1000)),
+            ("0x1F", Some(31)),
+            ("0o17", Some(15)),
+            ("0b101", Some(5)),
+            ("0123", None),
+            ("007", None),
+            ("1e3", None),
+            ("1.0", None),
+            ("1,000", None),
+            ("8080 # http", None),
+            ("8 080", None),
+            ("true", None),
+            ("", None),
+            ("null", None),
+            ("9223372036854775807", Some(i64::MAX)),
+            ("9223372036854775808", None),
+        ]);
+        check::<f64>(&[
+            ("0.5", Some(0.5)),
+            ("-0.5", Some(-0.5)),
+            (".5", Some(0.5)),
+            ("5.", Some(5.0)),
+            ("2", Some(2.0)),
+            ("1e3", Some(1000.0)),
+            ("1E3", Some(1000.0)),
+            ("1.5e-3", Some(0.0015)),
+            (" 0.5 ", Some(0.5)),
+            ("1_000.5", None),
+            ("0123", Some(123.0)),
+            ("0x1F", Some(31.0)),
+            ("0,5", None),
+            ("50%", None),
+            ("true", None),
+            ("", None),
+            ("null", None),
+            ("inf", None),
+            ("nan", None),
+            ("1e999", None),
+        ]);
+    }
+
+    /// One a layer over the file sets is that layer's, and text from any other
+    /// layer stays text.
+    #[test]
+    fn a_quoted_scalar_keeps_to_its_file() {
+        let file = || Figment::from(YamlFile::text("a.yaml", "port: \"8080\"\nmost: \"5\"\n"));
+        let read = |figment| EnvText::default().extract::<Quoted>(&figment, None);
+        let over = read(file().merge(Serialized::default("port", 9))).unwrap();
+        assert_eq!((over.port, over.most), (9, 5));
+        assert!(read(file().merge(Serialized::default("port", "9"))).is_err());
+        let one = EnvText::default().extract::<u16>(&file(), Some("port"));
+        assert_eq!(one.unwrap(), 8080);
+    }
 
     /// `value` with each `~` in it as an e with an acute accent.
     fn widened(value: Value) -> Value {

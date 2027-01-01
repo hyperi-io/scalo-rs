@@ -14,6 +14,9 @@ use std::path::PathBuf;
 use figment::value::{Dict, Map};
 use figment::{Error, Metadata, Profile, Provider, Source};
 
+/// The name each YAML layer's metadata has.
+pub(super) const NAME: &str = "YAML file";
+
 /// One YAML file merged into the cascade. A missing file contributes nothing.
 pub(crate) struct YamlFile {
     source: YamlSource,
@@ -49,10 +52,8 @@ impl YamlFile {
 impl Provider for YamlFile {
     fn metadata(&self) -> Metadata {
         match &self.source {
-            YamlSource::Path(path) => Metadata::from("YAML file", path.as_path()),
-            YamlSource::Text { label, .. } => {
-                Metadata::from("YAML file", Source::Custom(label.clone()))
-            }
+            YamlSource::Path(path) => Metadata::from(NAME, path.as_path()),
+            YamlSource::Text { label, .. } => Metadata::from(NAME, Source::Custom(label.clone())),
         }
     }
 
