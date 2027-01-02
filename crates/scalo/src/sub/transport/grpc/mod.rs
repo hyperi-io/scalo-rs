@@ -100,6 +100,10 @@ use futures_util::FutureExt as _;
 use futures_util::future::{Either, Map};
 use passing::Passing;
 use pending::{Held, Outcome, PendingRegistry};
+// build.rs needs it, and one feature turns it on for both. The library reads it
+// for Vector's protocol.
+#[cfg(not(feature = "transport-grpc-vector-compat"))]
+use prost_types as _;
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -926,9 +930,9 @@ impl GrpcTransport {
                     ListenError::Bind(e) => format!("failed to bind {addr}: {e}"),
                 })
             })?;
-            // Both reach past this receiver, so nothing after them fails the build.
-            bounded::lower_max_entries(config.max_batch_records);
-            server = Some(listening.serve(routes.into_axum_router()));
+            let limits = bounded::Limits::new(config.max_batch_records, None);
+            // The governor below keeps it, so nothing after it fails the build.
+            server = Some(listening.serve(routes.into_axum_router().layer(limits)));
             // Held bytes near the ceiling hold the same latch the governor's
             // other sources do. Nothing is held while unarmed or disabled.
             #[cfg(feature = "governor")]
@@ -1041,18 +1045,22 @@ fn push_request(destination: &str, payload: bytes::Bytes) -> proto::PushRequest 
 const PAST_LIMIT_DECOMPRESSED: &str = "Error decompressing: size limit";
 
 /// Whether the receiver's decoder refused the message as over its
-/// `max_message_size` or `max_batch_records`. An older receiver
-/// says the second with `ResourceExhausted` too. A status with a source error is
-/// the client's own connection failing.
+/// `max_message_size`, `max_batch_records` or memory budget. A Vector source says the
+/// last two with `ResourceExhausted`, as an older receiver does the second. A status
+/// with a source error is the client's own connection failing.
 pub(crate) fn refused_for_size(status: &tonic::Status) -> bool {
     if std::error::Error::source(status).is_some() {
         return false;
     }
     match status.code() {
         tonic::Code::OutOfRange => true,
-        tonic::Code::ResourceExhausted => [PAST_LIMIT_DECOMPRESSED, bounded::OVER_CAP]
-            .iter()
-            .any(|start| status.message().starts_with(start)),
+        tonic::Code::ResourceExhausted => [
+            PAST_LIMIT_DECOMPRESSED,
+            bounded::OVER_CAP,
+            crate::http_server::whole::TOO_LARGE,
+        ]
+        .iter()
+        .any(|start| status.message().starts_with(start)),
         _ => false,
     }
 }
@@ -3950,7 +3958,17 @@ mod tests {
         })
         .await
         .unwrap();
-        let mut got = recv_n(&server, 3).await.records;
+        // Two that are most of theirs stay in it.
+        let large = proto::Record {
+            payload: vec![b'['; OWN_BELOW].into(),
+            ..proto::Record::default()
+        };
+        let records = vec![large; 2];
+        raw.route_batch(proto::Batch { records }).await.unwrap();
+        let mut got = recv_n(&server, 5).await.records;
+        let [one, _other] = [got.pop(), got.pop()].map(|record| record.unwrap().payload);
+        one.try_into_mut()
+            .expect_err("the other holds its buffer too");
         assert_eq!(got[0].metadata.format, PayloadFormat::MsgPack);
         assert_eq!(got[1].metadata.format, PayloadFormat::Auto);
         let header = got[2].headers.remove(0).1;
@@ -3970,8 +3988,8 @@ mod tests {
         }
     }
 
-    /// A receiver that can't bind leaves the process's entry cap and the shared
-    /// governor alone, and one that is gone leaves the governor.
+    /// A receiver that can't bind leaves the shared governor alone, and so does one
+    /// that is gone.
     #[cfg(feature = "governor")]
     #[tokio::test]
     async fn only_a_running_receiver_counts_on_the_governor() {
@@ -3982,8 +4000,7 @@ mod tests {
             Hysteresis::new(0.8, 0.6).unwrap(),
         ));
         let start = |listen: String| {
-            let mut config = GrpcConfig::server(&listen);
-            config.max_batch_records = 7;
+            let config = GrpcConfig::server(&listen);
             let pressure = Arc::clone(&pressure);
             async move {
                 GrpcTransport::builder(&config)
@@ -3997,12 +4014,10 @@ mod tests {
         let taken = taken.local_addr().map(|addr| (taken, addr)).unwrap();
         assert!(start(taken.1.to_string()).await.is_err());
         assert_eq!(pressure.snapshot().sources.len(), 0);
-        assert_eq!(bounded::max_entries(), bounded::DEFAULT_MAX_BATCH_RECORDS);
 
         for _ in 0..3 {
             let server = start("127.0.0.1:0".to_string()).await.unwrap();
             assert_eq!(pressure.snapshot().sources.len(), 1);
-            assert_eq!(bounded::max_entries(), 7);
             server.close().await.unwrap();
         }
     }
@@ -4055,8 +4070,7 @@ mod tests {
     }
 
     /// A receiver refuses a `RouteBatch` past `max_batch_records`, headers
-    /// counted, before decoding it, and takes one at the cap. The cap is the
-    /// process's, so this relies on nextest's process per test.
+    /// counted, before decoding it, and takes one at the cap.
     #[tokio::test]
     async fn a_route_batch_past_max_batch_records_is_refused() {
         let mut config = GrpcConfig::server("127.0.0.1:0");

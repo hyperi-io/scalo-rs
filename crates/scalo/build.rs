@@ -73,7 +73,10 @@ mod wire_schema {
     use std::fmt::Write as _;
 
     use prost_types::field_descriptor_proto::{Label, Type};
-    use prost_types::{DescriptorProto, FileDescriptorSet};
+    use prost_types::{DescriptorProto, FieldDescriptorProto, FileDescriptorSet};
+
+    const FIXED: &str = "Some(crate::transport::wire_entries::FIXED)";
+    const PACKED: &str = "Some(crate::transport::wire_entries::PACKED)";
 
     /// Every message in the descriptor sets, by package and its name within
     /// the package (`Log.FieldsEntry` for a nested one).
@@ -120,32 +123,101 @@ mod wire_schema {
             })
         }
 
+        /// The Rust type of an entry of the list `field`, and how many strings one
+        /// has in it, each of which takes 8 bytes however short it is.
+        fn entry(&self, field: &FieldDescriptorProto) -> Option<(String, usize)> {
+            if matches!(field.r#type(), Type::String | Type::Bytes) {
+                return Some(("String".to_string(), 1));
+            }
+            let index = self.index(field.type_name())?;
+            let ((package, name), message) = self.messages.iter().nth(index)?;
+            if message.options.as_ref().is_some_and(|o| o.map_entry()) {
+                let (value, strings) = self.entry(message.field.get(1)?)?;
+                return Some((format!("(String, {value})"), strings + 1));
+            }
+            let module = match package.as_str() {
+                "scalo.transport.v1" => "crate::transport::grpc::proto".to_string(),
+                vector => format!("crate::transport::vector_compat::proto::{vector}"),
+            };
+            Some((format!("{module}::{name}"), self.strings(message)))
+        }
+
+        /// The strings in `message`, those of the messages inside it included.
+        fn strings(&self, message: &DescriptorProto) -> usize {
+            let single = message.field.iter();
+            let single = single.filter(|field| field.label() != Label::Repeated);
+            let strings = single.map(|field| match field.r#type() {
+                Type::String | Type::Bytes => 1,
+                Type::Message => self
+                    .index(field.type_name())
+                    .and_then(|index| self.messages.values().nth(index))
+                    .map_or(0, |nested| self.strings(nested)),
+                _ => 0,
+            });
+            strings.sum()
+        }
+
+        /// What one entry of the list `field` takes decoded, as an expression.
+        fn size(&self, field: &FieldDescriptorProto) -> Option<String> {
+            match field.r#type() {
+                Type::Message | Type::String | Type::Bytes => {}
+                Type::Int32 | Type::Uint32 | Type::Sint32 | Type::Bool | Type::Enum => {
+                    return Some("4".to_string());
+                }
+                // Four-byte ones are taken as half as many.
+                _ => return Some("8".to_string()),
+            }
+            let (entry, strings) = self.entry(field)?;
+            let strings = strings * 8;
+            // A hash table keeps an eighth of its places free, and has a byte for
+            // each.
+            Some(if entry.starts_with('(') {
+                format!("2 * (size_of::<{entry}>() + 1) + {strings}")
+            } else {
+                format!("size_of::<{entry}>() + {strings}")
+            })
+        }
+
         /// For each message, the fields prost decodes into a `Vec` or map
         /// entry (counted) or into a nested message (walked).
         pub fn write(&self, path: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
             let mut out = String::from(
-                "/// Per message, `(field number, 1 for a list, nested message)` sorted by number.\n\
+                "/// Per message, `(field number, entry size, nested message)` sorted by number.\n\
                  pub(crate) static MESSAGES: &[&[(u32, usize, Option<usize>)]] = &[\n",
             );
             for ((package, name), message) in &self.messages {
                 let mut fields = Vec::new();
                 for field in &message.field {
-                    let nested = if field.r#type() == Type::Message {
-                        let index = self.index(field.type_name()).ok_or_else(|| {
-                            format!("{package}.{name}: no message {}", field.type_name())
-                        })?;
-                        Some(index)
-                    } else {
-                        None
+                    let missing = || format!("{package}.{name}: no message {}", field.type_name());
+                    let is_list = field.label() == Label::Repeated;
+                    let nested = match field.r#type() {
+                        Type::Message => {
+                            let index = self.index(field.type_name()).ok_or_else(missing)?;
+                            format!("Some({index})")
+                        }
+                        _ if !is_list => continue,
+                        Type::String | Type::Bytes => "None".to_string(),
+                        Type::Double
+                        | Type::Float
+                        | Type::Fixed64
+                        | Type::Sfixed64
+                        | Type::Fixed32
+                        | Type::Sfixed32 => FIXED.to_string(),
+                        _ => PACKED.to_string(),
                     };
-                    let counted = field.label() == Label::Repeated
-                        && matches!(field.r#type(), Type::Message | Type::String | Type::Bytes);
-                    if counted || nested.is_some() {
-                        fields.push((field.number(), usize::from(counted), nested));
-                    }
+                    let size = if is_list {
+                        self.size(field).ok_or_else(missing)?
+                    } else {
+                        "0".to_string()
+                    };
+                    fields.push((field.number(), size, nested));
                 }
                 fields.sort_unstable();
-                writeln!(out, "    &{fields:?},")?;
+                out.push_str("    &[");
+                for (number, size, nested) in fields {
+                    write!(out, "({number}, {size}, {nested}), ")?;
+                }
+                out.push_str("],\n");
             }
             out.push_str(
                 "];\n\n/// The `MESSAGES` index of a message, by package and name.\n\

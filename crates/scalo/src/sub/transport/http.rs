@@ -699,8 +699,8 @@ impl HttpTransportBuilder<'_> {
     /// Read each of `header_files` with `read`, now and at every check for a
     /// change. An app takes the token out of a file there that holds more, or
     /// checks who may read it. An error fails [`start`](Self::start), and later
-    /// leaves the last values in use. It is logged, so it must not hold the
-    /// value.
+    /// leaves the last values in use. It is logged when its text changes, so it
+    /// must not hold the value, or a time.
     pub fn header_reader(
         mut self,
         read: impl Fn(&std::path::Path) -> std::io::Result<String> + Send + Sync + 'static,

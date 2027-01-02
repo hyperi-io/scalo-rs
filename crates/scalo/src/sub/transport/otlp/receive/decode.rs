@@ -24,7 +24,7 @@ use prost::bytes::Buf;
 use super::super::metrics::data_points;
 use crate::parse_guard::{MAX_PARSE_DEPTH, json_depth_within};
 use crate::transport::wire_entries::{
-    Entries, FIXED, MAX_DEPTH, MAX_SIZED_FIELDS, PACKED, Schema, entries, room_for,
+    Entries, FIXED, MAX_DEPTH, PACKED, Schema, entries, room_for, widest,
 };
 
 /// The three kinds of export request.
@@ -495,6 +495,7 @@ fn json_entries(signal: OtlpSignal, body: &[u8]) -> Entries {
         count: nested + commas.div_ceil(8),
         held: size.lists,
         moved: moved.saturating_add(string).saturating_add(shared),
+        longest: string,
     }
 }
 
@@ -513,7 +514,7 @@ pub(super) fn count_entries(
                 OtlpSignal::Metrics => METRICS_REQUEST,
                 OtlpSignal::Traces => TRACES_REQUEST,
             };
-            entries::<true>(SCHEMA, root, body, MAX_DEPTH, max)
+            entries::<{ widest(SCHEMA) }>(SCHEMA, root, body, MAX_DEPTH, max)
         }
         OtlpEncoding::Json => {
             json_depth_within(body, MAX_PARSE_DEPTH).then(|| json_entries(signal, body))
@@ -686,11 +687,3 @@ const SCHEMA: &Schema = &[
     // 31: Status
     &[],
 ];
-
-const _: () = {
-    let mut at = 0;
-    while at < SCHEMA.len() {
-        assert!(SCHEMA[at].len() <= MAX_SIZED_FIELDS);
-        at += 1;
-    }
-};

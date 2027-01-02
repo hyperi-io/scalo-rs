@@ -12,7 +12,7 @@
 //! can push events to a data-plane service. Incoming `EventWrapper` messages are
 //! converted to JSON and fed into the same receive channel as native traffic.
 
-use super::convert::event_wrapper_to_json;
+use super::convert::into_json;
 use super::proto::{event, vector};
 use crate::transport::core::Meter;
 use crate::transport::finalizer::DeliveryStatus;
@@ -150,11 +150,9 @@ struct Skipped {
 }
 
 impl Skipped {
-    fn add(&mut self, event: &event::EventWrapper) {
-        match event.event {
-            Some(_) => self.metrics += 1,
-            None => self.empty += 1,
-        }
+    fn add(&mut self, is_empty: bool) {
+        self.empty += u64::from(is_empty);
+        self.metrics += u64::from(!is_empty);
     }
 
     /// Count them once the request is answered with success. Vector sends the
@@ -181,15 +179,22 @@ impl Skipped {
 fn payloads_of(events: Vec<event::EventWrapper>) -> Result<(Vec<bytes::Bytes>, Skipped), Status> {
     let mut payloads = Vec::with_capacity(events.len());
     let mut skipped = Skipped::default();
+    let mut json = Vec::new();
     // Each goes once it is JSON: no limit counts them while the answer waits.
     for event in events {
-        let Some(json_value) = event_wrapper_to_json(&event) else {
-            skipped.add(&event);
+        let is_empty = event.event.is_none();
+        let Some(json_value) = into_json(event) else {
+            skipped.add(is_empty);
             continue;
         };
-        let payload = serde_json::to_vec(&json_value)
+        json.clear();
+        // Room for any one event of valid text with nothing to escape.
+        json.reserve(crate::transport::grpc::bounded::json_len());
+        serde_json::to_writer(&mut json, &json_value)
             .map_err(|e| Status::internal(format!("json serialise failed: {e}")))?;
-        payloads.push(bytes::Bytes::from(payload));
+        drop(json_value);
+        // A `Vec` that grew would keep up to twice the bytes a payload counts as.
+        payloads.push(bytes::Bytes::copy_from_slice(&json));
     }
     Ok((payloads, skipped))
 }
@@ -230,7 +235,7 @@ impl<T: Take> vector::vector_server::Vector for Events<T> {
         };
         let records = payloads.into_iter().map(record).collect();
         let request = RecordRequest::new(records, metadata, extensions);
-        self.0.take(request).await?;
+        self.0.take(request.held(false)?).await?;
         skipped.count();
         Ok(Response::new(vector::PushEventsResponse {}))
     }

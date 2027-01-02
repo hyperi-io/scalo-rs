@@ -791,6 +791,43 @@ async fn statuses_map_to_ok_retry_hold_and_reject() {
     assert!(build_error(&bad).await.contains("success_status 42"));
 }
 
+/// A counted sender logs the status that stored nothing, once until it changes.
+#[cfg(feature = "logger")]
+#[tokio::test]
+async fn a_refusal_of_a_counted_send_is_logged_with_its_status() {
+    use crate::transport::StoredCount;
+
+    let left = Arc::new(Mutex::new(vec![
+        204, 200, 200, 404, 401, 401, 422, 400, 400,
+    ]));
+    let server = Server::start(move |_| reply(left.lock().unwrap().pop().unwrap(), &[])).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let writer = Mutex::new(file.reopen().unwrap());
+    let subscriber = tracing_subscriber::fmt().with_ansi(false);
+    let subscriber = subscriber.with_writer(writer).finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let sender = sender(&HttpTransportConfig {
+        stored_count: Some(StoredCount::new("x-records-sent", "x-records-stored")),
+        ..HttpTransportConfig::sender(&server.url())
+    })
+    .await;
+    for _ in 0..9 {
+        let _ = sender.send("", "{}".into()).await;
+    }
+    let log = tokio::fs::read_to_string(file.path()).await.unwrap();
+    let faults = log
+        .lines()
+        .filter(|line| line.contains("the records aren't stored"));
+    let statuses: Vec<&str> = faults
+        .filter_map(|line| line.split_once("status=")?.1.split(' ').next())
+        .collect();
+    assert_eq!(
+        statuses,
+        ["400", "422", "401", "404", "200", "204"],
+        "{log}"
+    );
+}
+
 /// A 2xx left out of `success_status` is a link fault that names the status
 /// until a send is stored. Readiness stands.
 #[tokio::test]
@@ -2022,10 +2059,17 @@ async fn an_app_reads_its_header_files_itself() {
         reload_interval_secs: 0,
         ..HttpTransportConfig::sender(&server.url())
     };
+    let is_split_last = Arc::new(AtomicBool::new(false));
     let start = || {
-        let read = |path: &std::path::Path| {
+        let is_split_last = Arc::clone(&is_split_last);
+        let read = move |path: &std::path::Path| {
             let text = std::fs::read_to_string(path)?; // allow-sync-in-async: a plain function
-            let token = text.split_once(':').map(|(_, token)| token.to_string());
+            let split = if is_split_last.load(Ordering::Relaxed) {
+                text.rsplit_once(':')
+            } else {
+                text.split_once(':')
+            };
+            let token = split.map(|(_, token)| token.to_string());
             token.ok_or_else(|| std::io::Error::other("it names no credential"))
         };
         HttpTransport::builder(&config).header_reader(read).start()
@@ -2044,6 +2088,12 @@ async fn an_app_reads_its_header_files_itself() {
     tokio::fs::write(&path, "b").await.unwrap();
     assert_eq!(send().await, Got::Hold, "the reader turns it down");
     tokio::fs::write(&path, "site:b:2").await.unwrap();
+    assert_eq!(send().await, Got::Backpressured, "read for the next send");
+    assert_eq!(send().await, Got::Ok);
+
+    // The same file, read as another token.
+    *wanted.lock().unwrap() = "Bearer 2";
+    is_split_last.store(true, Ordering::Relaxed);
     assert_eq!(send().await, Got::Backpressured, "read for the next send");
     assert_eq!(send().await, Got::Ok);
 }

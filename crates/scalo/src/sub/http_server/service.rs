@@ -97,7 +97,8 @@ pub struct ServiceLimits {
     /// Requests answered at once, one more being told to try again. Default
     /// 10,000, `None` for any number.
     pub max_requests: Option<usize>,
-    /// The memory that bodies are read into. Default 256 MiB for this service.
+    /// The memory that bodies are read into, and records decoded in. Default 256 MiB
+    /// for this service.
     pub budget: InFlightBudget,
     /// Tells senders to try again while it holds intake. Default `None`.
     #[cfg(feature = "governor")]
@@ -210,6 +211,12 @@ impl Refusal {
     pub fn reason(mut self, reason: &'static str) -> Self {
         self.reason = Some(reason);
         self
+    }
+
+    /// The label it is counted under, which names the limit it is about.
+    #[cfg(feature = "transport-grpc")]
+    pub(crate) const fn counted_as(&self) -> Option<&'static str> {
+        self.reason
     }
 
     /// Why.

@@ -112,6 +112,7 @@ use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::Duration;
 
 /// High-throughput tuning defaults.
@@ -482,21 +483,23 @@ struct ConsumerSlot {
 type SharedConsumer = Arc<ArcSwap<ConsumerSlot>>;
 
 /// A librdkafka consumer. One that is not the transport's current client, a
-/// replaced one or one never put in place, is closed on the blocking pool by
+/// replaced one or one never put in place, is closed on a thread of its own by
 /// whichever holder drops it last, because a close leaves the group and waits
 /// on the broker.
 struct ConsumerClient {
     /// Taken only by `drop`.
     consumer: Option<BaseConsumer<StatsContext>>,
+    group: String,
     /// Set while this is the transport's client, which closes where the
     /// transport drops.
     current: AtomicBool,
 }
 
 impl ConsumerClient {
-    fn new(consumer: BaseConsumer<StatsContext>) -> Self {
+    fn new(consumer: BaseConsumer<StatsContext>, group: String) -> Self {
         Self {
             consumer: Some(consumer),
+            group,
             current: AtomicBool::new(false),
         }
     }
@@ -532,25 +535,58 @@ impl Drop for ConsumerClient {
         let Some(consumer) = self.consumer.take() else {
             return;
         };
+        let group = std::mem::take(&mut self.group);
         if *self.current.get_mut() {
-            drop(consumer);
+            close_within(consumer, &group, CLOSE_WITHIN);
             return;
         }
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => drop(runtime.spawn_blocking(move || close_replaced(consumer))),
-            Err(_) => close_replaced(consumer),
-        }
+        // A runtime that is shutting down drops a blocking task unrun.
+        on_close_thread(move || close_replaced(consumer, &group));
+    }
+}
+
+/// How long a consumer has to leave its group as it closes. librdkafka gives the
+/// request 5 s.
+const CLOSE_WITHIN: Duration = Duration::from_secs(10);
+
+/// Close `consumer`, which leaves `group`, and wait for it up to `limit`: rdkafka's drop
+/// has none. Returns whether it closed in time. One that didn't closes when it can.
+fn close_within(consumer: BaseConsumer<StatsContext>, group: &str, limit: Duration) -> bool {
+    let (closed, close) = mpsc::channel();
+    on_close_thread(move || {
+        drop(consumer);
+        let _ = closed.send(());
+    });
+    if close.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
+        return true;
+    }
+    tracing::warn!(
+        group,
+        limit_ms = limit.as_millis(),
+        "kafka: the consumer hasn't left its group, and scalo goes on without it. The \
+         broker drops it at its session timeout"
+    );
+    false
+}
+
+/// Run `close` on a thread of its own. With none to be had, what it holds is dropped
+/// here.
+fn on_close_thread(close: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new().name("kafka-close".to_string());
+    if let Err(error) = thread.spawn(close) {
+        tracing::debug!(%error, "kafka: closed a consumer with no thread of its own");
     }
 }
 
 /// Close a consumer the transport no longer uses, logging how long it took.
-fn close_replaced(consumer: BaseConsumer<StatsContext>) {
+fn close_replaced(consumer: BaseConsumer<StatsContext>, group: &str) {
     let started = std::time::Instant::now();
-    drop(consumer);
-    tracing::debug!(
-        elapsed_ms = started.elapsed().as_millis(),
-        "kafka: closed a replaced consumer"
-    );
+    if close_within(consumer, group, CLOSE_WITHIN) {
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "kafka: closed a replaced consumer"
+        );
+    }
 }
 
 /// How long a rebuilt consumer must run without a fatal error for the next one
@@ -1347,9 +1383,10 @@ fn create_consumer(
         .queueing(metrics::QueueCap::of(client_config));
     #[cfg(feature = "metrics")]
     let context = context.in_group(client_config.get("group.id"));
+    let group = client_config.get("group.id").unwrap_or_default().to_owned();
     client_config
         .create_with_context(context)
-        .map(|consumer| Arc::new(ConsumerClient::new(consumer)))
+        .map(|consumer| Arc::new(ConsumerClient::new(consumer, group)))
         .map_err(|e| client_build_error("consumer", &e))
 }
 
@@ -2073,7 +2110,7 @@ impl KafkaTransport {
     /// The new client is built and subscribed on the blocking pool. A receive
     /// dropped while it builds leaves the old client in place, and the next
     /// receive builds again. A caller still using the old client keeps it
-    /// until it is done, and the last to let go closes it on the blocking pool.
+    /// until it is done, and the last to let go closes it on a thread of its own.
     async fn rebuild_consumer(
         &self,
         protocol: ConsumerProtocol,
@@ -5032,8 +5069,8 @@ mod tests {
 
     /// A rebuilt consumer takes the new protocol and the same subscription.
     /// A caller still holding the replaced client keeps it whole, as its only
-    /// owner, and its drop closes it on the blocking pool. Broker-free: port 1
-    /// on loopback refuses every connect.
+    /// owner, and its drop closes it on a thread of its own. Broker-free: port
+    /// 1 on loopback refuses every connect.
     #[tokio::test]
     async fn a_rebuilt_consumer_keeps_its_subscription() {
         let transport = KafkaTransport::new(&KafkaConfig {
@@ -5119,6 +5156,38 @@ mod tests {
 
         resubscribe_consumer(&consumer, &["next".to_string()]).expect("subscribe again");
         assert_eq!(subscribed(&consumer), vec!["next".to_string()]);
+    }
+
+    /// A broker that never answers the leave holds up a close for its limit alone.
+    #[test]
+    fn a_close_the_broker_never_answers_ends_at_its_limit() {
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("a mock cluster");
+        cluster.create_topic("events", 1, 1).expect("a topic");
+        for (is_stuck, limit) in [(false, CLOSE_WITHIN), (true, Duration::from_millis(300))] {
+            let config = KafkaConfig {
+                brokers: vec![cluster.bootstrap_servers()],
+                group: format!("scalo-closing-{is_stuck}"),
+                ..Default::default()
+            };
+            let config = consumer_client_config(&config, ConsumerProtocol::Classic).unwrap();
+            let client = create_consumer(&config, &Arc::default(), 0).expect("a consumer");
+            subscribe_consumer(&client, &["events".to_string()]).expect("subscribe");
+            let joined = std::time::Instant::now();
+            while client.assignment().expect("an assignment").count() == 0 {
+                assert!(joined.elapsed() < Duration::from_secs(60), "never joined");
+                let _ = client.poll(Duration::from_millis(50));
+            }
+            if is_stuck {
+                let never = Duration::from_secs(600);
+                cluster.broker_round_trip_time(1, never).expect("a delay");
+            }
+            let mut client = Arc::into_inner(client).expect("the one holder");
+            let consumer = client.consumer.take().expect("a consumer");
+            let started = std::time::Instant::now();
+            assert_eq!(close_within(consumer, "g", limit), !is_stuck);
+            // librdkafka gives the leave up after 5 s by itself.
+            assert!(started.elapsed() < Duration::from_secs(4), "{is_stuck}");
+        }
     }
 
     /// One fatal rebuild keeps readiness. A second with no record between
