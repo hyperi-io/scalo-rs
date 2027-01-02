@@ -2161,6 +2161,22 @@ mod tests {
         }
     }
 
+    /// The gRPC client starts a task as it is built, and the HTTP one doesn't.
+    #[cfg(all(feature = "transport-http", feature = "transport-grpc"))]
+    #[test]
+    fn a_sender_built_with_no_runtime_is_an_error_or_works() {
+        crate::tls::install_default_provider();
+        let section = serde_json::json!({"endpoint": "http://127.0.0.1:1"});
+        let http = serde_json::from_value(section.clone()).unwrap();
+        crate::transport::HttpTransport::builder(&http)
+            .start_sender()
+            .unwrap();
+        let grpc = serde_json::from_value(section).unwrap();
+        let error = crate::transport::GrpcTransport::builder(&grpc).start_sender();
+        let error = error.err().expect("an error").to_string();
+        assert!(error.contains("Tokio runtime"), "{error}");
+    }
+
     /// Every built-in sender says whether its `filters_out` has a `dlq` rule, by
     /// itself and as a route.
     #[cfg(feature = "transport-all")]

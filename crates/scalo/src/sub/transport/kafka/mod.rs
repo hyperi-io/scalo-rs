@@ -551,14 +551,18 @@ impl Drop for ConsumerClient {
 const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Close `consumer`, which leaves `group`, and wait for it up to `limit`: rdkafka's drop
-/// has none. Returns whether it closed in time. One that didn't closes when it can.
+/// has none. Returns whether it closed in time. One that didn't closes when it can, or
+/// never where no thread could be started.
 fn close_within(consumer: BaseConsumer<StatsContext>, group: &str, limit: Duration) -> bool {
     let (closed, close) = mpsc::channel();
     let has_thread = on_close_thread(move || {
         drop(consumer);
         let _ = closed.send(());
     });
-    if has_thread && close.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
+    if !has_thread {
+        return false;
+    }
+    if close.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
         return true;
     }
     tracing::warn!(

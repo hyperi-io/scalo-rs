@@ -627,7 +627,7 @@ pub struct HttpTransport {
 ///     .start()
 ///     .await?;
 /// ```
-#[must_use = "the transport starts only when `start` is awaited"]
+#[must_use = "`start` or `start_sender` builds the transport"]
 pub struct HttpTransportBuilder<'a> {
     config: &'a HttpTransportConfig,
     acknowledgements: AcknowledgementsConfig,
@@ -733,11 +733,8 @@ impl HttpTransportBuilder<'_> {
     ///
     /// As [`start`](Self::start), but for the listener's.
     pub fn start_sender(mut self) -> TransportResult<HttpTransport> {
-        if let Some(listen) = &self.config.listen {
-            tracing::warn!(
-                listen,
-                "HTTP sender: it opens no listener, so `listen` does nothing"
-            );
+        if self.config.listen.is_some() {
+            tracing::warn!("HTTP sender: it opens no listener, so `listen` does nothing");
         }
         let transport = self.sending()?;
         transport.opened(None);

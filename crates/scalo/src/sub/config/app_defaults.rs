@@ -51,7 +51,8 @@ where
             .extract()
             .or_else(|error| {
                 // A field `read` leaves out has the file's text, which can quote a number.
-                let merged = Figment::from(LayerValue::yaml(merged.into()));
+                // `dict_of` drops the tags of the figment the text came from.
+                let merged = Figment::from(LayerValue::yaml(dict_of(&merged)?.into()));
                 let retried = EnvText::default().extract(&merged, None);
                 retried.map_err(|_| error)
             })

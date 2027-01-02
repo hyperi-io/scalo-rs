@@ -464,7 +464,7 @@ fn build_grpc_client_tls(
 ///     .start()
 ///     .await?;
 /// ```
-#[must_use = "the transport starts only when `start` is awaited"]
+#[must_use = "`start` or `start_sender` builds the transport"]
 pub struct GrpcTransportBuilder<'a> {
     config: &'a GrpcConfig,
     acknowledgements: AcknowledgementsConfig,
@@ -583,18 +583,22 @@ impl GrpcTransportBuilder<'_> {
     }
 
     /// Build the client alone, whatever `listen` says. An app whose transports are all
-    /// built with this, or by [`AnySender`](super::super::AnySender), has no HTTP server in
+    /// built with this, or by [`AnySender`](super::AnySender), has no HTTP server in
     /// its binary for them.
     ///
     /// # Errors
     ///
-    /// As [`start`](Self::start), but for the listener's.
+    /// As [`start`](Self::start), but for the listener's, and when called outside a
+    /// Tokio runtime.
     pub fn start_sender(mut self) -> TransportResult<GrpcTransport> {
-        if let Some(listen) = &self.config.listen {
-            tracing::warn!(
-                listen,
-                "gRPC sender: it opens no listener, so `listen` does nothing"
-            );
+        // The lazy channel spawns its connection task on the current runtime.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(TransportError::Config(
+                "a gRPC sender is built inside a Tokio runtime".to_string(),
+            ));
+        }
+        if self.config.listen.is_some() {
+            tracing::warn!("gRPC sender: it opens no listener, so `listen` does nothing");
         }
         self.sending()
     }
@@ -3987,9 +3991,9 @@ mod tests {
         raw.route_batch(proto::Batch { records }).await.unwrap();
         let mut got = recv_n(&server, 5).await.records;
         let [second, first] = [got.pop(), got.pop()].map(|record| record.unwrap().payload);
-        // The message has the second record's tag and lengths between them. A copy doesn't.
-        let gap = second.as_ptr() as usize - first.as_ptr() as usize;
-        assert!((OWN_BELOW + 1..OWN_BELOW + 64).contains(&gap), "{gap}");
+        // The message has two tags of a byte and two lengths of two bytes between them.
+        let gap = (second.as_ptr() as usize).wrapping_sub(first.as_ptr() as usize);
+        assert_eq!(gap, OWN_BELOW + 6);
         assert_eq!(got[0].metadata.format, PayloadFormat::MsgPack);
         assert_eq!(got[1].metadata.format, PayloadFormat::Auto);
         let header = got[2].headers.remove(0).1;
