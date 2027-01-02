@@ -14,7 +14,9 @@ transport:
     type: http
     http:
       endpoint: "http://collector:8080/ingest"
-      # OR for receive:
+  input:
+    type: http
+    http:
       listen: "0.0.0.0:8080"
       recv_path: "/ingest"
       recv_buffer_size: 10000       # requests queued, each with all its records

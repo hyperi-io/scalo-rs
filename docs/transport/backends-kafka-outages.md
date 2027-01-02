@@ -43,7 +43,7 @@ A bad CA, a rejected client certificate or a wrong SASL password never fails a p
 
 ## Rebuilds and recovery
 
-- Rebuilds: librdkafka reads the CA bundle and certificate files only when it builds a client, so a fixed file reaches no client already built. A rebuild reuses the SASL password the transport was built with. While the refusal lasts, the transport replaces its producer 5 s after the refusal is seen, then on a doubling backoff up to 60 s. Each round also marks the consumer, and the next `recv` replaces it. A fixed setup is accepted within one round.
+- Rebuilds: librdkafka reads the CA bundle and certificate files only when it builds a client, so a fixed file reaches no client already built. Several CA files, or a CA file beside the native roots, are read once when the transport starts, so a change to one needs a restart. A rebuild reuses the SASL password the transport was built with. While the refusal lasts, the transport replaces the refused client 5 s after the refusal is seen, then on a doubling backoff up to 60 s. A refused consumer is replaced by the next `recv`. A fixed setup is accepted within one round.
 - Recovery: a refusal ends the first time a broker accepts the client (a broker `UP`, a delivered record or a received one).
 - After that, one of those codes opens a run, logged once as a `WARN`: a broker restarting, which any success ends. A run that lasts `auth_refusal_grace_secs` (default 120) with no success is a rotated CA bundle, certificate or password, and the client is refused again as above: one `ERROR` line, not ready, rebuilt on the same backoff, ready again once a rebuilt client is accepted. The grace trades a restart ridden out as ready against a ready pod delivering nothing after a rotation. Raise it for brokers that take longer to restart. Nothing is lost either way, since a refused client backpressures.
 
@@ -53,13 +53,13 @@ A bad CA, a rejected client certificate or a wrong SASL password never fails a p
 
 An idempotent producer, the default, stops for good when it loses count with the broker (`OutOfOrderSequenceNumber`) or the broker denies it idempotent writes. librdkafka drops its queue and fails every later send. The transport answers those records `Backpressured`, so the caller keeps them, and logs one `WARN` beside librdkafka's own `ERROR` lines.
 
-It isn't ready until the producer is rebuilt, about 5 s after the error, whether or not anything is sending. A producer that ends again within 5 minutes waits twice as long each time, up to 60 s. A record the broker stored before the error can arrive twice. `transport_producer_rebuilds_total{transport="kafka"}` counts the rebuilds. The Kafka [DLQ](../pipeline/dlq.md) backend rebuilds its producer at the next write or flush, at most every 5 s. Until then a `cascade` writes to the next backend, and `kafka_only` counts a `send` as lost and fails a `write_confirmed`. A standalone `KafkaProducer` isn't rebuilt.
+It isn't ready until the producer is rebuilt, about 5 s after the error, whether or not anything is sending. A producer that ends again within 5 minutes waits twice as long each time, up to 60 s. A record the broker stored before the error can arrive twice. `transport_producer_rebuilds_total{transport="kafka"}` counts the rebuilds. The Kafka [DLQ](../pipeline/dlq.md) backend rebuilds its producer at the next write, at most every 5 s. Until then a `cascade` writes to the next backend, and `kafka_only` counts a `send` as lost and fails a `write_confirmed`. A standalone `KafkaProducer` isn't rebuilt.
 
 ---
 
 ## Per-role state and early disconnects
 
-A transport keeps this state per client role, one for its producer and one for its consumer, across that role's rebuilds. A broker checks credentials per connection, so a consumer still fetching on a connection it opened before a rotation does not hold off the producer's refusal, nor the other way round. Readiness needs every role the transport has to be accepted and not refused, and a role whose client has statistics off is not waited on for first contact. Only the refused role is rebuilt.
+A transport keeps what it knows of a refusal or a fatal error per client role, one for its producer and one for its consumer, across that role's rebuilds. A broker checks credentials per connection, so a consumer still fetching on a connection it opened before a rotation does not hold off the producer's refusal, nor the other way round. Readiness needs every role the transport has to be accepted and not refused, and a role whose client has statistics off is not waited on for first contact. Only the refused role is rebuilt.
 
 A delivery, fetch, broker `UP` or refusal reported by a client the refusal watch has since replaced is ignored. A standalone `KafkaProducer` logs the refusal once and leaves its `send` unchanged.
 
