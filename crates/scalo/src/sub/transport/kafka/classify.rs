@@ -421,6 +421,10 @@ pub(crate) struct AuthState {
     latch: DegradedLatch,
     /// The last refusal, for the message a caller sees.
     reason: parking_lot::Mutex<Option<String>>,
+    /// librdkafka ended the client with a fatal error, and no new one is in place.
+    ended: AtomicBool,
+    /// The fatal error that ended it.
+    ended_by: parking_lot::Mutex<String>,
     /// Client rebuilds asked for while refused. A client built at an earlier
     /// generation holds the setup that was refused and is replaced.
     generation: AtomicU64,
@@ -553,10 +557,39 @@ impl AuthState {
         self.proven.load(Ordering::Relaxed)
     }
 
-    /// Whether the client is being refused: never accepted yet, or accepted
-    /// once and refused for longer than the grace since.
+    /// Whether the client can't be used: refused and never accepted yet, accepted
+    /// once and refused for longer than the grace since, or ended.
     pub(crate) fn is_refused(&self) -> bool {
-        self.refused.load(Ordering::Relaxed)
+        self.refused.load(Ordering::Relaxed) || self.is_ended()
+    }
+
+    /// Whether librdkafka ended the client and no new one is in place.
+    pub(crate) fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
+    /// Record that librdkafka ended the client built at `generation`, so it is
+    /// rebuilt. Ignored for a replaced client.
+    pub(crate) fn end(&self, error: &str, generation: u64) {
+        if self.is_replaced(generation) || self.is_ended() {
+            return;
+        }
+        error.clone_into(&mut self.ended_by.lock());
+        if !self.ended.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                error,
+                "kafka: a fatal error ended the producer. Sends backpressure and readiness \
+                 reports not-ready until it is rebuilt"
+            );
+            self.changed.notify_one();
+        }
+    }
+
+    /// Record that a new client is in place of the one that ended.
+    pub(crate) fn replaced(&self) {
+        if self.ended.swap(false, Ordering::Relaxed) {
+            tracing::info!("kafka: rebuilt the producer a fatal error ended");
+        }
     }
 
     /// Whether a success would end something open: no proof yet, a run of
@@ -604,13 +637,20 @@ impl AuthState {
         true
     }
 
-    /// The last refusal, while the client is refused.
+    /// Why the client can't be used, while it is refused or ended.
     pub(crate) fn refusal(&self) -> Option<String> {
-        if self.is_refused() {
-            self.reason.lock().clone()
-        } else {
-            None
+        if self.is_ended() {
+            let error = self.ended_by.lock();
+            return Some(format!("a fatal error ended the kafka producer ({error})"));
         }
+        if !self.is_refused() {
+            return None;
+        }
+        let reason = self.reason.lock();
+        let reason = reason.as_deref()?;
+        Some(format!(
+            "kafka refused this client's credentials or TLS setup ({reason})"
+        ))
     }
 
     /// The current rebuild generation.

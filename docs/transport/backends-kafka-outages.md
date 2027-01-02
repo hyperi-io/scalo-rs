@@ -13,7 +13,7 @@ For each call, what a broker outage does and what comes back as an error:
 - `recv`, broker unavailable: an empty batch, and the next poll waits a jittered backoff, 100 ms doubling to 2 s. A missing topic too, and while the consumer holds no partition readiness fails until one is assigned or a record arrives.
 - `recv`, returned as an error: an ACL failure, bad config or an unlisted code is `TransportError::Recv`, readiness untouched. A librdkafka fatal error rebuilds the consumer and returns an empty batch. A fenced static member returns `TransportError::Recv` and fails readiness.
 - `send` / `send_batch`, broker unavailable: `Backpressured` once the queue stays full 5 s or a record outlives `message.timeout.ms` (default 300 s). A missing destination topic too: one warning per run, `transport_send_missing_topic_total`, and readiness fails until a send to that topic is delivered. `KafkaTransport::is_destination_missing(topic)` says whether one topic is in that state, and `missing_destinations()` lists them all.
-- `send` / `send_batch`, returned as an error: an ACL error is `Fatal`. An oversize record is `FilteredDlq`. A record the broker refuses (`InvalidRecord`, `InvalidTimestamp`, `InvalidTopic`) is `Reject`, and a [`SinkStack`](../pipeline/sink-stack.md) resends the block record by record and dead-letters that one. Refused credentials or TLS setup is `Backpressured` and not ready, see below.
+- `send` / `send_batch`, returned as an error: an ACL error is `Fatal`. An oversize record is `FilteredDlq`. A record the broker refuses (`InvalidRecord`, `InvalidTimestamp`, `InvalidTopic`) is `Reject`, and a [`SinkStack`](../pipeline/sink-stack.md) resends the block record by record and dead-letters that one. Refused credentials or TLS setup is `Backpressured` and not ready, see below, and so is a producer that a fatal error ended.
 - `commit`, broker unavailable: retried with the same backoff for up to 60 s, never after `close()`.
 - `commit`, returned as an error: once that runs out, or when a newer group generation owns the partitions, `TransportError::Commit`, which the `BatchEngine` driver logs and carries on from.
 
@@ -46,6 +46,14 @@ A bad CA, a rejected client certificate or a wrong SASL password never fails a p
 - Rebuilds: librdkafka reads the CA bundle and certificate files only when it builds a client, so a fixed file reaches no client already built. A rebuild reuses the SASL password the transport was built with. While the refusal lasts, the transport replaces its producer 5 s after the refusal is seen, then on a doubling backoff up to 60 s. Each round also marks the consumer, and the next `recv` replaces it. A fixed setup is accepted within one round.
 - Recovery: a refusal ends the first time a broker accepts the client (a broker `UP`, a delivered record or a received one).
 - After that, one of those codes opens a run, logged once as a `WARN`: a broker restarting, which any success ends. A run that lasts `auth_refusal_grace_secs` (default 120) with no success is a rotated CA bundle, certificate or password, and the client is refused again as above: one `ERROR` line, not ready, rebuilt on the same backoff, ready again once a rebuilt client is accepted. The grace trades a restart ridden out as ready against a ready pod delivering nothing after a rotation. Raise it for brokers that take longer to restart. Nothing is lost either way, since a refused client backpressures.
+
+---
+
+## A producer that a fatal error ended
+
+An idempotent producer, the default, stops for good when it loses count with the broker (`OutOfOrderSequenceNumber`) or the broker denies it idempotent writes. librdkafka drops its queue and fails every later send. The transport answers those records `Backpressured`, so the caller keeps them, and logs one `WARN` with the error.
+
+It isn't ready until the producer is rebuilt, 5 s after the error is seen. A producer that ends again within 5 minutes waits twice as long each time, up to 60 s. A record the broker stored before the error can arrive twice. `transport_producer_rebuilds_total{transport="kafka"}` counts the rebuilds. The Kafka [DLQ](../pipeline/dlq.md) backend rebuilds its producer too, at most every 5 s: until then a `cascade` writes to the next backend and `kafka_only` answers that the entry isn't written. A standalone `KafkaProducer` isn't rebuilt.
 
 ---
 

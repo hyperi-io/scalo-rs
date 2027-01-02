@@ -44,6 +44,7 @@ A source or sink that goes away is waited out rather than ending the app, and th
 
 - `transport_recv_errors_total` (`transport`, `class`) counts receive failures. `class="transient"` were retried, `class="missing_topic"` waited for a subscribed topic to appear, `class="refused"` waited while a broker refused the client's credentials or TLS setup, and `class="permanent"` were returned.
 - `transport_auth_refused_total` (`transport`) counts refusals of the client's credentials or TLS setup, one per reconnect librdkafka reports while refused: before any broker accepted them, or after a run of failures outlasted `auth_refusal_grace_secs`.
+- `transport_producer_rebuilds_total` (`transport`) counts the rebuilds of a Kafka producer that a fatal error ended.
 - `transport_refusal_rebuilds_total` (`transport`) counts rounds in which a refused transport rebuilt its clients to read a fixed CA bundle, certificate or password.
 - `transport_send_missing_topic_total` (`transport`) counts sends that found the destination topic missing and returned `Backpressured`, so the caller retried them.
 - `transport_consumer_rebuilds_total` (`transport`, `protocol`) counts consumers replaced after librdkafka flagged them fatal or a broker refused them, by the group protocol the new client joins with.

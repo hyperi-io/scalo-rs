@@ -540,6 +540,13 @@ impl KafkaProducer {
             .purge(rdkafka::producer::PurgeConfig::default().queue().inflight());
     }
 
+    /// The fatal error that ended the client, after which it takes nothing more.
+    #[cfg(feature = "dlq-kafka")]
+    pub(crate) fn ended_by(&self) -> Option<String> {
+        let (code, detail) = self.producer.client().fatal_error()?;
+        Some(format!("{code:?}: {detail}"))
+    }
+
     /// librdkafka's out-queue length: messages waiting to be sent or
     /// acknowledged, plus delivery reports and client events (statistics,
     /// errors, logs) not yet served.
