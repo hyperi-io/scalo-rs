@@ -593,15 +593,10 @@ impl AuthState {
         self.changed.notify_one();
     }
 
-    /// Record that a new client is in place of the one that ended.
-    pub(crate) fn replaced(&self) {
-        let was_ended = {
-            let _marking = self.ended_by.lock();
-            self.ended.swap(false, Ordering::AcqRel)
-        };
-        if was_ended {
-            tracing::info!("kafka: rebuilt the producer a fatal error ended");
-        }
+    /// Record that a new client is in place. Returns whether the one before it had ended.
+    pub(crate) fn replaced(&self) -> bool {
+        let _marking = self.ended_by.lock();
+        self.ended.swap(false, Ordering::AcqRel)
     }
 
     /// Whether a success would end something open: no proof yet, a run of

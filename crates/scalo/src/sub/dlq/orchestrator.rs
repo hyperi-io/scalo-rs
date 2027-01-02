@@ -1089,7 +1089,7 @@ impl DlqDrain {
         let Some(first) = self.backends.first_mut() else {
             return (left, None);
         };
-        first.send_copies(held);
+        first.send_copies(held).await;
         if rest.is_empty() {
             return (0, None);
         }
@@ -1115,7 +1115,7 @@ impl DlqDrain {
             let left = over.len().saturating_sub(taken);
             sent.map_err(|e| no_whole_copy(left, &e))?;
             if refused.is_empty() {
-                first.send_copies(over);
+                first.send_copies(over).await;
                 return Ok(());
             }
             warn!(
@@ -1127,7 +1127,7 @@ impl DlqDrain {
                 if refused.contains(&entry[0]) {
                     first.send_batch(entry).await?;
                 } else {
-                    first.send_copies(entry);
+                    first.send_copies(entry).await;
                 }
             }
             return Ok(());
@@ -1150,8 +1150,8 @@ impl DlqDrain {
         match last_err {
             Some(e) if left > 0 => Err(no_whole_copy(left, &e)),
             _ => {
-                if let Some(first) = self.backends.first() {
-                    first.send_copies(over);
+                if let Some(first) = self.backends.first_mut() {
+                    first.send_copies(over).await;
                 }
                 Ok(())
             }
@@ -1249,11 +1249,11 @@ impl DlqDrain {
         let mut kept = 0;
         let mut errs: Vec<String> = Vec::new();
         for backend in self.backends.iter_mut().rev() {
-            if is_held && backend.send_copies(batch) {
+            if is_held && backend.send_copies(batch).await {
                 continue;
             }
             let (held, rest) = batch.split_at(kept);
-            let alone = if kept > 0 && backend.send_copies(held) {
+            let alone = if kept > 0 && backend.send_copies(held).await {
                 rest
             } else {
                 batch
