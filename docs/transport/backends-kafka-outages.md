@@ -51,9 +51,9 @@ A bad CA, a rejected client certificate or a wrong SASL password never fails a p
 
 ## A producer that a fatal error ended
 
-An idempotent producer, the default, stops for good when it loses count with the broker (`OutOfOrderSequenceNumber`) or the broker denies it idempotent writes. librdkafka drops its queue and fails every later send. The transport answers those records `Backpressured`, so the caller keeps them, and logs one `WARN` with the error.
+An idempotent producer, the default, stops for good when it loses count with the broker (`OutOfOrderSequenceNumber`) or the broker denies it idempotent writes. librdkafka drops its queue and fails every later send. The transport answers those records `Backpressured`, so the caller keeps them, and logs one `WARN` beside librdkafka's own `ERROR` lines.
 
-It isn't ready until the producer is rebuilt, 5 s after the error is seen. A producer that ends again within 5 minutes waits twice as long each time, up to 60 s. A record the broker stored before the error can arrive twice. `transport_producer_rebuilds_total{transport="kafka"}` counts the rebuilds. The Kafka [DLQ](../pipeline/dlq.md) backend rebuilds its producer too, at most every 5 s: until then a `cascade` writes to the next backend and `kafka_only` answers that the entry isn't written. A standalone `KafkaProducer` isn't rebuilt.
+It isn't ready until the producer is rebuilt, about 5 s after the error, whether or not anything is sending. A producer that ends again within 5 minutes waits twice as long each time, up to 60 s. A record the broker stored before the error can arrive twice. `transport_producer_rebuilds_total{transport="kafka"}` counts the rebuilds. The Kafka [DLQ](../pipeline/dlq.md) backend rebuilds its producer at the next write or flush, at most every 5 s. Until then a `cascade` writes to the next backend, and `kafka_only` counts a `send` as lost and fails a `write_confirmed`. A standalone `KafkaProducer` isn't rebuilt.
 
 ---
 

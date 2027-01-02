@@ -282,6 +282,8 @@ impl KafkaDlqInner {
     /// the payloads they hold never outgrow what the producer had queued.
     pub async fn send_batch(&mut self, batch: &[DlqEntry]) -> Result<(), DlqError> {
         self.reap(MAX_RESEND_BYTES);
+        // For a caller that never flushes.
+        self.renew_ended().await;
         let mut queued = 0;
         let result = batch.iter().try_for_each(|entry| {
             self.enqueue(entry, |producer, topic, payload| {
@@ -401,16 +403,20 @@ impl KafkaDlqInner {
         Ok(())
     }
 
-    /// Replace a producer a fatal error ended, at most once every [`RENEW_EVERY`]. Every
-    /// report it owed is in. Until then each write to it fails, as to a broker that
+    /// Replace a producer a fatal error ended once every report it owes is in, at most
+    /// once every [`RENEW_EVERY`]. Until then each write to it fails, as to a broker that
     /// takes nothing.
     async fn renew_ended(&mut self) {
         let Some(error) = self.producer.ended_by() else {
             return;
         };
-        if self.renewed.is_some_and(|at| at.elapsed() < RENEW_EVERY) {
+        if self.renewed.is_some_and(|at| at.elapsed() < RENEW_EVERY)
+            || !self.producer.drain_within(Duration::ZERO)
+        {
             return;
         }
+        // The entries it failed go with it.
+        self.reap(usize::MAX);
         self.renewed = Some(std::time::Instant::now());
         let config = self.kafka_config.clone();
         let built = tokio::task::spawn_blocking(move || {
@@ -561,11 +567,11 @@ mod tests {
         client_gate::assert_builds_under_production(backend_refusal);
     }
 
-    /// A fatal error ends the producer. The next backend gets the entry it held, and the
-    /// barrier that learns of it builds a new producer, which takes the next one. One
-    /// that ends again at once isn't rebuilt yet, so its writes fail.
+    /// A fatal error ends the producer. The next backend gets the entry it held, or it is
+    /// counted lost, and a new producer takes the next one, with a flush between them and
+    /// without. One that ends again at once isn't rebuilt yet, so its writes fail.
     #[tokio::test]
-    async fn a_producer_a_fatal_error_ended_is_rebuilt_by_the_barrier() {
+    async fn a_dlq_producer_a_fatal_error_ended_is_rebuilt() {
         use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
 
         let cluster = rdkafka::mocking::MockCluster::new(1).expect("a mock cluster");
@@ -581,25 +587,46 @@ mod tests {
             common_topic: Some("dead".into()),
             ..KafkaDlqConfig::default()
         };
-        for hands_on in [true, false] {
+        let ended = RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER;
+        for (hands_on, flushes) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("hands on {hands_on}, flushes {flushes}");
             let mut backend = KafkaDlqInner::new(&config, &dlq_config, "svc").expect("backend");
             if hands_on {
                 backend.hand_on_unacked();
             }
             let entry = [DlqEntry::new("svc", "bad", b"payload".to_vec())];
-            let lost = RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER;
-            for (step, is_ended) in [(0, false), (1, true), (2, false), (3, true)] {
-                let case = format!("hands on {hands_on}, step {step}");
-                if is_ended {
-                    cluster.request_errors(RDKafkaApiKey::Produce, &[lost]);
-                }
-                backend.send_batch(&entry).await.expect("queued");
-                let settled = backend.flush_durable().await;
-                assert_eq!(settled.is_ok(), hands_on || !is_ended, "{case}");
-                let returned = backend.take_returned().len();
-                assert_eq!(returned, usize::from(hands_on && is_ended), "{case}");
-                backend.take_durable_losses();
+            backend.send_batch(&entry).await.expect("queued");
+            backend.flush_durable().await.expect("acked");
+
+            cluster.request_errors(RDKafkaApiKey::Produce, &[ended]);
+            backend.send_batch(&entry).await.expect("queued");
+            if flushes {
+                assert_eq!(backend.flush_durable().await.is_ok(), hands_on, "{case}");
+            } else {
+                let producer = Arc::clone(&backend.producer);
+                let drained = move || producer.drain_within(Duration::from_secs(30));
+                assert!(tokio::task::spawn_blocking(drained).await.expect("joined"));
             }
+            backend.send_batch(&entry).await.expect("rebuilt");
+            let returned = backend.take_returned();
+            let returned: Vec<_> = returned.iter().flat_map(|(_, all)| all).collect();
+            assert_eq!(returned.len(), usize::from(hands_on), "{case}");
+            assert!(
+                returned.iter().all(|e| e.payload == entry[0].payload),
+                "{case}"
+            );
+            assert_eq!(
+                backend.take_durable_losses(),
+                u64::from(!hands_on),
+                "{case}"
+            );
+            backend.flush_durable().await.expect("the new producer's");
+
+            // The last rebuild stays recent however slow the host is.
+            backend.renewed = Some(std::time::Instant::now() + Duration::from_secs(3600));
+            cluster.request_errors(RDKafkaApiKey::Produce, &[ended]);
+            backend.send_batch(&entry).await.expect("queued");
+            assert_eq!(backend.flush_durable().await.is_ok(), hands_on, "{case}");
             backend.send_batch(&entry).await.expect_err("still ended");
         }
     }

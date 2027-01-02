@@ -40,7 +40,7 @@ sum by (transport) (rate(transport_sent_bytes_total[1m]))
 
 ## Kafka outages
 
-A source or sink that goes away is waited out rather than ending the app, and these series count what that cost. Kafka emits all six.
+A source or sink that goes away is waited out rather than ending the app, and these series count what that cost. Kafka emits them all.
 
 - `transport_recv_errors_total` (`transport`, `class`) counts receive failures. `class="transient"` were retried, `class="missing_topic"` waited for a subscribed topic to appear, `class="refused"` waited while a broker refused the client's credentials or TLS setup, and `class="permanent"` were returned.
 - `transport_auth_refused_total` (`transport`) counts refusals of the client's credentials or TLS setup, one per reconnect librdkafka reports while refused: before any broker accepted them, or after a run of failures outlasted `auth_refusal_grace_secs`.

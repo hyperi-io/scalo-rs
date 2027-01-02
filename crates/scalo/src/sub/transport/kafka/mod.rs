@@ -565,6 +565,10 @@ fn close_within(consumer: BaseConsumer<StatsContext>, group: &str, limit: Durati
     if close.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
         return true;
     }
+    // A log call that panics as this thread unwinds aborts the process.
+    if std::thread::panicking() {
+        return false;
+    }
     tracing::warn!(
         group,
         limit_ms = limit.as_millis(),
@@ -580,7 +584,9 @@ fn on_close_thread(close: impl FnOnce() + Send + 'static) -> bool {
     let close = ManuallyDrop::new(close);
     let thread = std::thread::Builder::new().name("kafka-close".to_string());
     let spawned = thread.spawn(move || ManuallyDrop::into_inner(close)());
-    if let Err(error) = &spawned {
+    if let Err(error) = &spawned
+        && !std::thread::panicking()
+    {
         tracing::warn!(%error, "kafka: no thread to close a consumer on, so it stays open");
     }
     spawned.is_ok()
@@ -610,6 +616,17 @@ struct ProducerEntry {
     generation: u64,
 }
 
+impl ProducerEntry {
+    /// Whether librdkafka has ended this client, which `auth` is told.
+    fn has_ended(&self, auth: &classify::AuthState) -> bool {
+        let Some((code, detail)) = self.client.client().fatal_error() else {
+            return false;
+        };
+        auth.end(&format!("{code:?}: {detail}"), self.generation);
+        true
+    }
+}
+
 /// The transport's producer, shared with its refusal watch.
 type ProducerSlot = Arc<parking_lot::RwLock<ProducerEntry>>;
 
@@ -636,9 +653,14 @@ async fn refusal_watch(
     grace: Duration,
     stop: tokio_util::sync::CancellationToken,
 ) {
-    let mut rounds = 0_u32;
+    // Since the last quiet time. A refusal that clears before its rebuild adds none.
+    let mut rebuilds = 0_u32;
     let mut rebuilt: Option<tokio::time::Instant> = None;
     loop {
+        // Asked here too, for an error no send was waiting on.
+        if let Some((slot, _)) = &producer {
+            slot.read().has_ended(&auth);
+        }
         if !auth.is_refused() {
             let open_for = auth
                 .run_started_ms()
@@ -655,28 +677,25 @@ async fn refusal_watch(
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
+                () = auth.changed.notified() => {}
                 () = tokio::time::sleep(left) => {}
             }
             auth.refuse_if_overdue(grace, classify::monotonic_ms());
             continue;
         }
         if rebuilt.is_some_and(|at| at.elapsed() >= REBUILD_QUIET) {
-            rounds = 0;
+            rebuilds = 0;
         }
-        rounds = rounds.saturating_add(1);
         tokio::select! {
             biased;
             () = stop.cancelled() => return,
-            () = tokio::time::sleep(REFUSAL_REBUILD.delay(rounds)) => {}
+            () = tokio::time::sleep(REFUSAL_REBUILD.delay(rebuilds.saturating_add(1))) => {}
         }
         if !auth.is_refused() {
             continue;
         }
         #[cfg(feature = "metrics")]
-        if auth.is_ended() {
-            ::metrics::counter!("transport_producer_rebuilds_total", "transport" => "kafka")
-                .increment(1);
-        } else {
+        if !auth.is_ended() {
             ::metrics::counter!("transport_refusal_rebuilds_total", "transport" => "kafka")
                 .increment(1);
         }
@@ -685,6 +704,7 @@ async fn refusal_watch(
             rebuild_producer(slot, config, &auth, generation).await;
         }
         rebuilt = Some(tokio::time::Instant::now());
+        rebuilds = rebuilds.saturating_add(1);
         tracing::debug!(
             generation,
             role = if producer.is_some() {
@@ -716,6 +736,11 @@ async fn rebuild_producer(
         Ok(Ok(client)) => {
             let fresh = ProducerEntry { client, generation };
             let old = std::mem::replace(&mut *slot.write(), fresh);
+            #[cfg(feature = "metrics")]
+            if auth.is_ended() {
+                ::metrics::counter!("transport_producer_rebuilds_total", "transport" => "kafka")
+                    .increment(1);
+            }
             auth.replaced();
             // Dropping a producer joins its poll thread.
             drop(tokio::task::spawn_blocking(move || drop(old)));
@@ -2037,11 +2062,9 @@ impl KafkaTransport {
     fn settle(&self, result: SendResult, sent_on: &ProducerEntry) -> SendResult {
         let result = self.settle_on_replaced(result, sent_on.generation);
         if matches!(result, SendResult::Fatal(_))
-            && let Some((code, detail)) = sent_on.client.client().fatal_error()
             && let Some(role) = &self.auth.producer
+            && sent_on.has_ended(&role.auth)
         {
-            role.auth
-                .end(&format!("{code:?}: {detail}"), sent_on.generation);
             return SendResult::Backpressured;
         }
         result
@@ -6794,6 +6817,7 @@ mod tests {
         let config = KafkaConfig {
             brokers: vec![cluster.bootstrap_servers()],
             group: String::new(),
+            allow_insecure_transport: true,
             ..Default::default()
         };
         let transport = KafkaTransport::sender(&config).await.expect("a sender");
@@ -6807,22 +6831,92 @@ mod tests {
         // The broker has lost count of this producer's batches.
         let lost = RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER;
         cluster.request_errors(RDKafkaApiKey::Produce, &[lost]);
-        for sent in transport.send_batch_each(&records).await {
-            assert!(sent.is_backpressured(), "{sent:?}");
-        }
+        let sent = transport.send_batch_each(&records).await;
+        assert_eq!(sent.len(), records.len());
+        assert!(sent.iter().all(SendResult::is_backpressured), "{sent:?}");
         let alone = transport.send("events", records[0].payload.clone()).await;
         assert!(alone.is_backpressured(), "{alone:?}");
         assert!(!transport.is_healthy());
         let health = transport.healthcheck().await.unwrap_err().to_string();
         assert!(health.contains("OutOfOrderSequenceNumber"), "{health}");
 
-        let ended = std::time::Instant::now();
-        while !transport.is_healthy() {
-            assert!(ended.elapsed() < Duration::from_secs(20), "not rebuilt");
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        until("rebuilt", || transport.is_healthy()).await;
         assert!(transport.send_batch(&records).await.is_ok());
         assert_eq!(transport.auth.producer_auth().generation(), 1);
+    }
+
+    /// Wait up to a minute for `holds`.
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !holds() {
+            assert!(started.elapsed() < Duration::from_secs(60), "never {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A broker that denies idempotent writes ends a producer nothing has sent on, and
+    /// it is rebuilt all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_producer_a_fatal_error_ended_is_rebuilt() {
+        use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("a mock cluster");
+        cluster.create_topic("events", 1, 1).expect("a topic");
+        let denied = RDKafkaRespErr::RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED;
+        cluster.request_errors(RDKafkaApiKey::InitProducerId, &[denied]);
+        let config = KafkaConfig {
+            brokers: vec![cluster.bootstrap_servers()],
+            group: String::new(),
+            allow_insecure_transport: true,
+            ..Default::default()
+        };
+        let transport = KafkaTransport::sender(&config).await.expect("a sender");
+        let auth = transport.auth.producer_auth();
+        until("ended", || auth.is_ended()).await;
+        assert!(!transport.is_healthy());
+        until("rebuilt", || !auth.is_ended()).await;
+        let sent = transport
+            .send("events", bytes::Bytes::from_static(b"{}"))
+            .await;
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+
+    /// The first rebuild after quiet is about 5 s away, whatever wait was under way and
+    /// however many refusals cleared on their own. The next one waits longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuild_waits_on_no_earlier_failure() {
+        let auth = Arc::new(classify::AuthState::default());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let grace = Duration::from_secs(120);
+        let watch = tokio::spawn(refusal_watch(Arc::clone(&auth), None, grace, stop.clone()));
+        let rebuild = async |generation: u64| {
+            let started = tokio::time::Instant::now();
+            auth.end("lost count", auth.generation());
+            while auth.generation() < generation {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            auth.replaced();
+            started.elapsed().as_secs_f64()
+        };
+        // A run of failures opens a wait of the grace, and a success ends the run.
+        auth.mark_proven();
+        auth.on_error(&KafkaError::Global(RDKafkaErrorCode::SSL), "broker restart");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        auth.mark_proven();
+        let first = rebuild(1).await;
+        assert!(first < 7.0, "{first}");
+
+        tokio::time::sleep(REBUILD_QUIET).await;
+        for _ in 0..3 {
+            auth.end("lost count", auth.generation());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            auth.replaced();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        let waits = [rebuild(2).await, rebuild(3).await];
+        assert!(waits[0] < 7.0 && waits[1] > 7.5, "{waits:?}");
+        stop.cancel();
+        watch.await.expect("the watch ends");
     }
 
     /// A missing destination backpressures and fails readiness while nothing

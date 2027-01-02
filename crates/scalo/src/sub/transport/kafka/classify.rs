@@ -431,8 +431,8 @@ pub(crate) struct AuthState {
     /// When the current run of failures after proof began, on
     /// [`monotonic_ms`], or 0 with no run open. Any success ends the run.
     run_started_ms: AtomicU64,
-    /// Woken by a refusal or a run opening, so the refusal watch sleeps
-    /// otherwise.
+    /// Woken by a refusal, a run opening or any other client error, so the refusal
+    /// watch sleeps otherwise.
     pub(crate) changed: tokio::sync::Notify,
 }
 
@@ -458,7 +458,12 @@ impl AuthState {
         if self.is_replaced(generation) {
             return err.rdkafka_error_code().is_some_and(is_auth_failure);
         }
-        self.on_error(err, detail)
+        let is_auth = self.on_error(err, detail);
+        if !is_auth {
+            // A fatal error comes with the broker's own code, so the watch asks the client.
+            self.changed.notify_one();
+        }
+        is_auth
     }
 
     /// [`mark_proven`](Self::mark_proven) by a client built at `generation`,
@@ -565,29 +570,36 @@ impl AuthState {
 
     /// Whether librdkafka ended the client and no new one is in place.
     pub(crate) fn is_ended(&self) -> bool {
-        self.ended.load(Ordering::Relaxed)
+        self.ended.load(Ordering::Acquire)
     }
 
     /// Record that librdkafka ended the client built at `generation`, so it is
     /// rebuilt. Ignored for a replaced client.
     pub(crate) fn end(&self, error: &str, generation: u64) {
-        if self.is_replaced(generation) || self.is_ended() {
-            return;
+        {
+            // Held over the check, so a late call can't mark the client after it.
+            let mut ended_by = self.ended_by.lock();
+            if self.is_replaced(generation) || self.is_ended() {
+                return;
+            }
+            error.clone_into(&mut ended_by);
+            self.ended.store(true, Ordering::Release);
         }
-        error.clone_into(&mut self.ended_by.lock());
-        if !self.ended.swap(true, Ordering::Relaxed) {
-            tracing::warn!(
-                error,
-                "kafka: a fatal error ended the producer. Sends backpressure and readiness \
-                 reports not-ready until it is rebuilt"
-            );
-            self.changed.notify_one();
-        }
+        tracing::warn!(
+            error,
+            "kafka: a fatal error ended the producer. Sends backpressure and readiness \
+             reports not-ready until it is rebuilt"
+        );
+        self.changed.notify_one();
     }
 
     /// Record that a new client is in place of the one that ended.
     pub(crate) fn replaced(&self) {
-        if self.ended.swap(false, Ordering::Relaxed) {
+        let was_ended = {
+            let _marking = self.ended_by.lock();
+            self.ended.swap(false, Ordering::AcqRel)
+        };
+        if was_ended {
             tracing::info!("kafka: rebuilt the producer a fatal error ended");
         }
     }
