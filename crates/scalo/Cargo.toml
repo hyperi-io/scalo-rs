@@ -272,11 +272,11 @@ full = ["compression", "compression-snappy", "config", "config-reload", "lifecyc
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 
-thiserror = ">=2.0.21, <3"
+thiserror = ">=2.0.24, <3"
 
 dirs = { version = ">=7.0.0, <8", optional = true }
 
-uuid = { version = ">=1.29.3, <2", features = ["v4", "v5"], optional = true }
+uuid = { version = ">=1.30.0, <2", features = ["v4", "v5"], optional = true }
 
 # figment's `yaml` feature is off: it parses through unsafe-libyaml, so YAML reaches the cascade through src/sub/config/yaml_file.rs.
 figment = { version = ">=0.10.19, <0.11", features = ["toml", "json", "env"], optional = true }
@@ -413,11 +413,11 @@ memchr = { version = ">=2.8.4, <3", optional = true }
 
 # The engine behind `strmatch` and `parse`. Its `tracing` and `metrics` follow scalo's `logger` and `metrics`.
 # Never below 0.5.12: a long quoted field of credentials takes earlier scrubs seconds to mask.
-grippo = { version = ">=0.5.12, <0.6", default-features = false, features = ["framing"] }
+grippo = { version = ">=0.5.13, <0.6", default-features = false, features = ["framing"] }
 
 parking_lot = { workspace = true, optional = true }
 # The MMDB format and search tree for `geoip`. The mapping is made in scalo, so no `mmap` feature.
-maxminddb = { version = ">=0.33.0, <0.34", optional = true }
+maxminddb = { version = ">=0.34.1, <0.35", optional = true }
 memmap2 = { version = ">=0.9.12, <0.10", optional = true }
 lru = { version = ">=0.19.2, <0.20", optional = true }
 # The per-process key for `logger.hash_redaction` when LOG_SCRUB_HASH_KEY is unset.
@@ -459,7 +459,7 @@ wasmtime-wasi = { version = ">=48.0.12, <49", default-features = false, features
 # No `rustls` or `tuf`, so verification never reaches the network. aws-lc-rs is rustls's provider here too.
 sigstore-verify = { version = "=0.18.0", default-features = false, features = ["aws-lc-rs"], optional = true }
 # The OCI client behind `wasm-oci`. Its `rustls-tls` is reqwest's aws-lc-rs provider, the one `http` takes, so no ring arrives.
-oci-client = { version = ">=0.18.0, <0.19", default-features = false, features = ["rustls-tls"], optional = true }
+oci-client = { version = ">=0.20.0, <0.21", default-features = false, features = ["rustls-tls"], optional = true }
 # WAT to .wasm for test guests.
 wat = { version = ">=1.264.0, <2", optional = true }
 
@@ -525,7 +525,7 @@ reqwest = { version = ">=0.13.5, <0.14", default-features = false, features = ["
 # Same declaration as the optional `http-server` dependency, for the reason above.
 axum = ">=0.8.9, <0.9"
 # Local refs only, so no HTTP resolver.
-jsonschema = { version = ">=0.66.1, <0.67", default-features = false }
+jsonschema = { version = ">=0.67.0, <0.68", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { workspace = true, features = ["fs", "thread", "time"] }
