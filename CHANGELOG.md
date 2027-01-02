@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.6](https://github.com/hyperi-io/scalo-rs/compare/v2.15.5...v2.15.6) (2027-01-02)
+
+### Bug Fixes
+
+* count a record service's messages in its memory budget ([c1545d7](https://github.com/hyperi-io/scalo-rs/commit/c1545d745fdc01bfc9da772535af536b99cbf89d))
+
 ## [2.15.5](https://github.com/hyperi-io/scalo-rs/compare/v2.15.4...v2.15.5) (2026-12-31)
 
 ### Bug Fixes
