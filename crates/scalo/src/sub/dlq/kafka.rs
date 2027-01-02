@@ -406,15 +406,16 @@ impl KafkaDlqInner {
     /// once every [`RENEW_EVERY`]. Until then each write to it fails, as to a broker that
     /// takes nothing.
     async fn renew_ended(&mut self) {
+        if self.renewed.is_some_and(|at| at.elapsed() < RENEW_EVERY) {
+            return;
+        }
         let Some(error) = self.producer.ended_by() else {
             return;
         };
-        if self.renewed.is_some_and(|at| at.elapsed() < RENEW_EVERY)
-            || !self.producer.drain_within(Duration::ZERO)
-        {
+        if !self.producer.drain_within(Duration::ZERO) {
             return;
         }
-        // The entries it failed go with it, and the rest it acked.
+        // Takes what it failed. It acked the rest, so nothing is owed.
         self.reap(MAX_RESEND_BYTES);
         self.sole_custody = 0;
         self.renewed = Some(std::time::Instant::now());
@@ -437,11 +438,11 @@ impl KafkaDlqInner {
     /// Send each of `shared` again in a batch of its own, so the broker's answer
     /// is about that entry alone. One that isn't answered in time stays lost.
     async fn resend_alone(&mut self, shared: Vec<UndeliveredMessage>) -> Result<(), DlqError> {
-        let built = self.lone_producer.take().filter(|p| p.ended_by().is_none());
+        let built = self.lone_producer.take();
         let config = self.kafka_config.clone();
         let ack_wait = self.ack_wait;
         let sent = tokio::task::spawn_blocking(move || {
-            let producer = match built {
+            let producer = match built.filter(|p| p.ended_by().is_none()) {
                 Some(producer) => producer,
                 None => Arc::new(KafkaProducer::keeping_undelivered(
                     &(*config).with_override("batch.num.messages", "1"),
@@ -567,8 +568,8 @@ mod tests {
         client_gate::assert_builds_under_production(backend_refusal);
     }
 
-    /// A fatal error ends the producer. The next backend gets the entry it held, or it is
-    /// counted lost, and a new producer takes the next one, with a flush between them and
+    /// A fatal error ends the producer. The entry it held is handed back, or counted lost,
+    /// and a new producer takes the next one, with a flush between them and
     /// without, and so does a copy. What the old one acked isn't left owed. One that ends
     /// again at once isn't rebuilt yet, so its writes fail.
     #[tokio::test]
@@ -624,6 +625,7 @@ mod tests {
             if copies {
                 backend.send_copies(&entry).await;
                 assert!(backend.producer.ended_by().is_none(), "{case}");
+                assert_eq!(backend.producer.metrics().messages_sent, 1, "{case}");
             }
             backend.send_batch(&entry).await.expect("rebuilt");
             assert_eq!(backend.unsettled(), 1, "{case}");

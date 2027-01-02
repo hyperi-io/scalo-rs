@@ -399,7 +399,8 @@ impl DegradedLatch {
 }
 
 /// Whether a client's credentials and TLS setup are being refused, kept from
-/// librdkafka's error callback so the send path and readiness can say why.
+/// librdkafka's error callback, and whether a fatal error ended it, so the send path and
+/// readiness can say why.
 ///
 /// Before a broker first accepts the client, any authentication or TLS failure
 /// is a refusal. After that one is most likely a broker restarting, which
@@ -425,13 +426,13 @@ pub(crate) struct AuthState {
     ended: AtomicBool,
     /// The fatal error that ended it.
     ended_by: parking_lot::Mutex<String>,
-    /// Client rebuilds asked for while refused. A client built at an earlier
-    /// generation holds the setup that was refused and is replaced.
+    /// The generation of the producer in place, or the one asked of the next consumer. A
+    /// client of an earlier one is replaced, or about to be.
     generation: AtomicU64,
     /// When the current run of failures after proof began, on
     /// [`monotonic_ms`], or 0 with no run open. Any success ends the run.
     run_started_ms: AtomicU64,
-    /// Woken by a refusal, a run opening or any other client error, so the refusal
+    /// Woken by a refusal, a run opening, a fatal error or any other, so the refusal
     /// watch sleeps otherwise.
     pub(crate) changed: tokio::sync::Notify,
 }
@@ -474,7 +475,7 @@ impl AuthState {
         }
     }
 
-    /// Whether a client built at `generation` has been asked to be rebuilt.
+    /// Whether a client built at `generation` is replaced, or about to be.
     fn is_replaced(&self, generation: u64) -> bool {
         generation < self.generation.load(Ordering::Acquire)
     }

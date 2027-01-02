@@ -366,8 +366,8 @@ pub struct KafkaTransport {
     rebuild_latch: classify::DegradedLatch,
     /// Latches the fenced-member error to one line.
     fenced_latch: classify::DegradedLatch,
-    /// `None` on a transport that only receives. Replaced whole while a broker
-    /// refuses the client, so a send works on a clone of the current one.
+    /// `None` on a transport that only receives. Replaced whole while a broker refuses the
+    /// client or after a fatal error, so a send works on a clone of the current one.
     producer: Option<ProducerSlot>,
     /// Stops the refusal watch when the transport drops.
     _refusal_watch: tokio_util::sync::DropGuard,
@@ -386,8 +386,8 @@ pub struct KafkaTransport {
     /// between clear it. A record sets it again, except after `close()`, and
     /// so does a rebuilt client that runs [`REBUILD_QUIET`] with no fatal error.
     healthy: Arc<AtomicBool>,
-    /// Whether a broker refuses each client role's credentials or TLS setup,
-    /// kept per role across its rebuilds. Any role refused fails readiness. A
+    /// Whether a broker refuses each client role's credentials or TLS setup, or a fatal
+    /// error ended the producer, kept per role across its rebuilds. Any role refused fails readiness. A
     /// refused producer keeps every undelivered send `Backpressured`, and each
     /// role's refusal watch rebuilds that role only.
     auth: Roles,
@@ -603,7 +603,7 @@ fn close_replaced(consumer: BaseConsumer<StatsContext>, group: &str) {
     }
 }
 
-/// How long a rebuilt consumer must run without a fatal error for the next one
+/// How long a rebuilt client must run without a fatal error for the next one
 /// to start a new run, which keeps readiness and waits no backoff. Longer than
 /// librdkafka's 45 s default session timeout, so a client that fails at its
 /// first still counts as a repeat.
@@ -695,14 +695,24 @@ async fn refusal_watch(
         if last_ending.is_some_and(|at| at.elapsed() >= REBUILD_QUIET) {
             endings = 0;
         }
-        let earlier = if auth.is_ended() { endings } else { refusals };
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            () = tokio::time::sleep(REFUSAL_REBUILD.delay(earlier.saturating_add(1))) => {}
-        }
-        ask_producer();
-        if !auth.is_refused() {
+        let had_ended = auth.is_ended();
+        let earlier = if had_ended { endings } else { refusals };
+        let wait = tokio::time::sleep(REFUSAL_REBUILD.delay(earlier.saturating_add(1)));
+        tokio::pin!(wait);
+        // A refusal that clears, or a fatal error during one, starts its own wait.
+        let is_due = loop {
+            let has_waited = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = &mut wait => true,
+                () = auth.changed.notified() => false,
+            };
+            ask_producer();
+            if has_waited || !auth.is_refused() || auth.is_ended() != had_ended {
+                break has_waited && auth.is_refused();
+            }
+        };
+        if !is_due {
             continue;
         }
         if auth.is_ended() {
@@ -6533,14 +6543,8 @@ mod tests {
             );
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        // The generation advances before the rebuilt producer is swapped in.
-        let swapped = || {
-            transport.current_producer().expect("a producer").generation
-                == transport.auth.producer_auth().generation()
-        };
         while transport.auth.producer_auth().generation() == 0
             || transport.auth.consumer_auth().generation() == 0
-            || !swapped()
         {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -6600,12 +6604,7 @@ mod tests {
         );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        // The generation advances before the rebuilt producer is swapped in.
-        let swapped = || {
-            transport.current_producer().expect("a producer").generation
-                == transport.auth.producer_auth().generation()
-        };
-        while roles().iter().any(|role| role.generation() == 0) || !swapped() {
+        while roles().iter().any(|role| role.generation() == 0) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "no rebuild after the grace and one backoff"
@@ -6699,13 +6698,7 @@ mod tests {
 
             refused_ctx_error();
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            // The generation advances before the rebuilt producer is swapped in.
-            let swapped = || {
-                refused_role != "producer"
-                    || transport.current_producer().expect("a producer").generation
-                        == refused.generation()
-            };
-            while refused.generation() == 0 || !swapped() {
+            while refused.generation() == 0 {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "{refused_role}: not rebuilt while the other role kept succeeding"
@@ -6836,6 +6829,7 @@ mod tests {
         let mut broken = transport_producer_config(&transport.config).unwrap();
         broken.set("linger.ms", "never");
         rebuild_producer(slot, &broken, auth).await;
+        assert_eq!((auth.generation(), slot.read().generation), (0, 0));
         auth.mark_proven();
         assert!(!auth.is_refused());
 
@@ -6939,33 +6933,50 @@ mod tests {
         assert!(sent.is_ok(), "{sent:?}");
     }
 
-    /// The rebuilds that one refusal took don't lengthen the wait of the next.
+    /// Four rounds of a refusal leave a wait of about a minute under way. Another refusal
+    /// after a success is rebuilt about 5 s later, and so is a fatal error during the
+    /// first, whose next one waits longer.
     #[tokio::test(start_paused = true)]
-    async fn a_second_refusal_waits_no_longer_than_the_first() {
-        let auth = Arc::new(classify::AuthState::default());
-        let stop = tokio_util::sync::CancellationToken::new();
-        let watch = refusal_watch(Arc::clone(&auth), None, Duration::ZERO, stop.clone());
-        let watch = tokio::spawn(watch);
-        let refused_until = async |generation: u64| {
-            let started = tokio::time::Instant::now();
-            auth.on_error(&KafkaError::Global(RDKafkaErrorCode::SSL), "rotated");
-            while auth.generation() < generation {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+    async fn a_refusals_wait_holds_up_nothing_after_it() {
+        for is_fatal in [false, true] {
+            let auth = Arc::new(classify::AuthState::default());
+            let stop = tokio_util::sync::CancellationToken::new();
+            let watch = refusal_watch(Arc::clone(&auth), None, Duration::ZERO, stop.clone());
+            let watch = tokio::spawn(watch);
+            let rebuilt_at = async |generation: u64| {
+                let started = tokio::time::Instant::now();
+                while auth.generation() < generation {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                started.elapsed().as_secs_f64()
+            };
+            let refuse = || auth.on_error(&KafkaError::Global(RDKafkaErrorCode::SSL), "rotated");
+            refuse();
+            let four_rounds = rebuilt_at(4).await;
+            assert!(four_rounds > 50.0, "{four_rounds}");
+
+            if is_fatal {
+                auth.end("lost count", auth.generation());
+            } else {
+                auth.mark_proven();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                refuse();
             }
-            started.elapsed().as_secs_f64()
-        };
-        let four_rounds = refused_until(4).await;
-        assert!(four_rounds > 50.0, "{four_rounds}");
-        auth.mark_proven();
-        tokio::time::sleep(Duration::from_secs(70)).await;
-        let second = refused_until(5).await;
-        assert!(second < 7.0, "{second}");
-        stop.cancel();
-        watch.await.expect("the watch ends");
+            let next = rebuilt_at(5).await;
+            assert!(next < 7.0, "fatal {is_fatal}: {next}");
+            if is_fatal {
+                auth.replaced();
+                auth.end("lost count", auth.generation());
+                let again = rebuilt_at(6).await;
+                assert!(again > 7.5, "{again}");
+            }
+            stop.cancel();
+            watch.await.expect("the watch ends");
+        }
     }
 
     /// The first rebuild after quiet is about 5 s away, whatever wait was under way and
-    /// however many refusals cleared on their own. The next one waits longer.
+    /// however many fatal errors came with no rebuild. The next one waits longer.
     #[tokio::test(start_paused = true)]
     async fn a_rebuild_waits_on_no_earlier_failure() {
         let auth = Arc::new(classify::AuthState::default());
@@ -6992,7 +7003,9 @@ mod tests {
             auth.replaced();
             tokio::time::sleep(Duration::from_secs(20)).await;
         }
-        let waits = [rebuild(1).await, rebuild(2).await];
+        let first = rebuild(1).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let waits = [first, rebuild(2).await];
         assert!(waits[0] < 7.0 && waits[1] > 7.5, "{waits:?}");
         tokio::time::sleep(REBUILD_QUIET).await;
         let after_quiet = rebuild(3).await;

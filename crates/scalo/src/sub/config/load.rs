@@ -1389,7 +1389,7 @@ mod tests {
             }
         });
 
-        // Each is its type's default, so the read config leaves it out.
+        // The first two are their type's default, so the read config leaves them out.
         let (_dir, path) = file("is_on: \"false\"\nport: \"0\"\nzone: \"0\"\n");
         let named: Own = load_typed(Some(&path), "OWNTEST").unwrap();
         let options = ConfigOptions {
