@@ -51,6 +51,7 @@ counter transport_message_too_large_total transport="kafka"
 counter transport_message_too_large_total transport="signed-files"
 counter transport_message_too_large_total transport="syslog"
 counter transport_message_too_large_total transport="udp"
+counter transport_producer_rebuilds_total transport="kafka"
 counter transport_proxy_refused_total transport=<transport>
 counter transport_received_bytes_total transport="file"
 counter transport_received_bytes_total transport="grpc"

@@ -105,10 +105,11 @@ use rdkafka::error::{KafkaError, RDKafkaErrorCode};
 use rdkafka::message::Message as KafkaMessage;
 use rdkafka::message::{BorrowedMessage, OwnedHeaders};
 use rdkafka::producer::future_producer::OwnedDeliveryResult;
-use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord};
+use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord, Producer as _};
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use rdkafka::util::Timeout;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -365,8 +366,8 @@ pub struct KafkaTransport {
     rebuild_latch: classify::DegradedLatch,
     /// Latches the fenced-member error to one line.
     fenced_latch: classify::DegradedLatch,
-    /// `None` on a transport that only receives. Replaced whole while a broker
-    /// refuses the client, so a send works on a clone of the current one.
+    /// `None` on a transport that only receives. Replaced whole while a broker refuses the
+    /// client or after a fatal error, so a send works on a clone of the current one.
     producer: Option<ProducerSlot>,
     /// Stops the refusal watch when the transport drops.
     _refusal_watch: tokio_util::sync::DropGuard,
@@ -385,8 +386,8 @@ pub struct KafkaTransport {
     /// between clear it. A record sets it again, except after `close()`, and
     /// so does a rebuilt client that runs [`REBUILD_QUIET`] with no fatal error.
     healthy: Arc<AtomicBool>,
-    /// Whether a broker refuses each client role's credentials or TLS setup,
-    /// kept per role across its rebuilds. Any role refused fails readiness. A
+    /// Whether a broker refuses each client role's credentials or TLS setup, or a fatal
+    /// error ended the producer, kept per role across its rebuilds. Any role refused fails readiness. A
     /// refused producer keeps every undelivered send `Backpressured`, and each
     /// role's refusal watch rebuilds that role only.
     auth: Roles,
@@ -550,15 +551,23 @@ impl Drop for ConsumerClient {
 const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 
 /// Close `consumer`, which leaves `group`, and wait for it up to `limit`: rdkafka's drop
-/// has none. Returns whether it closed in time. One that didn't closes when it can.
+/// has none. Returns whether it closed in time. One that didn't closes when it can, or
+/// never where no thread could be started.
 fn close_within(consumer: BaseConsumer<StatsContext>, group: &str, limit: Duration) -> bool {
     let (closed, close) = mpsc::channel();
-    on_close_thread(move || {
+    let has_thread = on_close_thread(move || {
         drop(consumer);
         let _ = closed.send(());
     });
+    if !has_thread {
+        return false;
+    }
     if close.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
         return true;
+    }
+    // A log call that panics as this thread unwinds aborts the process.
+    if std::thread::panicking() {
+        return false;
     }
     tracing::warn!(
         group,
@@ -569,13 +578,18 @@ fn close_within(consumer: BaseConsumer<StatsContext>, group: &str, limit: Durati
     false
 }
 
-/// Run `close` on a thread of its own. With none to be had, what it holds is dropped
-/// here.
-fn on_close_thread(close: impl FnOnce() + Send + 'static) {
+/// Run `close` on a thread of its own. Returns whether there was one to be had.
+fn on_close_thread(close: impl FnOnce() + Send + 'static) -> bool {
+    // Dropped unrun, it would close its consumer here, with no limit.
+    let close = ManuallyDrop::new(close);
     let thread = std::thread::Builder::new().name("kafka-close".to_string());
-    if let Err(error) = thread.spawn(close) {
-        tracing::debug!(%error, "kafka: closed a consumer with no thread of its own");
+    let spawned = thread.spawn(move || ManuallyDrop::into_inner(close)());
+    if let Err(error) = &spawned
+        && !std::thread::panicking()
+    {
+        tracing::warn!(%error, "kafka: no thread to close a consumer on, so it stays open");
     }
+    spawned.is_ok()
 }
 
 /// Close a consumer the transport no longer uses, logging how long it took.
@@ -589,7 +603,7 @@ fn close_replaced(consumer: BaseConsumer<StatsContext>, group: &str) {
     }
 }
 
-/// How long a rebuilt consumer must run without a fatal error for the next one
+/// How long a rebuilt client must run without a fatal error for the next one
 /// to start a new run, which keeps readiness and waits no backoff. Longer than
 /// librdkafka's 45 s default session timeout, so a client that fails at its
 /// first still counts as a repeat.
@@ -602,17 +616,37 @@ struct ProducerEntry {
     generation: u64,
 }
 
+impl ProducerEntry {
+    /// Whether librdkafka has ended this client, which `auth` is told.
+    fn has_ended(&self, auth: &classify::AuthState) -> bool {
+        // Each record the client still held asks, and librdkafka copies the error out.
+        if auth.is_ended() && auth.generation() == self.generation {
+            return true;
+        }
+        let Some((code, detail)) = self.client.client().fatal_error() else {
+            return false;
+        };
+        auth.end(&format!("{code:?}: {detail}"), self.generation);
+        true
+    }
+}
+
 /// The transport's producer, shared with its refusal watch.
 type ProducerSlot = Arc<parking_lot::RwLock<ProducerEntry>>;
 
-/// The wait before each client rebuild while a broker refuses the client.
+/// The wait before each client rebuild while a broker refuses the client, or after
+/// a fatal error ended the producer.
 const REFUSAL_REBUILD: Backoff = Backoff::new(Duration::from_secs(5), Duration::from_secs(60));
 
 /// For one client role: rebuild it on [`REFUSAL_REBUILD`] while a broker
 /// refuses it, and declare it refused again once a run of failures after proof
 /// has lasted `grace`. The producer role passes its slot and config and is
-/// rebuilt here. The consumer role passes `None`, and its next receive rebuilds
-/// it from the advanced generation.
+/// rebuilt here, and is rebuilt once for each fatal error that ends it. The consumer
+/// role passes `None`, and its next receive rebuilds it from the advanced generation.
+///
+/// A producer that ends within [`REBUILD_QUIET`] of its last rebuild waits longer than it
+/// did then, so one that keeps ending isn't rebuilt every few seconds. A refusal that a
+/// success ended adds nothing to the next one's wait.
 ///
 /// librdkafka reads the CA bundle, certificate and credentials once, when it
 /// builds a client, so only a new client picks up a fixed or rotated setup.
@@ -624,10 +658,19 @@ async fn refusal_watch(
     grace: Duration,
     stop: tokio_util::sync::CancellationToken,
 ) {
-    let mut rounds = 0_u32;
+    // Rebuilds in this refusal, and after a fatal error since the last quiet time.
+    let (mut refusals, mut endings) = (0_u32, 0_u32);
+    let mut last_ending: Option<tokio::time::Instant> = None;
+    // For an error no send was waiting on.
+    let ask_producer = || {
+        if let Some((slot, _)) = &producer {
+            slot.read().has_ended(&auth);
+        }
+    };
     loop {
+        ask_producer();
         if !auth.is_refused() {
-            rounds = 0;
+            refusals = 0;
             let open_for = auth
                 .run_started_ms()
                 .map(|started| classify::monotonic_ms().saturating_sub(started));
@@ -643,47 +686,71 @@ async fn refusal_watch(
             tokio::select! {
                 biased;
                 () = stop.cancelled() => return,
+                () = auth.changed.notified() => {}
                 () = tokio::time::sleep(left) => {}
             }
             auth.refuse_if_overdue(grace, classify::monotonic_ms());
             continue;
         }
-        rounds = rounds.saturating_add(1);
-        tokio::select! {
-            biased;
-            () = stop.cancelled() => return,
-            () = tokio::time::sleep(REFUSAL_REBUILD.delay(rounds)) => {}
+        if last_ending.is_some_and(|at| at.elapsed() >= REBUILD_QUIET) {
+            endings = 0;
         }
-        if !auth.is_refused() {
+        let had_ended = auth.is_ended();
+        let earlier = if had_ended { endings } else { refusals };
+        let wait = tokio::time::sleep(REFUSAL_REBUILD.delay(earlier.saturating_add(1)));
+        tokio::pin!(wait);
+        // A refusal that clears, or a fatal error during one, starts its own wait.
+        let is_due = loop {
+            let has_waited = tokio::select! {
+                biased;
+                () = stop.cancelled() => return,
+                () = &mut wait => true,
+                () = auth.changed.notified() => false,
+            };
+            ask_producer();
+            if has_waited || !auth.is_refused() || auth.is_ended() != had_ended {
+                break has_waited && auth.is_refused();
+            }
+        };
+        if !is_due {
             continue;
         }
-        let generation = auth.advance_generation();
-        if let Some((slot, config)) = &producer {
-            rebuild_producer(slot, config, &auth, generation).await;
+        if auth.is_ended() {
+            last_ending = Some(tokio::time::Instant::now());
+            endings = endings.saturating_add(1);
+        } else {
+            refusals = refusals.saturating_add(1);
+            #[cfg(feature = "metrics")]
+            ::metrics::counter!("transport_refusal_rebuilds_total", "transport" => "kafka")
+                .increment(1);
         }
-        #[cfg(feature = "metrics")]
-        ::metrics::counter!("transport_refusal_rebuilds_total", "transport" => "kafka")
-            .increment(1);
+        if let Some((slot, config)) = &producer {
+            rebuild_producer(slot, config, &auth).await;
+        } else {
+            auth.advance_generation();
+        }
         tracing::debug!(
-            generation,
+            generation = auth.generation(),
             role = if producer.is_some() {
                 "producer"
             } else {
                 "consumer"
             },
-            "kafka: rebuilding the refused client"
+            "kafka: rebuilding the client"
         );
     }
 }
 
-/// Replace the producer in `slot` with one built from `config` at
-/// `generation`, off the runtime.
+/// Replace the producer in `slot` with one built from `config`, off the runtime.
+///
+/// The generation moves on only with the new client in place, so after a failed build
+/// `auth` still takes what the old one reports.
 async fn rebuild_producer(
     slot: &ProducerSlot,
     config: &ClientConfig,
     auth: &Arc<classify::AuthState>,
-    generation: u64,
 ) {
+    let generation = auth.generation().saturating_add(1);
     let (config, context_auth) = (config.clone(), Arc::clone(auth));
     let built = tokio::task::spawn_blocking(move || {
         config.create_with_context::<_, FutureProducer<StatsContext>>(
@@ -694,12 +761,22 @@ async fn rebuild_producer(
     match built {
         Ok(Ok(client)) => {
             let fresh = ProducerEntry { client, generation };
-            let old = std::mem::replace(&mut *slot.write(), fresh);
+            let (old, had_ended) = {
+                let mut slot = slot.write();
+                auth.advance_generation();
+                (std::mem::replace(&mut *slot, fresh), auth.replaced())
+            };
+            if had_ended {
+                #[cfg(feature = "metrics")]
+                ::metrics::counter!("transport_producer_rebuilds_total", "transport" => "kafka")
+                    .increment(1);
+                tracing::info!("kafka: rebuilt the producer a fatal error ended");
+            }
             // Dropping a producer joins its poll thread.
             drop(tokio::task::spawn_blocking(move || drop(old)));
         }
-        Ok(Err(e)) => tracing::debug!(error = %e, "kafka: the producer rebuild failed"),
-        Err(e) => tracing::debug!(error = %e, "kafka: the producer rebuild task failed"),
+        Ok(Err(e)) => tracing::warn!(error = %e, "kafka: the producer rebuild failed"),
+        Err(e) => tracing::warn!(error = %e, "kafka: the producer rebuild task failed"),
     }
 }
 
@@ -2010,6 +2087,19 @@ impl KafkaTransport {
         }
     }
 
+    /// [`settle_on_replaced`](Self::settle_on_replaced), and the same for a `Fatal` from
+    /// a producer librdkafka has ended, which is then rebuilt.
+    fn settle(&self, result: SendResult, sent_on: &ProducerEntry) -> SendResult {
+        let result = self.settle_on_replaced(result, sent_on.generation);
+        if matches!(result, SendResult::Fatal(_))
+            && let Some(role) = &self.auth.producer
+            && sent_on.has_ended(&role.auth)
+        {
+            return SendResult::Backpressured;
+        }
+        result
+    }
+
     /// The consumer-group protocol the consumer is joined with now: the one
     /// requested, or `classic` once the transport has fallen back to it.
     #[must_use]
@@ -2645,9 +2735,7 @@ impl TransportBase for KafkaTransport {
     async fn healthcheck(&self) -> TransportResult<()> {
         // Not `Config`: the transport rebuilds the client, so a fixed setup recovers without a restart.
         if let Some(refusal) = self.auth.refusal() {
-            return Err(TransportError::Connection(format!(
-                "kafka refused this client's credentials or TLS setup ({refusal})"
-            )));
+            return Err(TransportError::Connection(refusal));
         }
         if self.is_healthy() {
             Ok(())
@@ -2711,7 +2799,7 @@ impl KafkaTransport {
                 .await,
             producer.generation,
         );
-        let result = self.settle_on_replaced(result, producer.generation);
+        let result = self.settle(result, &producer);
         timer.record();
         result
     }
@@ -2818,7 +2906,7 @@ impl KafkaTransport {
         }
         results
             .into_iter()
-            .map(|result| self.settle_on_replaced(result, producer.generation))
+            .map(|result| self.settle(result, &producer))
             .collect()
     }
 }
@@ -6455,14 +6543,8 @@ mod tests {
             );
         }
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        // The generation advances before the rebuilt producer is swapped in.
-        let swapped = || {
-            transport.current_producer().expect("a producer").generation
-                == transport.auth.producer_auth().generation()
-        };
         while transport.auth.producer_auth().generation() == 0
             || transport.auth.consumer_auth().generation() == 0
-            || !swapped()
         {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -6522,12 +6604,7 @@ mod tests {
         );
 
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        // The generation advances before the rebuilt producer is swapped in.
-        let swapped = || {
-            transport.current_producer().expect("a producer").generation
-                == transport.auth.producer_auth().generation()
-        };
-        while roles().iter().any(|role| role.generation() == 0) || !swapped() {
+        while roles().iter().any(|role| role.generation() == 0) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "no rebuild after the grace and one backoff"
@@ -6621,13 +6698,7 @@ mod tests {
 
             refused_ctx_error();
             let deadline = std::time::Instant::now() + Duration::from_secs(20);
-            // The generation advances before the rebuilt producer is swapped in.
-            let swapped = || {
-                refused_role != "producer"
-                    || transport.current_producer().expect("a producer").generation
-                        == refused.generation()
-            };
-            while refused.generation() == 0 || !swapped() {
+            while refused.generation() == 0 {
                 assert!(
                     std::time::Instant::now() < deadline,
                     "{refused_role}: not rebuilt while the other role kept succeeding"
@@ -6696,12 +6767,10 @@ mod tests {
                 &KafkaError::Global(RDKafkaErrorCode::SSL),
                 "certificate verify failed",
             );
-            let generation = role.advance_generation();
             rebuild_producer(
                 transport.producer.as_ref().expect("a producer slot"),
                 &transport_producer_config(&transport.config).unwrap(),
                 role,
-                generation,
             )
             .await;
             role.mark_proven();
@@ -6746,6 +6815,203 @@ mod tests {
                 .is_fatal(),
             "a Fatal from the producer still in place stays Fatal"
         );
+    }
+
+    /// A rebuild that fails leaves the producer it had in place, and a fatal error that
+    /// ends that one still fails readiness.
+    #[tokio::test]
+    async fn a_failed_rebuild_keeps_the_producer_it_had() {
+        let transport = KafkaTransport::sender(&unreachable_config())
+            .await
+            .expect("a sender constructs broker-free");
+        let slot = transport.producer.as_ref().expect("a producer slot");
+        let auth = &transport.auth.producer.as_ref().expect("a role").auth;
+        let mut broken = transport_producer_config(&transport.config).unwrap();
+        broken.set("linger.ms", "never");
+        rebuild_producer(slot, &broken, auth).await;
+        assert_eq!((auth.generation(), slot.read().generation), (0, 0));
+        auth.mark_proven();
+        assert!(!auth.is_refused());
+
+        auth.end("lost count", slot.read().generation);
+        assert!(auth.is_ended() && !transport.is_healthy());
+    }
+
+    /// A fatal error ends the producer. Its records come back to be sent again, and the
+    /// transport isn't ready, until a new producer takes them.
+    #[tokio::test]
+    #[allow(
+        clippy::used_underscore_binding,
+        reason = "the guard of the watch to stop"
+    )]
+    async fn a_producer_a_fatal_error_ended_is_rebuilt() {
+        use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
+        #[cfg(feature = "metrics")]
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        #[cfg(feature = "metrics")]
+        let _local = ::metrics::set_default_local_recorder(&recorder);
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("a mock cluster");
+        cluster.create_topic("events", 1, 1).expect("a topic");
+        let config = KafkaConfig {
+            brokers: vec![cluster.bootstrap_servers()],
+            group: String::new(),
+            allow_insecure_transport: true,
+            ..Default::default()
+        };
+        let mut transport = KafkaTransport::sender(&config).await.expect("a sender");
+        // On a slow host its own watch could rebuild the producer before it is looked at.
+        let stop = tokio_util::sync::CancellationToken::new();
+        let guard = stop.clone().drop_guard();
+        drop(std::mem::replace(&mut transport._refusal_watch, guard));
+        let records = [b"{\"a\":1}", b"{\"a\":2}"].map(|payload| {
+            let mut record = batch_record(payload);
+            record.key = Some("events".into());
+            record
+        });
+        assert!(transport.send_batch(&records).await.is_ok());
+
+        // The broker has lost count of this producer's batches.
+        let lost = RDKafkaRespErr::RD_KAFKA_RESP_ERR_OUT_OF_ORDER_SEQUENCE_NUMBER;
+        cluster.request_errors(RDKafkaApiKey::Produce, &[lost]);
+        let sent = transport.send_batch_each(&records).await;
+        assert_eq!(sent.len(), records.len());
+        assert!(sent.iter().all(SendResult::is_backpressured), "{sent:?}");
+        let alone = transport.send("events", records[0].payload.clone()).await;
+        assert!(alone.is_backpressured(), "{alone:?}");
+        assert!(!transport.is_healthy());
+        let health = transport.healthcheck().await.unwrap_err().to_string();
+        assert!(health.contains("OutOfOrderSequenceNumber"), "{health}");
+
+        let auth = Arc::clone(&transport.auth.producer.as_ref().expect("a role").auth);
+        let slot = Arc::clone(transport.producer.as_ref().expect("a producer slot"));
+        let rebuilds = Some((slot, transport_producer_config(&transport.config).unwrap()));
+        tokio::spawn(refusal_watch(auth, rebuilds, REBUILD_QUIET, stop));
+        until("rebuilt", || transport.is_healthy()).await;
+        assert!(transport.send_batch(&records).await.is_ok());
+        assert_eq!(transport.auth.producer_auth().generation(), 1);
+        #[cfg(feature = "metrics")]
+        {
+            let rendered = recorder.handle().render();
+            let count = |name| scraped(&rendered, name, &["transport=\"kafka\""]);
+            assert_eq!(count("transport_producer_rebuilds_total"), Some(1.0));
+            assert_eq!(count("transport_refusal_rebuilds_total"), None);
+        }
+    }
+
+    /// Wait up to a minute for `holds`.
+    async fn until(what: &str, holds: impl Fn() -> bool) {
+        let started = std::time::Instant::now();
+        while !holds() {
+            assert!(started.elapsed() < Duration::from_secs(60), "never {what}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// A broker that denies idempotent writes ends a producer nothing has sent on, and
+    /// it is rebuilt all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_idle_producer_a_fatal_error_ended_is_rebuilt() {
+        use rdkafka::types::{RDKafkaApiKey, RDKafkaRespErr};
+
+        let cluster = rdkafka::mocking::MockCluster::new(1).expect("a mock cluster");
+        cluster.create_topic("events", 1, 1).expect("a topic");
+        let denied = RDKafkaRespErr::RD_KAFKA_RESP_ERR_CLUSTER_AUTHORIZATION_FAILED;
+        cluster.request_errors(RDKafkaApiKey::InitProducerId, &[denied]);
+        let config = KafkaConfig {
+            brokers: vec![cluster.bootstrap_servers()],
+            group: String::new(),
+            allow_insecure_transport: true,
+            ..Default::default()
+        };
+        let transport = KafkaTransport::sender(&config).await.expect("a sender");
+        let auth = transport.auth.producer_auth();
+        until("rebuilt", || auth.generation() == 1 && !auth.is_ended()).await;
+        let sent = transport
+            .send("events", bytes::Bytes::from_static(b"{}"))
+            .await;
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+
+    /// Four rounds of a refusal leave a wait of about a minute under way. Another refusal
+    /// after a success is rebuilt about 5 s later, and so is a fatal error during the
+    /// first, whose next one waits longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusals_wait_holds_up_nothing_after_it() {
+        for is_fatal in [false, true] {
+            let auth = Arc::new(classify::AuthState::default());
+            let stop = tokio_util::sync::CancellationToken::new();
+            let watch = refusal_watch(Arc::clone(&auth), None, Duration::ZERO, stop.clone());
+            let watch = tokio::spawn(watch);
+            let rebuilt_at = async |generation: u64| {
+                let started = tokio::time::Instant::now();
+                while auth.generation() < generation {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                started.elapsed().as_secs_f64()
+            };
+            let refuse = || auth.on_error(&KafkaError::Global(RDKafkaErrorCode::SSL), "rotated");
+            refuse();
+            let four_rounds = rebuilt_at(4).await;
+            assert!(four_rounds > 50.0, "{four_rounds}");
+
+            if is_fatal {
+                auth.end("lost count", auth.generation());
+            } else {
+                auth.mark_proven();
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                refuse();
+            }
+            let next = rebuilt_at(5).await;
+            assert!(next < 7.0, "fatal {is_fatal}: {next}");
+            if is_fatal {
+                auth.replaced();
+                auth.end("lost count", auth.generation());
+                let again = rebuilt_at(6).await;
+                assert!(again > 7.5, "{again}");
+            }
+            stop.cancel();
+            watch.await.expect("the watch ends");
+        }
+    }
+
+    /// The first rebuild after quiet is about 5 s away, whatever wait was under way and
+    /// however many fatal errors came with no rebuild. The next one waits longer.
+    #[tokio::test(start_paused = true)]
+    async fn a_rebuild_waits_on_no_earlier_failure() {
+        let auth = Arc::new(classify::AuthState::default());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let grace = Duration::from_secs(120);
+        let watch = tokio::spawn(refusal_watch(Arc::clone(&auth), None, grace, stop.clone()));
+        let rebuild = async |generation: u64| {
+            let started = tokio::time::Instant::now();
+            auth.end("lost count", auth.generation());
+            while auth.generation() < generation {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            auth.replaced();
+            started.elapsed().as_secs_f64()
+        };
+        // A run of failures opens a wait of the grace, and a success ends the run.
+        auth.mark_proven();
+        auth.on_error(&KafkaError::Global(RDKafkaErrorCode::SSL), "broker restart");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        auth.mark_proven();
+        for _ in 0..3 {
+            auth.end("lost count", auth.generation());
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            auth.replaced();
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+        let first = rebuild(1).await;
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let waits = [first, rebuild(2).await];
+        assert!(waits[0] < 7.0 && waits[1] > 7.5, "{waits:?}");
+        tokio::time::sleep(REBUILD_QUIET).await;
+        let after_quiet = rebuild(3).await;
+        assert!(after_quiet < 7.0, "{after_quiet}");
+        stop.cancel();
+        watch.await.expect("the watch ends");
     }
 
     /// A missing destination backpressures and fails readiness while nothing

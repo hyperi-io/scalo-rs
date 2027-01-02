@@ -464,7 +464,7 @@ fn build_grpc_client_tls(
 ///     .start()
 ///     .await?;
 /// ```
-#[must_use = "the transport starts only when `start` is awaited"]
+#[must_use = "`start` or `start_sender` builds the transport"]
 pub struct GrpcTransportBuilder<'a> {
     config: &'a GrpcConfig,
     acknowledgements: AcknowledgementsConfig,
@@ -572,22 +572,98 @@ impl GrpcTransportBuilder<'_> {
     ///
     /// Returns error if the listen address is invalid or the server fails to
     /// start, or a resolver is set beside a proxy.
-    pub async fn start(self) -> TransportResult<GrpcTransport> {
-        // Boxed, or every caller's future carries its 16 KiB.
-        Box::pin(GrpcTransport::new_inner(self)).await
+    pub async fn start(mut self) -> TransportResult<GrpcTransport> {
+        self.config.check_listen(crate::env::is_production())?;
+        let mut transport = self.sending()?;
+        if let Some(address) = self.config.listen.as_deref() {
+            // Boxed, or every caller's future carries its 16 KiB.
+            Box::pin(transport.listen(address, self)).await?;
+        }
+        Ok(transport)
+    }
+
+    /// Build the client alone, whatever `listen` says. An app whose transports are all
+    /// built with this, or by [`AnySender`](super::AnySender), has no HTTP server in
+    /// its binary for them.
+    ///
+    /// # Errors
+    ///
+    /// As [`start`](Self::start), but for the listener's, and when called outside a
+    /// Tokio runtime.
+    pub fn start_sender(mut self) -> TransportResult<GrpcTransport> {
+        // The lazy channel spawns its connection task on the current runtime.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(TransportError::Config(
+                "a gRPC sender is built inside a Tokio runtime".to_string(),
+            ));
+        }
+        if self.config.listen.is_some() {
+            tracing::warn!("gRPC sender: it opens no listener, so `listen` does nothing");
+        }
+        self.sending()
+    }
+
+    /// The transport with its send side alone. Nothing here may name the receive
+    /// server, or an app that only sends links it.
+    fn sending(&mut self) -> TransportResult<GrpcTransport> {
+        let config = self.config;
+        config.check_compression()?;
+        let filter_engine = super::filter::TransportFilterEngine::new(
+            &config.filters_in,
+            &config.filters_out,
+            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
+        )?;
+
+        // Set up client (lazy connection -- doesn't fail until first RPC)
+        let wire = config
+            .endpoint
+            .as_ref()
+            .map(|e| build_client(config, e, self.resolver.take()))
+            .transpose()?
+            .map(|client| Wire::new(client, config.send_timeout_ms));
+        #[cfg(feature = "metrics")]
+        let inflight = wire
+            .as_ref()
+            .map_or_else(Arc::default, |w| Arc::clone(&w.inflight));
+        let coalesce = coalescer(wire.as_ref(), config)?;
+
+        let lifecycle = {
+            let refusals = wire.as_ref().map(|w| w.refusals.clone());
+            Lifecycle::new::<GrpcTransport>(move || {
+                !refusals.as_ref().is_some_and(Refusals::is_refused)
+            })
+        };
+
+        Ok(GrpcTransport {
+            wire,
+            coalesce,
+            receiver: None,
+            oversize: Arc::new(OversizeSlot::default()),
+            queue_bytes: Arc::new(QueueBytes::new(config.max_queued_bytes)),
+            pending: None,
+            acknowledgements: self.acknowledgements,
+            drain_deadline: self.drain_deadline,
+            lifecycle,
+            recv_timeout_ms: config.recv_timeout_ms,
+            send_timeout_ms: config.send_timeout_ms,
+            max_message_size: config.max_message_size,
+            body_limit: BodyLimit::new(config),
+            server: None,
+            #[cfg(feature = "metrics")]
+            inflight,
+            filter_engine,
+        })
     }
 }
 
 impl GrpcTransportBuilder<'_> {
-    /// The registry a receive server holds responses in. `None` in client-only
-    /// mode.
-    fn hold_registry(&self) -> Option<Arc<PendingRegistry>> {
-        self.config.listen.as_ref()?;
+    /// The registry a receive server holds responses in.
+    fn hold_registry(&self) -> Arc<PendingRegistry> {
         #[cfg(feature = "memory")]
         let guard_limit = self.memory_guard.as_ref().map(|g| g.limit_bytes());
         #[cfg(not(feature = "memory"))]
         let guard_limit: Option<u64> = None;
-        Some(PendingRegistry::new(pending::HoldSettings {
+        PendingRegistry::new(pending::HoldSettings {
             enabled: self.acknowledgements.enabled,
             armed: self.armed,
             // A quarter of the memory guard's limit, else a fixed default.
@@ -600,7 +676,7 @@ impl GrpcTransportBuilder<'_> {
             label: "grpc",
             #[cfg(feature = "memory")]
             guard: self.memory_guard.clone(),
-        }))
+        })
     }
 }
 
@@ -834,16 +910,14 @@ impl GrpcTransport {
         .await
     }
 
-    async fn new_inner(options: GrpcTransportBuilder<'_>) -> TransportResult<Self> {
+    /// Bind `address` and take what is pushed to it.
+    async fn listen(
+        &mut self,
+        address: &str,
+        options: GrpcTransportBuilder<'_>,
+    ) -> TransportResult<()> {
         let config = options.config;
-        config.check_compression()?;
-        config.check_listen(crate::env::is_production())?;
-        let filter_engine = super::filter::TransportFilterEngine::new(
-            &config.filters_in,
-            &config.filters_out,
-            &crate::transport::filter::TransportFilterTierConfig::from_cascade()?,
-        )?;
-        let pending = options.hold_registry();
+        let pending = Some(options.hold_registry());
         #[cfg(feature = "memory")]
         let guarded = options.memory_guard.is_some();
         #[cfg(not(feature = "memory"))]
@@ -853,124 +927,73 @@ impl GrpcTransport {
         let recv_buffer = super::listener::recv_buffer(config.tcp_recv_buffer_bytes, guarded);
         #[cfg(feature = "governor")]
         let pressure = options.pressure;
-        let mut receiver = None;
-        let mut server = None;
         let sequence = Arc::new(AtomicU64::new(0));
-        let oversize = Arc::new(OversizeSlot::default());
-        let queue_bytes = Arc::new(QueueBytes::new(config.max_queued_bytes));
+        let addr: std::net::SocketAddr = address
+            .parse()
+            .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
+        let (tx, rx) = mpsc::channel(recv_queue(config)?);
 
-        // Set up client (lazy connection -- doesn't fail until first RPC)
-        let wire = config
-            .endpoint
-            .as_ref()
-            .map(|e| build_client(config, e, options.resolver.clone()))
-            .transpose()?
-            .map(|client| Wire::new(client, config.send_timeout_ms));
-        #[cfg(feature = "metrics")]
-        let inflight = wire
-            .as_ref()
-            .map_or_else(Arc::default, |w| Arc::clone(&w.inflight));
-        let coalesce = coalescer(wire.as_ref(), config)?;
-
-        // Set up server
-        if let Some(listen) = &config.listen {
-            let addr: std::net::SocketAddr = listen
-                .parse()
-                .map_err(|e| TransportError::Config(format!("invalid listen address: {e}")))?;
-            let (tx, rx) = mpsc::channel(recv_queue(config)?);
-
-            // Native service
-            let queue = ReceiveQueue {
-                sender: tx.clone(),
-                sequence: sequence.clone(),
-                oversize: Arc::clone(&oversize),
-                queue_bytes: Arc::clone(&queue_bytes),
-                pending: pending.clone(),
-                #[cfg(feature = "governor")]
-                pressure: pressure.clone(),
-            };
-
-            let transport_server = receive::native_server(queue, config.max_message_size);
-
-            let routes = tonic::service::Routes::from(axum::Router::new());
-            let longest = limit(config.request_timeout_ms);
-            let routes = routes.add_service(Timed(transport_server, longest));
-            #[cfg(feature = "transport-grpc-vector-compat")]
-            let routes = if config.vector_compat {
-                let vector_svc = super::vector_compat::source::VectorCompatService::with_hold(
-                    tx,
-                    sequence.clone(),
-                    pending.clone(),
-                )
-                .with_queue_bytes(Arc::clone(&queue_bytes));
-                #[cfg(feature = "governor")]
-                let vector_svc = vector_svc.with_pressure(pressure.clone());
-                let vector_server = super::vector_compat::source::vector_server(
-                    vector_svc,
-                    config.max_message_size,
-                );
-
-                routes.add_service(Timed(vector_server, longest))
-            } else {
-                routes
-            };
-
-            let listen = Listen {
-                name: "grpc listener",
-                address: addr,
-                recv_buffer,
-                tls: config.listen_tls.as_ref(),
-                connections: connections(config),
-                server: GRPC,
-            };
-            // Bound when `new()` returns, so a caller can connect at once.
-            let listening = listen.bind().await.map_err(|e| {
-                TransportError::Config(match e {
-                    ListenError::Tls(e) => format!("gRPC listen_tls: {e}"),
-                    ListenError::Bind(e) => format!("failed to bind {addr}: {e}"),
-                })
-            })?;
-            let limits = bounded::Limits::new(config.max_batch_records, None);
-            // The governor below keeps it, so nothing after it fails the build.
-            server = Some(listening.serve(routes.into_axum_router().layer(limits)));
-            // Held bytes near the ceiling hold the same latch the governor's
-            // other sources do. Nothing is held while unarmed or disabled.
+        // Native service
+        let queue = ReceiveQueue {
+            sender: tx.clone(),
+            sequence: Arc::clone(&sequence),
+            oversize: Arc::clone(&self.oversize),
+            queue_bytes: Arc::clone(&self.queue_bytes),
+            pending: pending.clone(),
             #[cfg(feature = "governor")]
-            if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
-                pending.report_to(pressure);
-            }
-            receiver = Some(tokio::sync::Mutex::new(rx));
-        } else {
-            // No receive server -> nothing to attach the governor to. Consume
-            // it to silence the unused-variable warning.
-            #[cfg(feature = "governor")]
-            let _ = pressure;
-        }
-
-        let lifecycle = {
-            let refusals = wire.as_ref().map(|w| w.refusals.clone());
-            Lifecycle::new::<Self>(move || !refusals.as_ref().is_some_and(Refusals::is_refused))
+            pressure: pressure.clone(),
         };
 
-        Ok(Self {
-            wire,
-            coalesce,
-            receiver,
-            oversize,
-            queue_bytes,
-            pending,
-            acknowledgements: options.acknowledgements,
-            drain_deadline: options.drain_deadline,
-            lifecycle,
-            recv_timeout_ms: config.recv_timeout_ms,
-            send_timeout_ms: config.send_timeout_ms,
-            max_message_size: config.max_message_size,
-            body_limit: BodyLimit::new(config),
-            server,
-            #[cfg(feature = "metrics")]
-            inflight,
-            filter_engine,
-        })
+        let transport_server = receive::native_server(queue, config.max_message_size);
+
+        let routes = tonic::service::Routes::from(axum::Router::new());
+        let longest = limit(config.request_timeout_ms);
+        let routes = routes.add_service(Timed(transport_server, longest));
+        #[cfg(feature = "transport-grpc-vector-compat")]
+        let routes = if config.vector_compat {
+            let vector_svc = super::vector_compat::source::VectorCompatService::with_hold(
+                tx,
+                sequence.clone(),
+                pending.clone(),
+            )
+            .with_queue_bytes(Arc::clone(&self.queue_bytes));
+            #[cfg(feature = "governor")]
+            let vector_svc = vector_svc.with_pressure(pressure.clone());
+            let vector_server =
+                super::vector_compat::source::vector_server(vector_svc, config.max_message_size);
+
+            routes.add_service(Timed(vector_server, longest))
+        } else {
+            routes
+        };
+
+        let listen = Listen {
+            name: "grpc listener",
+            address: addr,
+            recv_buffer,
+            tls: config.listen_tls.as_ref(),
+            connections: connections(config),
+            server: GRPC,
+        };
+        // Bound when `new()` returns, so a caller can connect at once.
+        let listening = listen.bind().await.map_err(|e| {
+            TransportError::Config(match e {
+                ListenError::Tls(e) => format!("gRPC listen_tls: {e}"),
+                ListenError::Bind(e) => format!("failed to bind {addr}: {e}"),
+            })
+        })?;
+        let limits = bounded::Limits::new(config.max_batch_records, None);
+        // The governor below keeps it, so nothing after it fails the build.
+        self.server = Some(listening.serve(routes.into_axum_router().layer(limits)));
+        // Held bytes near the ceiling hold the same latch the governor's
+        // other sources do. Nothing is held while unarmed or disabled.
+        #[cfg(feature = "governor")]
+        if let (Some(pressure), Some(pending)) = (&pressure, &pending) {
+            pending.report_to(pressure);
+        }
+        self.receiver = Some(tokio::sync::Mutex::new(rx));
+        self.pending = pending;
+        Ok(())
     }
 
     /// Apply an `acknowledgements` section after construction, as the factory
@@ -3370,8 +3393,9 @@ mod tests {
     #[tokio::test]
     async fn each_record_is_answered_and_keeps_its_headers() {
         // (case, our limit, the receiver's, payload sizes, answered FilteredDlq)
-        let cases: [(&str, usize, usize, &[usize], &[usize]); 4] = [
+        let cases: [(&str, usize, usize, &[usize], &[usize]); 5] = [
             ("clean", 4096, 4096, &[10, 20, 30], &[]),
+            ("over 4 KiB", 65_536, 65_536, &[3000, 1, 2500], &[]),
             ("over our limit", 1024, 4096, &[10, 2000, 30], &[1]),
             ("over the receiver's", 65_536, 1024, &[10, 2000, 30], &[1]),
             ("a block over it", 65_536, 1024, &[600, 600], &[]),
@@ -3395,7 +3419,7 @@ mod tests {
                 let sent: Vec<Record> = (0..sizes.len())
                     .map(|i| {
                         let mut record = json_record(b"{}").with_dedup_key(format!("dedup-{i}"));
-                        record.payload = bytes::Bytes::from(vec![b'x'; sizes[i]]);
+                        record.payload = bytes::Bytes::from(vec![b"xyz"[i]; sizes[i]]);
                         record
                     })
                     .collect();
@@ -3431,16 +3455,16 @@ mod tests {
                 let alone = client.send_record(&sent[0]).await;
                 assert!(alone.is_ok(), "{case}: alone got {alone:?}");
 
-                let mut want: Vec<String> = (0..sizes.len())
+                let mut want: Vec<(String, bytes::Bytes)> = (0..sizes.len())
                     .filter(|i| !refused.contains(i))
-                    .map(|i| format!("dedup-{i}"))
+                    .map(|i| (format!("dedup-{i}"), sent[i].payload.clone()))
                     .collect();
-                want.push("dedup-0".to_string());
+                want.push(want[0].clone());
                 let mut got = Vec::new();
                 while got.len() < want.len() {
                     for record in server.recv(10).await.unwrap().records {
                         let key = record.dedup_key().expect("a dedup key").to_vec();
-                        got.push(String::from_utf8(key).unwrap());
+                        got.push((String::from_utf8(key).unwrap(), record.payload));
                     }
                 }
                 assert_eq!(got, want, "{case}");
@@ -3966,9 +3990,10 @@ mod tests {
         let records = vec![large; 2];
         raw.route_batch(proto::Batch { records }).await.unwrap();
         let mut got = recv_n(&server, 5).await.records;
-        let [one, _other] = [got.pop(), got.pop()].map(|record| record.unwrap().payload);
-        one.try_into_mut()
-            .expect_err("the other holds its buffer too");
+        let [second, first] = [got.pop(), got.pop()].map(|record| record.unwrap().payload);
+        // The message has two tags of a byte and two lengths of two bytes between them.
+        let gap = (second.as_ptr() as usize).wrapping_sub(first.as_ptr() as usize);
+        assert_eq!(gap, OWN_BELOW + 6);
         assert_eq!(got[0].metadata.format, PayloadFormat::MsgPack);
         assert_eq!(got[1].metadata.format, PayloadFormat::Auto);
         let header = got[2].headers.remove(0).1;

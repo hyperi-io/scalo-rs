@@ -645,6 +645,11 @@ fn kafka(registry: &MetricRegistry) {
             )
             .labels(&transport),
             Series::counter(
+                "transport_producer_rebuilds_total",
+                "Kafka producers rebuilt after a fatal error ended them, by transport",
+            )
+            .labels(&transport),
+            Series::counter(
                 "transport_refusal_rebuilds_total",
                 "Kafka clients rebuilt after a credential refusal, by transport",
             )

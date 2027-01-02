@@ -20,6 +20,8 @@ use serde::de::{DeserializeOwned, Deserializer, IntoDeserializer, Visitor};
 use serde::{Serialize, forward_to_deserialize_any};
 use serde_json::Value as Json;
 
+use super::env_text::{EnvText, LayerValue};
+
 /// `defaults` with every key `source` sets laid over it, nested keys included.
 ///
 /// `read` is `source` read into `T`. Its values are used, so `0123` in a
@@ -45,7 +47,15 @@ where
             },
         };
         layer.lay(&mut merged, source, &read, &[]);
-        Figment::from(Serialized::defaults(&merged)).extract()
+        Figment::from(Serialized::defaults(&merged))
+            .extract()
+            .or_else(|error| {
+                // A field `read` leaves out has the file's text, which can quote a number.
+                // `dict_of` drops the tags of the figment the text came from.
+                let merged = Figment::from(LayerValue::yaml(dict_of(&merged)?.into()));
+                let retried = EnvText::default().extract(&merged, None);
+                retried.map_err(|_| error)
+            })
     })
 }
 
@@ -495,7 +505,7 @@ mod tests {
     #[test]
     fn a_file_changes_only_the_keys_it_sets() {
         type Change = fn(&mut App);
-        let rows: [(&str, Change); 23] = [
+        let rows: [(&str, Change); 26] = [
             ("{}", |_| {}),
             ("dlq: {file: }", |_| {}),
             ("dlq: {name: b}", |app| app.dlq.name = "b".into()),
@@ -547,6 +557,14 @@ mod tests {
             }),
             ("extra: {on: false}", |app| app.extra.on = false),
             ("extra: {active: false}", |app| app.extra.on = false),
+            (r#"extra: {on: "false"}"#, |app| app.extra.on = false),
+            (r#"extra: {active: "false"}"#, |app| app.extra.on = false),
+            (r#"extra: {on: "false", note: "0"}"#, |app| {
+                app.extra = Extra {
+                    on: false,
+                    note: "0".into(),
+                };
+            }),
             ("extra: {active: false, note: m}", |app| {
                 app.extra = Extra {
                     on: false,

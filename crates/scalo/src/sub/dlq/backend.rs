@@ -190,12 +190,12 @@ impl DlqBackend {
         allow(unused_variables, reason = "only Kafka loses after a write")
     )]
     #[allow(clippy::match_same_arms, reason = "only Kafka loses after a write")]
-    pub(crate) fn send_copies(&self, entries: &[DlqEntry]) -> bool {
+    pub(crate) async fn send_copies(&mut self, entries: &[DlqEntry]) -> bool {
         match self {
             Self::File(_) => false,
             #[cfg(feature = "dlq-kafka")]
             Self::Kafka(b) => {
-                b.send_copies(entries);
+                b.send_copies(entries).await;
                 true
             }
             #[cfg(feature = "dlq-http")]

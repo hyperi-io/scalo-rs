@@ -40,11 +40,12 @@ sum by (transport) (rate(transport_sent_bytes_total[1m]))
 
 ## Kafka outages
 
-A source or sink that goes away is waited out rather than ending the app, and these series count what that cost. Kafka emits all six.
+A source or sink that goes away is waited out rather than ending the app, and these series count what that cost. Kafka emits them all.
 
 - `transport_recv_errors_total` (`transport`, `class`) counts receive failures. `class="transient"` were retried, `class="missing_topic"` waited for a subscribed topic to appear, `class="refused"` waited while a broker refused the client's credentials or TLS setup, and `class="permanent"` were returned.
 - `transport_auth_refused_total` (`transport`) counts refusals of the client's credentials or TLS setup, one per reconnect librdkafka reports while refused: before any broker accepted them, or after a run of failures outlasted `auth_refusal_grace_secs`.
-- `transport_refusal_rebuilds_total` (`transport`) counts rounds in which a refused transport rebuilt its clients to read a fixed CA bundle, certificate or password.
+- `transport_producer_rebuilds_total` (`transport`) counts the rebuilds of a Kafka producer that a fatal error ended.
+- `transport_refusal_rebuilds_total` (`transport`) counts rebuild rounds after a refusal, which read a fixed CA bundle or certificate file again. A SASL password changed in config needs a restart.
 - `transport_send_missing_topic_total` (`transport`) counts sends that found the destination topic missing and returned `Backpressured`, so the caller retried them.
 - `transport_consumer_rebuilds_total` (`transport`, `protocol`) counts consumers replaced after librdkafka flagged them fatal or a broker refused them, by the group protocol the new client joins with.
 - `transport_revoke_discarded_total` (`transport`, `stage`) counts records a revoke kept from a write, since the partition's next owner reads them again. `stage="receive"` is for those `recv` left out, read before a revoke of their partition in the same poll. `stage="buffer"` is for those a caller discarded from its own buffer and counted with `KafkaTransport::discarded_after_revoke`.

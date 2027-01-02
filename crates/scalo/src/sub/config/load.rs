@@ -1348,6 +1348,15 @@ mod tests {
         struct Own {
             kafka: Kafka,
             log_level: String,
+            #[serde(skip_serializing_if = "is_unset")]
+            is_on: bool,
+            #[serde(skip_serializing_if = "is_unset")]
+            port: u16,
+            #[serde(skip_serializing_if = "is_unset")]
+            zone: String,
+        }
+        fn is_unset<T: Default + PartialEq>(value: &T) -> bool {
+            *value == T::default()
         }
         impl ApplyFlatEnv for Own {
             fn apply_flat_env(&mut self, _: &str) {}
@@ -1359,8 +1368,13 @@ mod tests {
                     username: "own-user".into(),
                     password: "own-pw".into(),
                 };
-                let log_level = "warn".into();
-                Some(Self { kafka, log_level })
+                Some(Self {
+                    kafka,
+                    log_level: "warn".into(),
+                    is_on: true,
+                    port: 9000,
+                    zone: "own".into(),
+                })
             }
         }
         let (_dir, path) = file("kafka:\n  brokers: [file]\n");
@@ -1371,8 +1385,26 @@ mod tests {
                 assert_eq!(own.kafka.username, "env-user");
                 assert_eq!(own.kafka.password.expose(), "own-pw");
                 assert_eq!(own.log_level, "warn");
+                assert!(own.is_on && own.port == 9000 && own.zone == "own");
             }
         });
+
+        // The first two are their type's default, so the read config leaves them out.
+        let (_dir, path) = file("is_on: \"false\"\nport: \"0\"\nzone: \"0\"\n");
+        let named: Own = load_typed(Some(&path), "OWNTEST").unwrap();
+        let options = ConfigOptions {
+            config_paths: vec![path.into()],
+            search_standard_paths: false,
+            load_dotenv: false,
+            ..Default::default()
+        };
+        let cascade = Config::build_with(options, None, None).unwrap();
+        let found: Own =
+            over_defaults(cascade.unmarshal().unwrap(), || cascade.set_keys()).unwrap();
+        for own in [named, found] {
+            assert_eq!((own.is_on, own.port, own.zone.as_str()), (false, 0, "0"));
+            assert_eq!(own.log_level, "warn");
+        }
     }
 
     /// With no subscriber the note is held, and `log_deferred` logs it once a
