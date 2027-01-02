@@ -109,6 +109,7 @@ use rdkafka::producer::{DeliveryFuture, FutureProducer, FutureRecord};
 use rdkafka::topic_partition_list::{Offset, TopicPartitionList};
 use rdkafka::util::Timeout;
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -553,11 +554,11 @@ const CLOSE_WITHIN: Duration = Duration::from_secs(10);
 /// has none. Returns whether it closed in time. One that didn't closes when it can.
 fn close_within(consumer: BaseConsumer<StatsContext>, group: &str, limit: Duration) -> bool {
     let (closed, close) = mpsc::channel();
-    on_close_thread(move || {
+    let has_thread = on_close_thread(move || {
         drop(consumer);
         let _ = closed.send(());
     });
-    if close.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
+    if has_thread && close.recv_timeout(limit) != Err(RecvTimeoutError::Timeout) {
         return true;
     }
     tracing::warn!(
@@ -569,13 +570,16 @@ fn close_within(consumer: BaseConsumer<StatsContext>, group: &str, limit: Durati
     false
 }
 
-/// Run `close` on a thread of its own. With none to be had, what it holds is dropped
-/// here.
-fn on_close_thread(close: impl FnOnce() + Send + 'static) {
+/// Run `close` on a thread of its own. Returns whether there was one to be had.
+fn on_close_thread(close: impl FnOnce() + Send + 'static) -> bool {
+    // Dropped unrun, it would close its consumer here, with no limit.
+    let close = ManuallyDrop::new(close);
     let thread = std::thread::Builder::new().name("kafka-close".to_string());
-    if let Err(error) = thread.spawn(close) {
-        tracing::debug!(%error, "kafka: closed a consumer with no thread of its own");
+    let spawned = thread.spawn(move || ManuallyDrop::into_inner(close)());
+    if let Err(error) = &spawned {
+        tracing::warn!(%error, "kafka: no thread to close a consumer on, so it stays open");
     }
+    spawned.is_ok()
 }
 
 /// Close a consumer the transport no longer uses, logging how long it took.

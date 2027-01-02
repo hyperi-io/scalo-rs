@@ -176,9 +176,19 @@ fn value_at<'a>(value: &'a mut Value, path: &[String]) -> Option<&'a mut Value> 
 }
 
 /// One value, in the profile and with the metadata its layer has.
-struct LayerValue {
+pub(super) struct LayerValue {
     metadata: Metadata,
     value: Value,
+}
+
+impl LayerValue {
+    /// `value` as a YAML file's.
+    pub(super) fn yaml(value: Value) -> Self {
+        Self {
+            metadata: Metadata::named(super::yaml_file::NAME),
+            value,
+        }
+    }
 }
 
 impl Provider for LayerValue {
