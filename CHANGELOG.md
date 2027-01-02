@@ -3,6 +3,12 @@
 Rendered by CI and committed back at the end of a release -- do not edit by
 hand. Release notes also appear on the GitHub Releases page, one per tag.
 
+## [2.15.7](https://github.com/hyperi-io/scalo-rs/compare/v2.15.6...v2.15.7) (2027-01-02)
+
+### Bug Fixes
+
+* build an HTTP or gRPC sender with no server in the binary ([a6b3d5c](https://github.com/hyperi-io/scalo-rs/commit/a6b3d5cc59cf0a09d3c03b76b17e3164e2929db8))
+
 ## [2.15.6](https://github.com/hyperi-io/scalo-rs/compare/v2.15.5...v2.15.6) (2027-01-02)
 
 ### Bug Fixes
